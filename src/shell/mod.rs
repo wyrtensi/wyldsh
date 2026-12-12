@@ -5360,11 +5360,25 @@ mod tests {
             .to_string();
         assert!(pos_err.contains("positional parameters"), "{pos_err}");
 
-        for cmdlet in ["Get-ChildItem .", "Expand-Archive a.zip"] {
-            let ps = run_command(cmdlet, None, Some(5_000)).await.unwrap();
-            assert_eq!(ps.exit_code, 127);
-            assert!(ps.stderr.contains("command not found") && ps.stderr.contains("PowerShell cmdlet"), "{}", ps.stderr);
-        }
+        let ps = run_command("Get-ChildItem .", Some(&cwd), Some(15_000))
+            .await
+            .unwrap();
+        assert_eq!(ps.exit_code, 0, "stderr={}", ps.stderr);
+        assert!(
+            matches!(ps.hint.as_deref(), Some("ps-cold") | Some("ps-warm")),
+            "expected warm PowerShell pool hint, got {:?}",
+            ps.hint
+        );
+
+        let ps_blocked = run_command_with_root("Get-ChildItem .", Some(&cwd), Some(5_000), Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(ps_blocked.exit_code, 1);
+        assert!(
+            ps_blocked.stderr.contains("blocked by --root"),
+            "stderr={}",
+            ps_blocked.stderr
+        );
 
         for plain in ["fastsh-nonexistent-tool-xyz", "test-runner"] {
             let res = run_command(plain, None, Some(5_000)).await.unwrap();
@@ -5530,5 +5544,36 @@ mod tests {
             .unwrap();
         assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
         assert_eq!(r2.stdout.trim(), "a+");
+    }
+
+    #[test]
+    fn ssh_batch_mode_injected_only_when_headless_and_not_overridden() {
+        use std::ffi::OsString;
+        use std::path::Path;
+        let ssh = Path::new(r"C:\Windows\System32\OpenSSH\ssh.exe");
+        let args = vec![OsString::from("user@host"), OsString::from("uname -a")];
+        let injected =
+            exec::maybe_inject_ssh_batch_mode(ssh, &args, false).expect("should inject");
+        assert_eq!(
+            injected,
+            vec![
+                OsString::from("-o"),
+                OsString::from("BatchMode=yes"),
+                OsString::from("user@host"),
+                OsString::from("uname -a"),
+            ]
+        );
+        assert!(exec::maybe_inject_ssh_batch_mode(ssh, &args, true).is_none());
+        let explicit = vec![
+            OsString::from("-o"),
+            OsString::from("BatchMode=no"),
+            OsString::from("host"),
+        ];
+        assert!(exec::maybe_inject_ssh_batch_mode(ssh, &explicit, false).is_none());
+        let inline_opt = vec![OsString::from("-oBatchMode=no"), OsString::from("host")];
+        assert!(exec::maybe_inject_ssh_batch_mode(ssh, &inline_opt, false).is_none());
+        let ver = vec![OsString::from("-V")];
+        assert!(exec::maybe_inject_ssh_batch_mode(ssh, &ver, false).is_none());
+        assert!(exec::maybe_inject_ssh_batch_mode(Path::new("git.exe"), &args, false).is_none());
     }
 }

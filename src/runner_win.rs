@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, GENERIC_WRITE,
-    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
+    GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -28,8 +28,9 @@ use windows_sys::Win32::System::IO::{
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectAssociateCompletionPortInformation,
-    JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
-    JOBOBJECT_ASSOCIATE_COMPLETION_PORT, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+    SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -1980,6 +1981,108 @@ fn read_pipe_to_end_with_cap(handle: OwnedHandle, max_bytes: usize) -> Vec<u8> {
         // Keep draining excess bytes until EOF so the child process does not block on WriteFile.
     }
     out
+}
+
+/// Reads a single chunk from a Win32 pipe handle; returns `Ok(0)` on EOF or broken pipe.
+pub fn read_pipe_chunk(handle: &OwnedHandle, buf: &mut [u8]) -> Result<usize, String> {
+    if !handle.is_valid() || buf.is_empty() {
+        return Ok(0);
+    }
+    let mut read_bytes: u32 = 0;
+    let chunk_len = buf.len().min(u32::MAX as usize) as u32;
+    let ok = unsafe {
+        ReadFile(
+            handle.raw(),
+            buf.as_mut_ptr(),
+            chunk_len,
+            &mut read_bytes,
+            null_mut(),
+        )
+    };
+    if ok == 0 || read_bytes == 0 {
+        return Ok(0);
+    }
+    Ok(read_bytes as usize)
+}
+
+/// Counts surviving user helper processes inside the Job Object whose PID != `primary_pid`
+/// (excluding exited processes and Windows console hosts like `conhost.exe`).
+pub(crate) fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> usize {
+    let mut cap = 64usize;
+    let mut buf: Vec<usize>;
+    loop {
+        let buf_bytes = std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()
+            + cap * std::mem::size_of::<usize>();
+        let words = buf_bytes.div_ceil(std::mem::size_of::<usize>());
+        buf = vec![0usize; words];
+        let mut returned: u32 = 0;
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.raw(),
+                JobObjectBasicProcessIdList,
+                buf.as_mut_ptr() as *mut c_void,
+                (words * std::mem::size_of::<usize>()) as u32,
+                &mut returned,
+            )
+        };
+        if ok != 0 {
+            break;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_MORE_DATA && cap < 8192 {
+            cap *= 2;
+            continue;
+        }
+        return 0;
+    }
+
+    let total_bytes = buf.len() * std::mem::size_of::<usize>();
+    if total_bytes < std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() {
+        return 0;
+    }
+    let header_ptr = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
+    let count = unsafe {
+        std::ptr::read_unaligned(std::ptr::addr_of!((*header_ptr).NumberOfProcessIdsInList))
+    } as usize;
+    let list_base = unsafe { std::ptr::addr_of!((*header_ptr).ProcessIdList) as usize };
+    let buf_end = (buf.as_ptr() as usize) + total_bytes;
+    let max_entries = buf_end.saturating_sub(list_base) / std::mem::size_of::<usize>();
+    let safe_count = count.min(max_entries);
+    let pids_ptr = list_base as *const usize;
+    let mut helpers = 0usize;
+    for idx in 0..safe_count {
+        let pid = unsafe { std::ptr::read_unaligned(pids_ptr.add(idx)) };
+        if pid == 0 || pid == primary_pid as usize {
+            continue;
+        }
+        let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32) };
+        if h_raw.is_null() {
+            continue;
+        }
+        let proc_h = OwnedHandle(h_raw);
+        let mut exit_code: u32 = 0;
+        let got_code = unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) };
+        if got_code == 0 || exit_code != STILL_ACTIVE as u32 {
+            continue;
+        }
+        let mut img_buf = [0u16; 260];
+        let mut img_len = img_buf.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
+            != 0
+        {
+            let full = OsString::from_wide(&img_buf[..img_len as usize]);
+            let base = Path::new(&full)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|n| n.to_ascii_lowercase())
+                .unwrap_or_default();
+            if base == "conhost.exe" || base == "openconsole.exe" {
+                continue;
+            }
+        }
+        helpers += 1;
+    }
+    helpers
 }
 
 /// Writes bytes to a Win32 pipe handle.

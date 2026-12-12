@@ -4306,6 +4306,31 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+pub(super) fn maybe_inject_ssh_batch_mode(
+    exe: &Path,
+    args: &[OsString],
+    has_stdin: bool,
+) -> Option<Vec<OsString>> {
+    if has_stdin || args.is_empty() {
+        return None;
+    }
+    let stem = exe.file_stem()?.to_str()?;
+    if !stem.eq_ignore_ascii_case("ssh") {
+        return None;
+    }
+    for a in args {
+        let s = a.to_string_lossy();
+        if s == "-V" || s == "-G" || s.to_ascii_lowercase().contains("batchmode") {
+            return None;
+        }
+    }
+    let mut out = Vec::with_capacity(args.len() + 2);
+    out.push(OsString::from("-o"));
+    out.push(OsString::from("BatchMode=yes"));
+    out.extend_from_slice(args);
+    Some(out)
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4359,9 +4384,11 @@ impl ShellCommand for ExternalWinCommand {
                         }
                     }
                 }
+                let injected_args = maybe_inject_ssh_batch_mode(&exe, &args, has_stdin);
+                let run_args = injected_args.as_deref().unwrap_or(&args);
                 let res = runner_win::run_external(
                     &exe,
-                    &args,
+                    run_args,
                     &cwd,
                     &env,
                     stdin_opt,
@@ -4696,9 +4723,11 @@ async fn try_direct_external(
                 return (code, String::new(), format!("{msg}\n"));
             }
         };
+        let injected_args = maybe_inject_ssh_batch_mode(&exe, &os_args, false);
+        let run_args = injected_args.as_deref().unwrap_or(&os_args);
         let res = runner_win::run_external::<std::io::Empty>(
             &exe,
-            &os_args,
+            run_args,
             &cwd_owned,
             proc_env,
             None,
@@ -5192,6 +5221,32 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             &format!("cwd is not an existing directory: {}", resolved_cwd.display()),
             1,
         ));
+    }
+
+    if let Some(ps_script) = crate::ps_worker::detect_powershell(cmd) {
+        if let Some(ref r) = root_owned {
+            return Ok(quick_error_output(
+                start,
+                &format!(
+                    "[blocked by --root: PowerShell execution is not permitted under root '{}']",
+                    r.display()
+                ),
+                1,
+            ));
+        }
+        if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+            return Ok(quick_error_output(start, "command cancelled", 124));
+        }
+        let res = crate::ps_worker::run_powershell(
+            ps_script,
+            &resolved_cwd,
+            extra_env,
+            timeout_ms,
+            start,
+        )
+        .await;
+        workspace_cache::global().invalidate_tree(&resolved_cwd);
+        return res;
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
@@ -5861,10 +5916,13 @@ pub(crate) fn dispatch_subcommand(
         }
     };
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let has_stdin = stdin_opt.is_some();
+    let injected_args = maybe_inject_ssh_batch_mode(&exe, &os_args, has_stdin);
+    let run_args = injected_args.as_deref().unwrap_or(&os_args);
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
     let res = runner_win::run_external(
         &exe,
-        &os_args,
+        run_args,
         cwd,
         env,
         ext_stdin,
