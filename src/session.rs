@@ -17,6 +17,7 @@ use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
+const RECENT_HISTORY_BYTES: usize = 64 * 1024;
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
@@ -52,7 +53,9 @@ enum SessionLaunch {
 
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    recent_history: VecDeque<u8>,
     base_offset: u64,
+    wait_history_since: u64,
     exited: bool,
     exit_code: Option<i32>,
     stdout_eof: bool,
@@ -61,6 +64,20 @@ struct SessionOutputState {
 }
 
 impl SessionOutputState {
+    fn new(capacity: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(capacity),
+            recent_history: VecDeque::with_capacity(capacity),
+            base_offset: 0,
+            wait_history_since: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+        }
+    }
+
     fn is_fully_finished(&self) -> bool {
         self.exited && self.stdout_eof && self.stderr_eof
     }
@@ -69,18 +86,40 @@ impl SessionOutputState {
         self.base_offset.saturating_add(self.buf.len() as u64)
     }
 
-    fn trim_front_utf8_continuations(&mut self) -> usize {
+    fn trim_deque_front_utf8_continuations(deque: &mut VecDeque<u8>) -> usize {
         let mut popped = 0usize;
         while popped < 3 {
-            match self.buf.front() {
+            match deque.front() {
                 Some(&b) if (b & 0b1100_0000) == 0b1000_0000 => {
-                    self.buf.pop_front();
+                    deque.pop_front();
                     popped += 1;
                 }
                 _ => break,
             }
         }
         popped
+    }
+
+    fn push_recent_history(&mut self, data: &[u8]) {
+        if data.is_empty() || RECENT_HISTORY_BYTES == 0 {
+            return;
+        }
+        if data.len() >= RECENT_HISTORY_BYTES {
+            let skip = data.len() - RECENT_HISTORY_BYTES;
+            self.recent_history.clear();
+            self.recent_history.extend(&data[skip..]);
+            Self::trim_deque_front_utf8_continuations(&mut self.recent_history);
+            return;
+        }
+        let total = self.recent_history.len() + data.len();
+        if total > RECENT_HISTORY_BYTES {
+            let drop_n = total - RECENT_HISTORY_BYTES;
+            self.recent_history.drain(..drop_n);
+            self.recent_history.extend(data);
+            Self::trim_deque_front_utf8_continuations(&mut self.recent_history);
+        } else {
+            self.recent_history.extend(data);
+        }
     }
 
     fn push_bytes(&mut self, data: &[u8]) {
@@ -92,12 +131,13 @@ impl SessionOutputState {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
+        self.push_recent_history(data);
         if data.len() >= cap {
             let drop_old = self.buf.len();
             let skip_new = data.len() - cap;
             self.buf.clear();
             self.buf.extend(&data[skip_new..]);
-            let extra = self.trim_front_utf8_continuations();
+            let extra = Self::trim_deque_front_utf8_continuations(&mut self.buf);
             self.base_offset = self
                 .base_offset
                 .saturating_add((drop_old + skip_new + extra) as u64);
@@ -108,11 +148,52 @@ impl SessionOutputState {
             let drop_n = total - cap;
             self.buf.drain(..drop_n);
             self.buf.extend(data);
-            let extra = self.trim_front_utf8_continuations();
+            let extra = Self::trim_deque_front_utf8_continuations(&mut self.buf);
             self.base_offset = self.base_offset.saturating_add((drop_n + extra) as u64);
         } else {
             self.buf.extend(data);
         }
+    }
+
+    fn history_string(&self) -> String {
+        if self.recent_history.is_empty() {
+            return String::new();
+        }
+        let mut bytes = Vec::with_capacity(self.recent_history.len());
+        let (a, b) = self.recent_history.as_slices();
+        bytes.extend_from_slice(a);
+        bytes.extend_from_slice(b);
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
+        crate::encoding::decode_vec_smart(bytes, pref, true).text
+    }
+
+    fn wait_history_string(&self) -> String {
+        let end = self.end_offset();
+        let avail = (end.saturating_sub(self.wait_history_since) as usize)
+            .min(self.recent_history.len());
+        if avail == 0 {
+            return String::new();
+        }
+        let mut skip = self.recent_history.len() - avail;
+        let mut skipped = 0usize;
+        while skip < self.recent_history.len() && skipped < 3 {
+            if (self.recent_history[skip] & 0b1100_0000) == 0b1000_0000 {
+                skip += 1;
+                skipped += 1;
+            } else {
+                break;
+            }
+        }
+        let mut bytes = Vec::with_capacity(self.recent_history.len() - skip);
+        let (a, b) = self.recent_history.as_slices();
+        if skip < a.len() {
+            bytes.extend_from_slice(&a[skip..]);
+            bytes.extend_from_slice(b);
+        } else {
+            bytes.extend_from_slice(&b[skip - a.len()..]);
+        }
+        let pref = crate::encoding::fallback_preference_from_env_map(None);
+        crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
 
     /// Extracts an incremental window starting before `cursor`, clamped at `floor_offset`,
@@ -494,18 +575,7 @@ impl SessionManager {
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
 
-        let shared = Arc::new((
-            Mutex::new(SessionOutputState {
-                buf: VecDeque::with_capacity(4096),
-                base_offset: 0,
-                exited: false,
-                exit_code: None,
-                stdout_eof: false,
-                stderr_eof: false,
-                generation: 0,
-            }),
-            Condvar::new(),
-        ));
+        let shared = Arc::new((Mutex::new(SessionOutputState::new(4096)), Condvar::new()));
 
         let shared_pump = shared.clone();
         let abort_pump = abort_flag.clone();
@@ -684,6 +754,7 @@ impl SessionManager {
         self.read_opts_cancel_cap(id, wait_ms, wait_for, timeout_ms, cancel, None)
     }
 
+    #[cfg(test)]
     pub fn read_opts_cancel_cap(
         &self,
         id: &str,
@@ -693,8 +764,28 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        self.read_with_opts_cancel(
+            id,
+            SessionReadOpts {
+                wait_ms,
+                wait_for,
+                timeout_ms,
+                peek: false,
+                tail_lines: None,
+                max_output_bytes,
+            },
+            cancel,
+        )
+    }
+
+    pub fn read_with_opts_cancel(
+        &self,
+        id: &str,
+        opts: SessionReadOpts<'_>,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
         let t0 = Instant::now();
-        let wait_spec = match wait_for {
+        let wait_spec = match opts.wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
@@ -706,16 +797,23 @@ impl SessionManager {
             sess.shared.clone()
         };
 
+        let drain = !opts.peek;
         let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
-            let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
+            let cap_ms = opts.timeout_ms.or(opts.wait_ms).unwrap_or(10_000).clamp(50, 30_000);
+            wait_for_session_condition_ex(&shared, spec, cap_ms, None, cancel, drain)
         } else {
-            let wait_cap = wait_ms.or(timeout_ms).unwrap_or(0).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap, cancel)
+            let wait_cap = opts.wait_ms.or(opts.timeout_ms).unwrap_or(0).min(10_000);
+            wait_until_output_or_exit_ex(&shared, wait_cap, cancel, drain)
         };
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
+
+        let text = if let Some(n) = opts.tail_lines {
+            tail_last_lines(&output::strip_ansi(&text), n)
+        } else {
+            text
+        };
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -723,10 +821,10 @@ impl SessionManager {
             None,
             exited,
             exit_code,
-            wait_for.is_some() && !matched,
+            opts.wait_for.is_some() && !matched,
         );
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let clean = cap_session_body(text, max_output_bytes, footer.len() + 2);
+        let clean = cap_session_body(text, opts.max_output_bytes, footer.len() + 2);
         let mut out = String::new();
         if !clean.is_empty() {
             out.push_str(&clean);
@@ -791,7 +889,14 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
-        let start_cursor = lock_unpoisoned(&shared.0).end_offset();
+        let start_cursor = {
+            let mut out_guard = lock_unpoisoned(&shared.0);
+            let cur = out_guard.end_offset();
+            if !input.is_empty() {
+                out_guard.wait_history_since = cur;
+            }
+            cur
+        };
         {
             let stdin_guard = lock_unpoisoned(&stdin_arc);
             let stdin_h = stdin_guard
@@ -879,11 +984,36 @@ impl SessionManager {
     }
 }
 
+pub struct SessionReadOpts<'a> {
+    pub wait_ms: Option<u64>,
+    pub wait_for: Option<&'a str>,
+    pub timeout_ms: Option<u64>,
+    pub peek: bool,
+    pub tail_lines: Option<usize>,
+    pub max_output_bytes: Option<usize>,
+}
+
+fn tail_last_lines(text: &str, max_lines: usize) -> String {
+    if max_lines == 0 || text.is_empty() {
+        return String::new();
+    }
+    let had_trailing_nl = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return text.to_string();
+    }
+    let mut out = lines[lines.len() - max_lines..].join("\n");
+    if had_trailing_nl {
+        out.push('\n');
+    }
+    out
+}
+
 fn cap_session_body(text: String, max_output_bytes: Option<usize>, overhead: usize) -> String {
     let max_bytes = max_output_bytes
         .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES));
     if max_bytes == 0 {
-        return text;
+        return output::cap_mcp_output(text, 0);
     }
     let body_budget = max_bytes.saturating_sub(overhead);
     if body_budget == 0 {
@@ -978,11 +1108,27 @@ fn wait_until_output_or_exit(
     wait_cap_ms: u64,
     cancel: Option<&AtomicBool>,
 ) -> (String, bool, Option<i32>, bool) {
+    wait_until_output_or_exit_ex(shared, wait_cap_ms, cancel, true)
+}
+
+fn wait_until_output_or_exit_ex(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    wait_cap_ms: u64,
+    cancel: Option<&AtomicBool>,
+    drain: bool,
+) -> (String, bool, Option<i32>, bool) {
     let (lock, cvar) = &**shared;
     let mut guard = lock_unpoisoned(lock);
     if wait_cap_ms > 0 {
         let deadline = Instant::now() + Duration::from_millis(wait_cap_ms);
-        while guard.buf.is_empty() && !guard.is_fully_finished() && !is_cancelled(cancel) {
+        let needs_wait = |g: &SessionOutputState| {
+            if drain {
+                g.buf.is_empty()
+            } else {
+                g.buf.is_empty() && g.recent_history.is_empty()
+            }
+        };
+        while needs_wait(&guard) && !guard.is_fully_finished() && !is_cancelled(cancel) {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -997,7 +1143,12 @@ fn wait_until_output_or_exit(
         }
     }
     let mut guard = drain_eof_grace(guard, cvar, cancel);
-    (guard.drain_string(), guard.exited, guard.exit_code, true)
+    let body = if drain {
+        guard.drain_string()
+    } else {
+        guard.history_string()
+    };
+    (body, guard.exited, guard.exit_code, true)
 }
 
 fn wait_for_session_condition(
@@ -1006,6 +1157,17 @@ fn wait_for_session_condition(
     cap_ms: u64,
     start_cursor: Option<u64>,
     cancel: Option<&AtomicBool>,
+) -> (String, bool, Option<i32>, bool) {
+    wait_for_session_condition_ex(shared, spec, cap_ms, start_cursor, cancel, true)
+}
+
+fn wait_for_session_condition_ex(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    spec: &WaitForSpec,
+    cap_ms: u64,
+    start_cursor: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    drain: bool,
 ) -> (String, bool, Option<i32>, bool) {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
     let (lock, cvar) = &**shared;
@@ -1075,12 +1237,37 @@ fn wait_for_session_condition(
                 }
             }
             let mut guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
-            (guard.drain_string(), guard.exited, guard.exit_code, connected)
+            let body = if drain {
+                guard.drain_string()
+            } else {
+                guard.history_string()
+            };
+            (body, guard.exited, guard.exit_code, connected)
         }
         WaitForSpec::Regex(matcher) => {
             let matched;
             let multiline = regex_can_match_newline(matcher);
             let mut guard = lock_unpoisoned(lock);
+            // When `start_cursor` is None (`start` or follow-up `read(wait_for=...)`), check
+            // recent history since `wait_history_since` once so an already-drained readiness
+            // banner is rescued without ever matching stale pre-`write` output.
+            if start_cursor.is_none() {
+                let hist = guard.wait_history_string();
+                if !hist.is_empty() {
+                    drop(guard);
+                    let cleaned_hist = output::strip_ansi(&hist);
+                    let hist_hit = matcher.is_match(cleaned_hist.as_bytes()).unwrap_or(false);
+                    guard = lock_unpoisoned(lock);
+                    if hist_hit {
+                        let body = if drain {
+                            guard.drain_string()
+                        } else {
+                            guard.history_string()
+                        };
+                        return (body, guard.exited, guard.exit_code, true);
+                    }
+                }
+            }
             let floor_offset = start_cursor
                 .unwrap_or(guard.base_offset)
                 .max(guard.base_offset);
@@ -1143,7 +1330,12 @@ fn wait_for_session_condition(
                 let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
                 guard = ng;
             }
-            (guard.drain_string(), guard.exited, guard.exit_code, matched)
+            let body = if drain {
+                guard.drain_string()
+            } else {
+                guard.history_string()
+            };
+            (body, guard.exited, guard.exit_code, matched)
         }
     }
 }
@@ -1987,7 +2179,9 @@ mod tests {
     fn ring_buffer_overflow_never_splits_multibyte_utf8_chars() {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
+            recent_history: VecDeque::new(),
             base_offset: 0,
+            wait_history_since: 0,
             exited: false,
             exit_code: None,
             stdout_eof: false,
@@ -2032,7 +2226,9 @@ mod tests {
     fn incremental_regex_scan_cursor_handles_large_chunks_splits_ansi_and_anchors() {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
+            recent_history: VecDeque::new(),
             base_offset: 0,
+            wait_history_since: 0,
             exited: false,
             exit_code: None,
             stdout_eof: false,
@@ -2063,7 +2259,9 @@ mod tests {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
+                recent_history: VecDeque::new(),
                 base_offset: 0,
+                wait_history_since: 0,
                 exited: false,
                 exit_code: None,
                 stdout_eof: false,
@@ -2134,7 +2332,9 @@ mod tests {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
+                recent_history: VecDeque::new(),
                 base_offset: 0,
+                wait_history_since: 0,
                 exited: false,
                 exit_code: None,
                 stdout_eof: false,
@@ -2241,7 +2441,9 @@ mod tests {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
+                recent_history: VecDeque::new(),
                 base_offset: 0,
+                wait_history_since: 0,
                 exited: false,
                 exit_code: None,
                 stdout_eof: false,
@@ -2290,7 +2492,9 @@ mod tests {
         let spec = parse_wait_for(r"DONE_STEP\r?\nPS ").unwrap();
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
+            recent_history: VecDeque::new(),
             base_offset: 0,
+            wait_history_since: 0,
             exited: false,
             exit_code: None,
             stdout_eof: false,
@@ -2317,7 +2521,9 @@ mod tests {
         // `floor_offset` even when `floor_offset` splits `\r\n` or `cursor` advances past overlap.
         let mut st2 = SessionOutputState {
             buf: VecDeque::new(),
+            recent_history: VecDeque::new(),
             base_offset: 0,
+            wait_history_since: 0,
             exited: false,
             exit_code: None,
             stdout_eof: false,
@@ -2332,5 +2538,53 @@ mod tests {
             !win2.contains("STALE_PRE") && !win2.starts_with('\r'),
             "multiline window stepped back before floor_offset across CRLF: {win2:?}"
         );
+    }
+
+    #[test]
+    fn session_recent_history_peek_tail_lines_and_max_output_zero_strips_ansi() {
+        // 1. max_output_bytes == Some(0) disables truncation while still stripping ANSI and CR progress.
+        let raw = "\x1b[32mStep 1\rStep 2\x1b[0m\n".repeat(400);
+        let uncapped = cap_session_body(raw, Some(0), 64);
+        assert!(!uncapped.contains('\x1b'), "ANSI leaked on max_output_bytes=0");
+        assert!(!uncapped.contains("Step 1"), "CR progress bar not collapsed on max_output_bytes=0");
+        assert_eq!(uncapped.matches("Step 2").count(), 400);
+
+        // 2. tail_last_lines preserves trailing newline and clips cleanly.
+        assert_eq!(tail_last_lines("a\nb\nc\nd\n", 2), "c\nd\n");
+        assert_eq!(tail_last_lines("a\nb\nc", 2), "b\nc");
+        assert_eq!(tail_last_lines("a\nb\n", 0), "");
+
+        // 3. Recent history rescues already-drained banner on follow-up read(wait_for=...),
+        //    while write advances wait_history_since so stale pre-write prompts never match.
+        let mut st = SessionOutputState::new(0);
+        st.push_bytes(b"SERVER_READY\nPROMPT>\n");
+        let drained = st.drain_string();
+        assert!(drained.contains("SERVER_READY"));
+        assert!(st.buf.is_empty());
+
+        let shared = Arc::new((Mutex::new(st), Condvar::new()));
+        let ready_spec = parse_wait_for("SERVER_READY").unwrap();
+        let (_, _, _, rescued) = wait_for_session_condition_ex(&shared, &ready_spec, 150, None, None, false);
+        assert!(rescued, "follow-up read(wait_for) should rescue already-drained banner from recent_history");
+
+        // Advance watermark as `write` does; stale PROMPT> must NOT match a subsequent read(wait_for).
+        {
+            let mut g = lock_unpoisoned(&shared.0);
+            g.wait_history_since = g.end_offset();
+            g.exited = true;
+            g.stdout_eof = true;
+            g.stderr_eof = true;
+        }
+        let prompt_spec = parse_wait_for("PROMPT>").unwrap();
+        let (_, _, _, stale_hit) = wait_for_session_condition_ex(&shared, &prompt_spec, 150, None, None, true);
+        assert!(!stale_hit, "post-write read(wait_for) must not match stale pre-write PROMPT>");
+
+        // 4. peek returns recent_history without draining unread buf.
+        let mut st_peek = SessionOutputState::new(0);
+        st_peek.push_bytes(b"line1\nline2\nline3\n");
+        let shared_peek = Arc::new((Mutex::new(st_peek), Condvar::new()));
+        let (peeked, _, _, _) = wait_until_output_or_exit_ex(&shared_peek, 0, None, false);
+        assert_eq!(peeked, "line1\nline2\nline3\n");
+        assert!(!lock_unpoisoned(&shared_peek.0).buf.is_empty(), "peek must not drain unread buf");
     }
 }

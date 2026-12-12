@@ -248,6 +248,12 @@ struct SessionArgs {
     wait_for: Option<String>,
     /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
     timeout_ms: Option<u64>,
+    /// Non-destructive read from the 64 KB recent-history ring buffer (usable on "read"; default false)
+    peek: Option<bool>,
+    /// Return only the last N lines of cleaned output (usable on "read")
+    tail_lines: Option<usize>,
+    /// Optional response byte cap override (defaults to client cap; 0 disables truncation while still stripping ANSI/CR)
+    max_output_bytes: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -586,7 +592,9 @@ impl FastshMcp {
             })
         };
         let cancel_for_blocking = cancel_flag.clone();
-        let session_cap = self.default_run_cap_for_client(&client);
+        let session_cap = args
+            .max_output_bytes
+            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         let res = tokio::task::spawn_blocking(move || {
             let cancel_ref = Some(cancel_for_blocking.as_ref());
             match args.action.as_str() {
@@ -610,13 +618,17 @@ impl FastshMcp {
                         .id
                         .as_deref()
                         .ok_or_else(|| "session read requires `id`".to_string())?;
-                    sessions.read_opts_cancel_cap(
+                    sessions.read_with_opts_cancel(
                         id,
-                        args.wait_ms,
-                        args.wait_for.as_deref(),
-                        args.timeout_ms,
+                        session::SessionReadOpts {
+                            wait_ms: args.wait_ms,
+                            wait_for: args.wait_for.as_deref(),
+                            timeout_ms: args.timeout_ms,
+                            peek: args.peek.unwrap_or(false),
+                            tail_lines: args.tail_lines,
+                            max_output_bytes: Some(session_cap),
+                        },
                         cancel_ref,
-                        Some(session_cap),
                     )
                 }
                 "write" => {
