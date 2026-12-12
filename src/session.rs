@@ -20,6 +20,9 @@ const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
+/// Re-scan bound for `wait_for` regexes that can match `\n` (multi-line patterns such as `\r?\n`,
+/// `\s+`, `(?s).*`, or CRLF `^`/`$` anchors): keeps each incremental window O(1) in buffer size.
+const REGEX_SCAN_MULTILINE_OVERLAP_BYTES: usize = 16 * 1024;
 
 fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -109,17 +112,28 @@ impl SessionOutputState {
         }
     }
 
-    /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
-    /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
+    /// Extracts an incremental window starting before `cursor`, clamped at `floor_offset`,
+    /// aligned to a UTF-8 char boundary.
     /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64, floor_offset: u64) -> (String, u8, u64, u64) {
+    fn snapshot_window_from(
+        &self,
+        cursor: u64,
+        floor_offset: u64,
+        multiline: bool,
+    ) -> (String, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
             return (String::new(), b'\n', end, self.generation);
         }
+        let overlap = if multiline {
+            REGEX_SCAN_MULTILINE_OVERLAP_BYTES
+        } else {
+            REGEX_SCAN_OVERLAP_BYTES
+        };
         let floor = floor_offset.max(self.base_offset);
+        let floor_idx = (floor - self.base_offset).min(self.buf.len() as u64) as usize;
         let raw_from = cursor
-            .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
+            .saturating_sub(overlap as u64)
             .max(floor);
         let mut start_idx = (raw_from - self.base_offset) as usize;
         let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
@@ -136,9 +150,31 @@ impl SessionOutputState {
             }
         }
 
-        // Align to a newline inside [start_idx .. cursor_idx] so multi-line `^` anchors stay exact
-        // and no ANSI CSI sequence is split across the window start.
-        if start_idx > 0 && self.buf[start_idx - 1] != b'\n' {
+        if multiline {
+            // Widen backwards (bounded, never crossing `floor_idx`) to the preceding `\n` so no
+            // ANSI CSI sequence is split across the window start, keeping that terminator inside
+            // the window for `\r?\n` / `\r\n` patterns.
+            if start_idx > floor_idx && self.buf[start_idx - 1] != b'\n' {
+                let lo = start_idx
+                    .saturating_sub(REGEX_SCAN_OVERLAP_BYTES)
+                    .max(floor_idx);
+                match (lo..start_idx).rev().find(|&idx| self.buf[idx] == b'\n') {
+                    Some(nl) => start_idx = nl,
+                    None if lo == floor_idx => start_idx = floor_idx,
+                    None => {}
+                }
+            }
+            // Never split a `\r\n` pair at the window start, while never crossing `floor_idx`.
+            if start_idx > floor_idx
+                && start_idx < self.buf.len()
+                && self.buf[start_idx] == b'\n'
+                && self.buf[start_idx - 1] == b'\r'
+            {
+                start_idx -= 1;
+            }
+        } else if start_idx > floor_idx && self.buf[start_idx - 1] != b'\n' {
+            // Align to a newline inside [start_idx .. cursor_idx] so multi-line `^` anchors stay
+            // exact and no ANSI CSI sequence is split across the window start.
             if let Some(rel_nl) = (start_idx..cursor_idx).position(|idx| self.buf[idx] == b'\n') {
                 start_idx += rel_nl + 1;
             }
@@ -863,11 +899,22 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
     let matcher = RegexMatcherBuilder::new()
         .multi_line(true)
         .crlf(true)
+        // Clearing `line_terminator` AFTER `crlf(true)` keeps CRLF-aware `^`/`$` anchors while
+        // allowing `\r?\n`, `\r\n`, `\n`, and multi-line `wait_for` regexes on raw session output.
+        .line_terminator(None)
         .size_limit(2 * 1024 * 1024)
         .dfa_size_limit(2 * 1024 * 1024)
         .build(wait_for)
         .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))?;
     Ok(WaitForSpec::Regex(matcher))
+}
+
+/// Whether a compiled `wait_for` regex may consume `\n` (and so needs the wider multi-line scan
+/// window).
+fn regex_can_match_newline(matcher: &RegexMatcher) -> bool {
+    matcher
+        .non_matching_bytes()
+        .is_none_or(|set| !set.contains(b'\n'))
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -1002,6 +1049,7 @@ fn wait_for_session_condition(
         }
         WaitForSpec::Regex(matcher) => {
             let matched;
+            let multiline = regex_can_match_newline(matcher);
             let mut guard = lock_unpoisoned(lock);
             let floor_offset = start_cursor
                 .unwrap_or(guard.base_offset)
@@ -1016,7 +1064,7 @@ fn wait_for_session_condition(
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor, floor_offset);
+                        guard.snapshot_window_from(scan_cursor, floor_offset, multiline);
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
@@ -1965,7 +2013,7 @@ mod tests {
         let mut cursor = 0u64;
         for _ in 0..256 {
             st.push_bytes(line.as_bytes());
-            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0);
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0, false);
             assert_eq!(prev_byte, b'\n');
             assert!(
                 win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
@@ -1975,7 +2023,7 @@ mod tests {
             cursor = end;
         }
         st.push_bytes(b"READY_TOKEN\n");
-        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0);
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0, false);
         assert_eq!(prev_byte, b'\n');
         assert!(win.contains("READY_TOKEN"));
 
@@ -2131,5 +2179,110 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wait_for_allows_cr_lf_and_multiline_regexes_while_keeping_crlf_anchors_issue96() {
+        let expect_regex = |pat: &str| match parse_wait_for(pat).unwrap_or_else(|e| panic!("{pat}: {e}")) {
+            WaitForSpec::Regex(m) => m,
+            WaitForSpec::Port(_) => panic!("expected regex for {pat}"),
+        };
+
+        let spec_opt = parse_wait_for(r"DONE_STEP\r?\nPS ").unwrap();
+        let m_opt = match &spec_opt {
+            WaitForSpec::Regex(m) => m,
+            WaitForSpec::Port(_) => panic!("expected regex"),
+        };
+        assert!(m_opt.is_match(b"DONE_STEP\r\nPS ").unwrap());
+        assert!(m_opt.is_match(b"DONE_STEP\nPS ").unwrap());
+        assert!(!m_opt.is_match(b"DONE_STEP PS ").unwrap());
+
+        let m_crlf = expect_regex(r"DONE_STEP\r\nPS ");
+        assert!(m_crlf.is_match(b"DONE_STEP\r\nPS ").unwrap());
+        assert!(!m_crlf.is_match(b"DONE_STEP\nPS ").unwrap());
+
+        let m_anch = expect_regex(r"^ANCHORED$");
+        assert!(m_anch.is_match(b"ANCHORED\r\n").unwrap());
+        assert!(m_anch.is_match(b"first\r\nANCHORED\r\nlast").unwrap());
+        assert!(!m_anch.is_match(b"xANCHORED\r\n").unwrap());
+
+        let shared = Arc::new((
+            Mutex::new(SessionOutputState {
+                buf: VecDeque::new(),
+                base_offset: 0,
+                exited: false,
+                exit_code: None,
+                stdout_eof: false,
+                stderr_eof: false,
+                generation: 0,
+            }),
+            Condvar::new(),
+        ));
+        let sh_bg = shared.clone();
+        let writer = thread::spawn(move || {
+            let push = |bytes: &[u8]| {
+                let (lock, cvar) = &*sh_bg;
+                let mut g = lock_unpoisoned(lock);
+                g.push_bytes(bytes);
+                cvar.notify_all();
+            };
+            push(b"DONE_STEP\r");
+            thread::sleep(Duration::from_millis(15));
+            push(b"\n\x1b[32mPS \x1b[0m");
+        });
+        let (stream_out, _, _, matched) =
+            wait_for_session_condition(&shared, &spec_opt, 2000, None, None);
+        writer.join().unwrap();
+        assert!(matched, "expected split CRLF + ANSI chunk to match DONE_STEP\\r?\\nPS ");
+        assert!(stream_out.contains("DONE_STEP"), "got: {stream_out:?}");
+    }
+
+    #[test]
+    fn wait_for_multiline_window_respects_floor_offset() {
+        let spec = parse_wait_for(r"DONE_STEP\r?\nPS ").unwrap();
+        let mut st = SessionOutputState {
+            buf: VecDeque::new(),
+            base_offset: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+        };
+        // Pre-write output ends with DONE_STEP\r\n; floor_offset is right after it.
+        st.push_bytes(b"DONE_STEP\r\n");
+        let floor = st.end_offset();
+        // Post-write output starts with PS  (split across cursor boundary, must NOT stitch pre-write DONE_STEP).
+        st.push_bytes(b"PS ");
+        st.exited = true;
+        st.stdout_eof = true;
+        st.stderr_eof = true;
+        let shared = Arc::new((Mutex::new(st), Condvar::new()));
+        let (_, _, _, stale_matched) =
+            wait_for_session_condition(&shared, &spec, 200, Some(floor), None);
+        assert!(
+            !stale_matched,
+            "multiline window must not reach before floor_offset into pre-write output"
+        );
+
+        // Also verify `snapshot_window_from` with `multiline = true` never steps back across
+        // `floor_offset` even when `floor_offset` splits `\r\n` or `cursor` advances past overlap.
+        let mut st2 = SessionOutputState {
+            buf: VecDeque::new(),
+            base_offset: 0,
+            exited: false,
+            exit_code: None,
+            stdout_eof: false,
+            stderr_eof: false,
+            generation: 0,
+        };
+        st2.push_bytes(b"STALE_PRE\r");
+        let floor2 = st2.end_offset();
+        st2.push_bytes(b"\nPOST_LINE\r\n");
+        let (win2, _, _, _) = st2.snapshot_window_from(floor2, floor2, true);
+        assert!(
+            !win2.contains("STALE_PRE") && !win2.starts_with('\r'),
+            "multiline window stepped back before floor_offset across CRLF: {win2:?}"
+        );
     }
 }
