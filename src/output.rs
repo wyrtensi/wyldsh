@@ -191,11 +191,11 @@ pub fn collapse_carriage_returns(input: &str) -> String {
     out
 }
 
-/// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences and collapses
-/// intra-line `\r` progress overwrites while preserving plain UTF-8 text and `\r\n`.
-pub fn strip_ansi(input: &str) -> String {
+/// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences while preserving
+/// plain UTF-8 text and raw carriage returns (`\r`).
+pub fn strip_ansi_only(input: &str) -> String {
     if !input.as_bytes().contains(&0x1b) {
-        return collapse_carriage_returns(input);
+        return input.to_string();
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -283,8 +283,13 @@ pub fn strip_ansi(input: &str) -> String {
             i += 1;
         }
     }
-    let plain = String::from_utf8(out)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// Strips ANSI/VT escape sequences and collapses intra-line `\r` progress overwrites while
+/// preserving plain UTF-8 text and `\r\n`.
+pub fn strip_ansi(input: &str) -> String {
+    let plain = strip_ansi_only(input);
     collapse_carriage_returns(&plain)
 }
 
@@ -1795,12 +1800,17 @@ pub(crate) struct StreamBody {
 
 impl StreamBody {
     pub(crate) fn from_run_for_codec(out: &RunOutput, compact: bool, codec: &OutputCodec) -> Self {
-        let fold_stdout = compact && !codec.is_exact();
-        let clean_stream = |raw: &str, do_fold: bool| -> String {
+        let is_exact = codec.is_exact();
+        let fold_stdout = compact && !is_exact;
+        let clean_stream = |raw: &str, do_fold: bool, preserve_cr: bool| -> String {
             if raw.is_empty() {
                 return String::new();
             }
-            let cleaned = strip_ansi(raw);
+            let cleaned = if preserve_cr {
+                strip_ansi_only(raw)
+            } else {
+                strip_ansi(raw)
+            };
             if do_fold {
                 fold_compact(&cleaned)
             } else {
@@ -1808,8 +1818,8 @@ impl StreamBody {
             }
         };
         Self {
-            stdout: clean_stream(&out.stdout, fold_stdout),
-            stderr: clean_stream(&out.stderr, compact),
+            stdout: clean_stream(&out.stdout, fold_stdout, is_exact),
+            stderr: clean_stream(&out.stderr, compact, false),
         }
     }
 
@@ -5266,5 +5276,24 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert!(capped.len() <= 2_400, "exceeded cap: {}", capped.len());
         assert!(capped.contains("error[E0425]: cannot find value `missing_sym`"));
         assert!(capped.contains("Traceback (most recent call last)"));
+    }
+
+    #[test]
+    fn exact_codec_preserves_bare_cr_while_non_exact_collapses_progress() {
+        let out = mk_run("alpha\rbeta\n");
+        let exact = StreamBody::from_run_for_codec(
+            &out,
+            false,
+            &OutputCodec::ExactRead {
+                kind: ExactReadKind::Cat,
+                single_file: None,
+            },
+        );
+        assert_eq!(
+            exact.stdout, "alpha\rbeta\n",
+            "exact codec must not discard text before bare CR"
+        );
+        let non_exact = StreamBody::from_run_for_codec(&out, false, &OutputCodec::Auto);
+        assert_eq!(non_exact.stdout, "beta\n");
     }
 }

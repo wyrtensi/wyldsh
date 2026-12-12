@@ -5237,12 +5237,13 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
             return Ok(quick_error_output(start, "command cancelled", 124));
         }
-        let res = crate::ps_worker::run_powershell(
+        let res = crate::ps_worker::run_powershell_with_cancel(
             ps_script,
             &resolved_cwd,
             extra_env,
             timeout_ms,
             start,
+            cancel,
         )
         .await;
         workspace_cache::global().invalidate_tree(&resolved_cwd);

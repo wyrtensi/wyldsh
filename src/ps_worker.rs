@@ -56,6 +56,72 @@ const PS_VERBS: &[&str] = &[
     "trace",
 ];
 
+/// PowerShell-specific nouns recognized even when a cmdlet is typed in lowercase
+/// (e.g. `get-childitem`, `select-object`, `invoke-restmethod`), while excluding generic
+/// hyphenated POSIX/PATH CLIs (`get-token`, `set-env`, `format-patch`, `trace-cmd`).
+const PS_COMMON_NOUNS: &[&str] = &[
+    "childitem",
+    "content",
+    "item",
+    "itemproperty",
+    "itempropertyvalue",
+    "location",
+    "process",
+    "service",
+    "command",
+    "variable",
+    "acl",
+    "date",
+    "host",
+    "member",
+    "object",
+    "path",
+    "webrequest",
+    "restmethod",
+    "expression",
+    "netconnection",
+    "nettcpconnection",
+    "netipaddress",
+    "ciminstance",
+    "wmiobject",
+    "executionpolicy",
+    "module",
+    "package",
+    "event",
+    "winevent",
+    "scheduledtask",
+    "archive",
+    "filehash",
+    "clipboard",
+    "volume",
+    "disk",
+    "partition",
+    "computerinfo",
+    "hotfix",
+    "localuser",
+    "localgroup",
+    "alias",
+    "psdrive",
+    "pssession",
+    "credential",
+    "securestring",
+    "json",
+    "csv",
+    "xml",
+    "html",
+    "string",
+    "table",
+    "list",
+    "output",
+    "error",
+    "warning",
+    "verbose",
+    "debug",
+    "file",
+    "null",
+    "sleep",
+];
+
 /// Compound `Verb-Noun` cmdlets whose verb alone could overlap with a non-PS binary name,
 /// so we match the exact PowerShell cmdlet name (case-insensitive).
 const PS_EXACT_CMDLETS: &[&str] = &[
@@ -196,19 +262,29 @@ fn is_ps_cmdlet_token(token: &str) -> bool {
     if PS_EXACT_CMDLETS.contains(&low.as_str()) {
         return true;
     }
-    let Some((verb, noun)) = low.split_once('-') else {
+    let Some((raw_verb, raw_noun)) = clean.split_once('-') else {
         return false;
     };
-    if noun.len() < 2 || noun.contains('-') {
+    if raw_verb.is_empty() || raw_noun.len() < 2 || raw_noun.contains('-') {
         return false;
     }
-    if !noun.bytes().all(|b| b.is_ascii_alphanumeric()) {
+    if !raw_noun.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return false;
     }
-    if !noun.as_bytes()[0].is_ascii_alphabetic() {
+    let verb_first = raw_verb.as_bytes()[0];
+    let noun_first = raw_noun.as_bytes()[0];
+    if !noun_first.is_ascii_alphabetic() {
         return false;
     }
-    PS_VERBS.contains(&verb)
+    let verb_low = raw_verb.to_ascii_lowercase();
+    if !PS_VERBS.contains(&verb_low.as_str()) {
+        return false;
+    }
+    // Accept PascalCase `<UpperVerb>-<UpperNoun>` for any PowerShell cmdlet, or lowercase
+    // `<verb>-<noun>` when the noun is a known PowerShell noun (never matching generic CLI
+    // tools like `get-token`, `set-env`, `format-patch`, `trace-cmd`, `show-stats`, `get-deps`).
+    (verb_first.is_ascii_uppercase() && noun_first.is_ascii_uppercase())
+        || PS_COMMON_NOUNS.contains(&raw_noun.to_ascii_lowercase().as_str())
 }
 
 fn has_powershell_markers(s: &str) -> bool {
@@ -217,6 +293,7 @@ fn has_powershell_markers(s: &str) -> bool {
     let mut i = 0usize;
     let mut in_single = false;
     let mut in_double = false;
+    let mut ps_escaped_dq_open = false;
     let mut at_cmd_pos = true;
     let mut prev_ps_operand = false;
 
@@ -237,9 +314,22 @@ fn has_powershell_markers(s: &str) -> bool {
 
         if in_double {
             if b == b'`' && i + 1 < len {
-                // Do not let a POSIX double-quoted string ending with a literal backtick (`"foo`"`)
-                // swallow its closing quote when no subsequent `"` exists.
-                if bytes[i + 1] != b'"' || bytes[i + 2..].contains(&b'"') {
+                if bytes[i + 1] == b'"' {
+                    let after = bytes.get(i + 2).copied();
+                    let followed_by_sep = after.is_none_or(|c| {
+                        matches!(c, b' ' | b'\t' | b';' | b'&' | b'|' | b')' | b'>' | b'<' | b'\r' | b'\n')
+                    });
+                    if ps_escaped_dq_open {
+                        ps_escaped_dq_open = false;
+                        i += 2;
+                        continue;
+                    } else if !followed_by_sep && bytes[i + 2..].contains(&b'"') {
+                        ps_escaped_dq_open = true;
+                        i += 2;
+                        continue;
+                    }
+                    // Otherwise treat `"` as closing a POSIX double-quoted string ending with `` ` ``.
+                } else {
                     i += 2;
                     continue;
                 }
@@ -250,6 +340,7 @@ fn has_powershell_markers(s: &str) -> bool {
             }
             if b == b'"' {
                 in_double = false;
+                ps_escaped_dq_open = false;
                 i += 1;
                 continue;
             }
@@ -746,6 +837,7 @@ impl PsWorker {
         cwd: &Path,
         extra_env: Option<&HashMap<OsString, OsString>>,
         timeout_ms: Option<u64>,
+        cancel: Option<&crate::shell::CancelHandle>,
     ) -> Result<(i32, String, String, bool, usize), String> {
         let nonce = format!(
             "{}_{}",
@@ -787,29 +879,52 @@ impl PsWorker {
         let mut exit_code: i32 = 0;
 
         while !(stdout_done && stderr_done) {
-            let msg = match deadline {
-                Some(dl) => {
+            if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
+                let helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
+                self.kill();
+                return Ok((124, stdout_buf, stderr_buf, false, helpers));
+            }
+            let wait_step = match (deadline, cancel.is_some()) {
+                (Some(dl), has_cancel) => {
                     let now = Instant::now();
                     if now >= dl {
                         let helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
                         self.kill();
                         return Ok((124, stdout_buf, stderr_buf, true, helpers));
                     }
-                    match self.rx.recv_timeout(dl.duration_since(now)) {
-                        Ok(m) => m,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let rem = dl.duration_since(now);
+                    Some(if has_cancel {
+                        rem.min(Duration::from_millis(25))
+                    } else {
+                        rem
+                    })
+                }
+                (None, true) => Some(Duration::from_millis(25)),
+                (None, false) => None,
+            };
+            let msg = match wait_step {
+                Some(dur) => match self.rx.recv_timeout(dur) {
+                    Ok(m) => m,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.is_some_and(crate::shell::CancelHandle::is_cancelled) {
+                            let helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
+                            self.kill();
+                            return Ok((124, stdout_buf, stderr_buf, false, helpers));
+                        }
+                        if deadline.is_some_and(|dl| Instant::now() >= dl) {
                             let helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
                             self.kill();
                             return Ok((124, stdout_buf, stderr_buf, true, helpers));
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            let helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
-                            self.alive = false;
-                            let code = runner_win::wait_process_exit(&self.process);
-                            return Ok((code, stdout_buf, stderr_buf, false, helpers));
-                        }
+                        continue;
                     }
-                }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        let helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
+                        self.alive = false;
+                        let code = runner_win::wait_process_exit(&self.process);
+                        return Ok((code, stdout_buf, stderr_buf, false, helpers));
+                    }
+                },
                 None => match self.rx.recv() {
                     Ok(m) => m,
                     Err(_) => {
@@ -979,12 +1094,24 @@ fn pool() -> &'static PsWorkerPool {
 }
 
 /// Runs a PowerShell script inside the warm persistent worker pool.
+#[cfg(test)]
 pub async fn run_powershell(
     script: &str,
     cwd: &Path,
     extra_env: Option<&HashMap<OsString, OsString>>,
     timeout_ms: Option<u64>,
     start: Instant,
+) -> anyhow::Result<RunOutput> {
+    run_powershell_with_cancel(script, cwd, extra_env, timeout_ms, start, None).await
+}
+
+pub async fn run_powershell_with_cancel(
+    script: &str,
+    cwd: &Path,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    timeout_ms: Option<u64>,
+    start: Instant,
+    cancel: Option<crate::shell::CancelHandle>,
 ) -> anyhow::Result<RunOutput> {
     let script_owned = script.to_string();
     let cwd_owned = cwd.to_path_buf();
@@ -995,7 +1122,13 @@ pub async fn run_powershell(
             move || -> Result<(i32, String, String, bool, usize, bool), String> {
                 let p = pool();
                 let (mut worker, was_warm) = p.acquire()?;
-                let res = worker.run(&script_owned, &cwd_owned, extra_owned.as_ref(), timeout_ms);
+                let res = worker.run(
+                    &script_owned,
+                    &cwd_owned,
+                    extra_owned.as_ref(),
+                    timeout_ms,
+                    cancel.as_ref(),
+                );
                 match res {
                     Ok((code, out, err, to, reaped)) => {
                         if worker.alive && !to && reaped == 0 {
@@ -1003,12 +1136,17 @@ pub async fn run_powershell(
                         }
                         Ok((code, out, err, to, reaped, was_warm))
                     }
-                    Err(_) if was_warm => {
+                    Err(_) if was_warm && !cancel.as_ref().is_some_and(crate::shell::CancelHandle::is_cancelled) => {
                         // Warm worker died before receiving the request; retry once with a fresh worker.
                         drop(worker);
                         let (mut fresh, _) = p.acquire()?;
-                        let (code, out, err, to, reaped) =
-                            fresh.run(&script_owned, &cwd_owned, extra_owned.as_ref(), timeout_ms)?;
+                        let (code, out, err, to, reaped) = fresh.run(
+                            &script_owned,
+                            &cwd_owned,
+                            extra_owned.as_ref(),
+                            timeout_ms,
+                            cancel.as_ref(),
+                        )?;
                         if fresh.alive && !to && reaped == 0 {
                             p.release(fresh);
                         }
@@ -1373,5 +1511,52 @@ mod tests {
         assert!(detect_powershell(r#"echo "foo`" && Get-ChildItem ."#).is_some());
         // Valid PowerShell escaped quote inside double quotes still does not prematurely close.
         assert!(detect_powershell(r#"echo "a `"Get-Item`" b""#).is_none());
+    }
+
+    #[test]
+    fn detect_powershell_rejects_lowercase_cli_tools_and_preserves_posix_backtick_quotes() {
+        for posix_cmd in [
+            "get-token --json",
+            "set-env FOO=1",
+            "format-patch HEAD~1",
+            "trace-cmd record",
+            "show-stats --all",
+            "git status && get-deps",
+            r#"echo "foo`" && echo "bar""#,
+        ] {
+            assert!(
+                detect_powershell(posix_cmd).is_none(),
+                "POSIX command falsely routed to PowerShell: {posix_cmd}"
+            );
+        }
+        assert!(detect_powershell("Get-ChildItem .").is_some());
+        assert!(detect_powershell("get-childitem .").is_some());
+        assert!(detect_powershell(r#"echo "foo`" && Get-ChildItem ."#).is_some());
+    }
+
+    #[tokio::test]
+    async fn powershell_cancel_handle_aborts_inflight_command() {
+        let cancel = crate::shell::CancelHandle::new();
+        let cancel_bg = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_bg.cancel();
+        });
+        let t0 = Instant::now();
+        let res = crate::shell::run_command_with_root_cancel(
+            "ps: Start-Sleep -Seconds 10; Write-Output 'never'",
+            None,
+            Some(15_000),
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 124, "expected cancelled exit 124, got {}", res.exit_code);
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "cancellation did not abort in-flight PowerShell promptly: {:?}",
+            t0.elapsed()
+        );
     }
 }

@@ -5576,4 +5576,19 @@ mod tests {
         assert!(exec::maybe_inject_ssh_batch_mode(ssh, &ver, false).is_none());
         assert!(exec::maybe_inject_ssh_batch_mode(Path::new("git.exe"), &args, false).is_none());
     }
+
+    #[tokio::test]
+    async fn grep_bre_treats_backslash_as_literal_inside_bracket_expression() {
+        let r1 = run_command(r#"printf '\\a\n' | grep '[\]a'"#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout.trim(), r"\a");
+
+        let r2 = run_command(r#"printf '\\\n' | grep '[\a]'"#, None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert_eq!(r2.stdout.trim(), r"\");
+    }
 }

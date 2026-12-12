@@ -452,7 +452,10 @@ fn maybe_refresh_cached_path(current_path: Option<&OsStr>) -> Option<OsString> {
     }
     LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
 
-    let reg_path = read_registry_combined_path()?;
+    let Some(reg_path) = read_registry_combined_path() else {
+        *refreshed_lock.write() = None;
+        return None;
+    };
     let mut seen_lower: Vec<String> = Vec::new();
     let mut merged: Vec<PathBuf> = Vec::new();
 
@@ -482,10 +485,14 @@ fn maybe_refresh_cached_path(current_path: Option<&OsStr>) -> Option<OsString> {
     }
 
     if merged.len() == initial_count {
+        *refreshed_lock.write() = None;
         return None;
     }
 
-    let joined = std::env::join_paths(merged).ok()?;
+    let Ok(joined) = std::env::join_paths(merged) else {
+        *refreshed_lock.write() = None;
+        return None;
+    };
     *refreshed_lock.write() = Some(joined.clone());
     Some(joined)
 }
@@ -724,11 +731,15 @@ pub fn resolve_executable(
         }
     }
 
+    let mut refreshed_has_relative = false;
     if found.is_none() {
         if let Some(updated_path) = maybe_refresh_cached_path(path_var) {
             for seg in std::env::split_paths(&updated_path) {
                 if seg.as_os_str().is_empty() {
                     continue;
+                }
+                if !seg.is_absolute() {
+                    refreshed_has_relative = true;
                 }
                 let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
                 if search_dirs.iter().any(|d| d == &dir) {
@@ -751,7 +762,7 @@ pub fn resolve_executable(
         if guard.len() >= 256 {
             guard.clear();
         }
-        let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
+        let is_global = resolved.parent() != Some(cwd) && !path_has_relative && !refreshed_has_relative;
         let store_cwd = if is_global { String::new() } else { cwd_key };
         // Drop caller's `cwd` (index 0) from global `prefix_dirs` unless `cwd` is itself
         // an entry in `PATH`, so deleting caller1's directory does not spuriously invalidate
@@ -1371,7 +1382,11 @@ fn is_allowed_shim_boilerplate_line(trimmed: &str) -> bool {
         && !low.contains('&')
         && !low.contains('|')
     {
-        return true;
+        let known_node_guard = low.contains("node.exe")
+            || low.contains("%node_exe%")
+            || low.contains("%npm_prefix_npm_cli_js%")
+            || low.contains("%npm_prefix_npx_cli_js%");
+        return known_node_guard;
     }
     if low.starts_with("for /f ")
         && low.contains("%npm_prefix_js%")
@@ -1553,7 +1568,7 @@ fn parse_cmd_shim_uncached(
                     .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-                if !is_exe || !exe_path.is_file() {
+                if !exe_path.is_absolute() || !is_exe || !exe_path.is_file() {
                     return None;
                 }
                 CmdShimTarget {
@@ -1585,7 +1600,7 @@ fn parse_cmd_shim_uncached(
                         return None;
                     }
                     let p = PathBuf::from(expanded);
-                    if !is_node_script_file(&p) {
+                    if !p.is_absolute() || !is_node_script_file(&p) {
                         return None;
                     }
                     p
@@ -3630,5 +3645,64 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&isolated_dir);
+    }
+
+    #[test]
+    fn refreshed_path_clears_stale_cache_when_registry_adds_nothing() {
+        let _ = cached_process_env();
+        let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
+        *refreshed_lock.write() = Some(OsString::from(r"C:\stale_nonexistent_dir_xyz"));
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+
+        // Call maybe_refresh_cached_path with global PATH (already synced with Registry, or
+        // returning None when no new dirs are added): stale REFRESHED_PATH must not remain!
+        let global_path = cached_process_env_ref()
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.as_os_str());
+        let res = maybe_refresh_cached_path(global_path);
+        if res.is_none() {
+            assert!(
+                refreshed_lock.read().is_none(),
+                "stale REFRESHED_PATH persisted after Registry added zero new dirs: {:?}",
+                *refreshed_lock.read()
+            );
+        }
+    }
+
+    #[test]
+    fn cmd_shim_rejects_arbitrary_if_exist_and_relative_target_paths() {
+        let base =
+            std::env::temp_dir().join(format!("fastsh_shim_guard_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let fake_exe = base.join("app.exe");
+        std::fs::write(&fake_exe, b"MZ").unwrap();
+
+        let cond_cmd = base.join("guarded.cmd");
+        std::fs::write(
+            &cond_cmd,
+            "@ECHO off\r\nIF NOT EXIST \"%~dp0\\lock\" (\r\n  \"%~dp0\\app.exe\" %*\r\n)\r\n",
+        )
+        .unwrap();
+
+        let cwd_rel_name = format!("fastsh_rel_target_{}.exe", std::process::id());
+        let cwd_rel_exe = std::env::current_dir().unwrap().join(&cwd_rel_name);
+        std::fs::write(&cwd_rel_exe, b"MZ").unwrap();
+        let rel_cmd = base.join("rel.cmd");
+        std::fs::write(&rel_cmd, format!("@ECHO off\r\n\"{cwd_rel_name}\" %*\r\n")).unwrap();
+
+        let clean_env = HashMap::new();
+        assert!(
+            try_resolve_cmd_shim(&cond_cmd, &clean_env).is_none(),
+            "arbitrary IF NOT EXIST conditional .cmd must not bypass cmd.exe"
+        );
+        assert!(
+            try_resolve_cmd_shim(&rel_cmd, &clean_env).is_none(),
+            "relative-path .cmd target must not validate against process CWD"
+        );
+
+        let _ = std::fs::remove_file(&cwd_rel_exe);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

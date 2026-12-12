@@ -1321,9 +1321,23 @@ fn basic_regex_to_rust(pattern: &str) -> String {
     let mut class_state = super::RegexClassState::default();
     while let Some(ch) = chars.next() {
         let next = chars.peek().copied();
+        if class_state.in_class() {
+            // Inside a POSIX BRE bracket expression `[...]`, `\` is literal (not an escape),
+            // and a bare `[` not starting `[:`, `[.`, or `[=` is literal; Rust's regex engine
+            // requires escaping both as `\\` and `\[`.
+            if ch == '\\' {
+                translated.push_str("\\\\");
+            } else if ch == '[' && !matches!(next, Some(':' | '.' | '=')) {
+                translated.push_str("\\[");
+            } else {
+                translated.push(ch);
+            }
+            class_state.step(ch, next);
+            continue;
+        }
         if ch == '\\' {
             let escaped = chars.next();
-            if class_state.in_class() || !escaped.is_some_and(|c| OPERATORS.contains(c)) {
+            if !escaped.is_some_and(|c| OPERATORS.contains(c)) {
                 translated.push('\\');
             }
             if let Some(escaped) = escaped {
@@ -1340,22 +1354,11 @@ fn basic_regex_to_rust(pattern: &str) -> String {
             }
             continue;
         }
-        if class_state.in_class() {
-            // Inside a POSIX bracket expression `[...]`, a bare `[` not starting `[:`, `[.`, or `[=`
-            // is a literal character; Rust's regex engine requires escaping it as `\[`.
-            if ch == '[' && !matches!(next, Some(':' | '.' | '=')) {
-                translated.push_str("\\[");
-            } else {
-                translated.push(ch);
-            }
-            class_state.step(ch, next);
-        } else {
-            if OPERATORS.contains(ch) {
-                translated.push('\\');
-            }
-            translated.push(ch);
-            class_state.step(ch, next);
+        if OPERATORS.contains(ch) {
+            translated.push('\\');
         }
+        translated.push(ch);
+        class_state.step(ch, next);
     }
     translated
 }

@@ -1255,7 +1255,7 @@ fn wait_for_session_condition_ex(
                 let hist = guard.wait_history_string();
                 if !hist.is_empty() {
                     drop(guard);
-                    let cleaned_hist = output::strip_ansi(&hist);
+                    let cleaned_hist = output::strip_ansi_only(&hist);
                     let hist_hit = matcher.is_match(cleaned_hist.as_bytes()).unwrap_or(false);
                     guard = lock_unpoisoned(lock);
                     if hist_hit {
@@ -1269,7 +1269,7 @@ fn wait_for_session_condition_ex(
                 }
             }
             let floor_offset = start_cursor
-                .unwrap_or(guard.base_offset)
+                .unwrap_or(guard.wait_history_since)
                 .max(guard.base_offset);
             let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
@@ -1285,7 +1285,7 @@ fn wait_for_session_condition_ex(
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
-                        let cleaned = output::strip_ansi(&snap);
+                        let cleaned = output::strip_ansi_only(&snap);
                         let is_hit = if prev_byte == b'\n' {
                             matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
                         } else {
@@ -2586,5 +2586,40 @@ mod tests {
         let (peeked, _, _, _) = wait_until_output_or_exit_ex(&shared_peek, 0, None, false);
         assert_eq!(peeked, "line1\nline2\nline3\n");
         assert!(!lock_unpoisoned(&shared_peek.0).buf.is_empty(), "peek must not drain unread buf");
+    }
+
+    #[test]
+    fn session_wait_for_preserves_bare_cr_and_respects_wait_history_since_with_unread_buf() {
+        // 1. Bare CR in output must not be collapsed before wait_for regex matching.
+        let mut st_cr = SessionOutputState::new(0);
+        st_cr.push_bytes(b"READY_TOKEN\rspinner 10%\n");
+        st_cr.exited = true;
+        st_cr.stdout_eof = true;
+        st_cr.stderr_eof = true;
+        let shared_cr = Arc::new((Mutex::new(st_cr), Condvar::new()));
+        let spec_cr = parse_wait_for(r"READY_TOKEN\rspinner").unwrap();
+        let (_, _, _, cr_matched) =
+            wait_for_session_condition_ex(&shared_cr, &spec_cr, 200, None, None, true);
+        assert!(
+            cr_matched,
+            "wait_for regex matching bare CR / overwritten line must match before CR collapse"
+        );
+
+        // 2. Unread pre-write bytes still sitting in `buf` must NOT match post-write read(wait_for).
+        let mut st_unread = SessionOutputState::new(0);
+        st_unread.push_bytes(b"PROMPT>\n");
+        // Simulate `write`: advances wait_history_since WITHOUT draining `buf`.
+        st_unread.wait_history_since = st_unread.end_offset();
+        st_unread.exited = true;
+        st_unread.stdout_eof = true;
+        st_unread.stderr_eof = true;
+        let shared_unread = Arc::new((Mutex::new(st_unread), Condvar::new()));
+        let spec_prompt = parse_wait_for("PROMPT>").unwrap();
+        let (_, _, _, stale_matched) =
+            wait_for_session_condition_ex(&shared_unread, &spec_prompt, 200, None, None, true);
+        assert!(
+            !stale_matched,
+            "post-write read(wait_for) must not match stale unread pre-write bytes in buf"
+        );
     }
 }
