@@ -411,7 +411,8 @@ impl FastshMcp {
         )
         .await
         {
-            Ok(out) => {
+            Ok(mut out) => {
+                metrics::attach_replaceable_hint(&mut out, &args.cmd);
                 let measured = output::format_capped_run_measured_for_cmd_opt(
                     &out,
                     Some(&args.cmd),
@@ -516,7 +517,7 @@ impl FastshMcp {
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let batch_out = shell::run_batch_with_opts_cancel(
+        let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
@@ -524,6 +525,7 @@ impl FastshMcp {
             Some(cancel),
         )
         .await;
+        metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         let measured =
             output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
@@ -912,6 +914,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
+            metrics::attach_replaceable_hint(&mut out, &cmd);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
