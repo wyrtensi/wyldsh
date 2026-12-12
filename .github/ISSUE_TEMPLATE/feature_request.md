@@ -9,7 +9,7 @@ labels: enhancement
 What repetitive Windows or AI-agent workflow currently breaks, stalls, or wastes tokens?
 
 ## Proposed Solution
-Describe the smallest clean CLI flag, built-in behavior, or MCP improvement (note: `fastsh mcp` intentionally stays at 3 tools: `run`, `run_batch`, `session`).
+Describe the smallest clean CLI flag, built-in behavior, or MCP improvement (note: `wyldsh mcp` intentionally stays at 3 tools: `run`, `run_batch`, `session`).
 
 ## Example Usage
 ```bash

@@ -516,34 +516,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
-name = "fastsh"
-version = "1.4.3"
-dependencies = [
- "aho-corasick",
- "anyhow",
- "clap",
- "deno_task_shell",
- "encoding_rs",
- "futures",
- "glob",
- "grep-matcher",
- "grep-regex",
- "grep-searcher",
- "htmd",
- "ignore",
- "memchr",
- "parking_lot",
- "reqwest",
- "rmcp",
- "schemars",
- "serde",
- "serde_json",
- "tokio",
- "which",
- "windows-sys 0.61.2",
-]
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2578,6 +2550,34 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "wyldsh"
+version = "1.0.0"
+dependencies = [
+ "aho-corasick",
+ "anyhow",
+ "clap",
+ "deno_task_shell",
+ "encoding_rs",
+ "futures",
+ "glob",
+ "grep-matcher",
+ "grep-regex",
+ "grep-searcher",
+ "htmd",
+ "ignore",
+ "memchr",
+ "parking_lot",
+ "reqwest",
+ "rmcp",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+ "which",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "yoke"

@@ -295,7 +295,7 @@ struct CustomLocalePack {
 }
 
 fn default_locales_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("FASTSH_LOCALES_DIR") {
+    if let Ok(p) = crate::env_var_compat("WYLDSH_LOCALES_DIR", "FASTSH_LOCALES_DIR") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
@@ -303,10 +303,10 @@ fn default_locales_dir() -> PathBuf {
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("locales");
+            return PathBuf::from(local).join("wyldsh").join("locales");
         }
     }
-    std::env::temp_dir().join("fastsh").join("locales")
+    std::env::temp_dir().join("wyldsh").join("locales")
 }
 
 fn is_valid_lang_code(stem: &str) -> bool {
@@ -511,9 +511,9 @@ fn render_ui_html(token: &str, locales_dir: &Path) -> String {
         .unwrap_or_else(|_| "null".to_string());
     let safe_savings = escape_json_for_inline_script(&savings_raw);
     UI_HTML_TEMPLATE
-        .replace("__FASTSH_CSRF_TOKEN__", token)
-        .replace("__FASTSH_SAVINGS_CONFIG__", &safe_savings)
-        .replace("__FASTSH_CUSTOM_LOCALES__", &safe_json)
+        .replace("__WYLDSH_CSRF_TOKEN__", token)
+        .replace("__WYLDSH_SAVINGS_CONFIG__", &safe_savings)
+        .replace("__WYLDSH_CUSTOM_LOCALES__", &safe_json)
 }
 
 pub fn start_ui_server_background(
@@ -583,10 +583,10 @@ fn find_chromium_app_browser() -> Option<PathBuf> {
 pub(crate) fn app_profile_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("ui-profile");
+            return PathBuf::from(local).join("wyldsh").join("ui-profile");
         }
     }
-    std::env::temp_dir().join("fastsh-ui-profile")
+    std::env::temp_dir().join("wyldsh-ui-profile")
 }
 
 fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
@@ -651,7 +651,7 @@ fn is_double_click_ui_disabled_val(v: &str) -> bool {
 
 #[cfg(windows)]
 pub fn launched_by_explorer_double_click() -> bool {
-    if install::env_flag_enabled("FASTSH_NO_DOUBLE_CLICK_UI") {
+    if crate::env_flag_compat("WYLDSH_NO_DOUBLE_CLICK_UI", "FASTSH_NO_DOUBLE_CLICK_UI") {
         return false;
     }
     let mut pids = [0u32; 4];
@@ -804,7 +804,7 @@ pub fn run_ui_server_with_range(
             query_parts.join("&")
         )
     };
-    println!("fastsh ui listening on {url} (Ctrl+C or close window to exit)");
+    println!("wyldsh ui listening on {url} (Ctrl+C or close window to exit)");
     let _watchdog = if !no_open {
         let app_child = launch_ui_window(&url, browser);
         Some(spawn_ui_watchdog_with_timings(
@@ -1040,14 +1040,14 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
         .map_or((req.target.as_str(), ""), |(p, q)| (p, q));
 
     if req.method == "POST" {
-        let supplied = req.headers.get("x-fastsh-token").map(String::as_str);
+        let supplied = req.headers.get("x-wyldsh-token").map(String::as_str);
         if supplied != Some(state.csrf_token.as_str()) {
             write_response(
                 stream,
                 403,
                 "Forbidden",
                 "application/json",
-                br#"{"error":"missing or invalid X-Fastsh-Token"}"#,
+                br#"{"error":"missing or invalid X-Wyldsh-Token"}"#,
             );
             return;
         }
@@ -1231,7 +1231,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
     let cwd_opt = cwd_owned.as_deref();
 
     let (ev1, ev2) = rt.block_on(async {
-        let single_cmd = "echo fastsh self-test ok";
+        let single_cmd = "echo wyldsh self-test ok";
         let run_out = shell::run_command(single_cmd, cwd_opt, None)
             .await
             .map_err(|e| e.to_string())?;
@@ -1379,7 +1379,7 @@ mod tests {
 
     #[test]
     fn http_rejects_non_loopback_host_and_missing_csrf_token_on_post() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-sec-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-sec-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1391,7 +1391,7 @@ mod tests {
         );
         assert_eq!(code_evil, 403);
 
-        // POST without X-Fastsh-Token must be 403
+        // POST without X-Wyldsh-Token must be 403
         let (code_no_tok, _) = send_raw_http(
             srv.addr,
             &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\n\r\n"),
@@ -1401,7 +1401,7 @@ mod tests {
         // Wrong CSRF token must be 403
         let (code_bad_tok, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: wrong\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: wrong\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_bad_tok, 403);
 
@@ -1412,7 +1412,7 @@ mod tests {
         );
         assert_eq!(code_html, 200);
         assert!(html_body.contains(&srv.token));
-        assert!(!html_body.contains("__FASTSH_CSRF_TOKEN__"));
+        assert!(!html_body.contains("__WYLDSH_CSRF_TOKEN__"));
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
@@ -1420,7 +1420,7 @@ mod tests {
 
     #[test]
     fn snapshot_endpoint_returns_valid_json_and_zero_nans_when_empty() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-empty-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-empty-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1447,7 +1447,7 @@ mod tests {
 
     #[test]
     fn clear_alerts_endpoint_clears_alerts_without_wiping_history_and_reset_is_removed() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-clear-alerts-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-clear-alerts-{}.jsonl", std::process::id()));
         let marker = metrics::alerts_cleared_path(&tmp);
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&marker);
@@ -1459,7 +1459,7 @@ mod tests {
         // Trigger selftest to populate 2 real events, plus 3 failing events to trigger a failure_loop alert
         let (code_st, body_st) = send_raw_http(
             srv.addr,
-            &format!("POST /api/selftest HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/selftest HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_st, 200, "selftest failed: {body_st}");
         let base_ts = metrics::now_unix_ms().saturating_sub(5_000);
@@ -1514,14 +1514,14 @@ mod tests {
         // Removed /api/reset endpoint must return 404 even with a valid token
         let (code_old_rst, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/reset HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_old_rst, 404);
 
         // Authorized POST /api/alerts/clear clears alerts WITHOUT wiping history
         let (code_clr, body_clr) = send_raw_http(
             srv.addr,
-            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/alerts/clear HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_clr, 200, "clear alerts failed: {body_clr}");
         assert_eq!(metrics::read_events_from_path(&tmp).len(), 5);
@@ -1544,7 +1544,7 @@ mod tests {
         // Authorized POST /api/stop exits cleanly
         let (code_stop, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_stop, 200);
 
@@ -1555,7 +1555,7 @@ mod tests {
 
     #[test]
     fn activity_timestamp_updates_on_snapshot_and_profile_dir_is_scoped() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-act-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-act-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1569,7 +1569,7 @@ mod tests {
         assert!(srv.last_activity_ms.load(Ordering::Relaxed) > 0);
 
         let prof = app_profile_dir();
-        assert!(prof.ends_with("ui-profile") || prof.ends_with("fastsh-ui-profile"));
+        assert!(prof.ends_with("ui-profile") || prof.ends_with("wyldsh-ui-profile"));
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
@@ -1577,7 +1577,7 @@ mod tests {
 
     #[test]
     fn idle_preconnect_socket_does_not_block_concurrent_snapshot() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-preconn-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-preconn-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1600,7 +1600,7 @@ mod tests {
 
     #[test]
     fn goodbye_endpoint_requires_token_and_is_cleared_by_reload() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-bye-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-bye-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1615,7 +1615,7 @@ mod tests {
 
         let (code_ok, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/goodbye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/goodbye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_ok, 200);
         assert!(srv.goodbye_ms.load(Ordering::Relaxed) > 0);
@@ -1633,7 +1633,7 @@ mod tests {
 
     #[test]
     fn stop_endpoint_wakes_accept_loop_and_exits_promptly() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-stop-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-stop-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1641,7 +1641,7 @@ mod tests {
 
         let (code, body) = send_raw_http(
             srv.addr,
-            &format!("POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/stop HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code, 200);
         assert!(body.contains("stopped"));
@@ -1663,8 +1663,8 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("const I18N = Object.assign(Object.create(null), {"));
         assert!(UI_HTML_TEMPLATE.contains("function tr(key, vars)"));
         assert!(UI_HTML_TEMPLATE.contains("I18N.en"));
-        assert!(UI_HTML_TEMPLATE.contains("fastsh_lang"));
-        assert!(UI_HTML_TEMPLATE.contains("__FASTSH_CUSTOM_LOCALES__"));
+        assert!(UI_HTML_TEMPLATE.contains("wyldsh_lang"));
+        assert!(UI_HTML_TEMPLATE.contains("__WYLDSH_CUSTOM_LOCALES__"));
     }
 
     #[test]
@@ -1678,7 +1678,7 @@ mod tests {
 
     #[test]
     fn custom_locales_loader_enforces_limits_schema_and_script_escaping() {
-        let dir = std::env::temp_dir().join(format!("fastsh-locales-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh-locales-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -1722,7 +1722,7 @@ mod tests {
         assert_eq!(packs[2].code, "zh-tw");
 
         let rendered = render_ui_html("tok123", &dir);
-        assert!(!rendered.contains("__FASTSH_CUSTOM_LOCALES__"));
+        assert!(!rendered.contains("__WYLDSH_CUSTOM_LOCALES__"));
         assert!(!rendered.contains("</script><img"));
         assert!(rendered.contains("\\u003c/script\\u003e"));
         assert!(!rendered.contains(&dir.to_string_lossy().into_owned()));
@@ -1732,7 +1732,7 @@ mod tests {
 
     #[test]
     fn custom_locales_filter_unknown_keys_and_ui_html_invariants_hold() {
-        let dir = std::env::temp_dir().join(format!("fastsh-locales-filter-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh-locales-filter-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -1752,7 +1752,7 @@ mod tests {
         assert!(!rendered.contains("unknown.injected.key"));
         assert!(!rendered.contains("arbitraryPayload"));
         assert!(!rendered.contains("should_not_appear"));
-        assert!(!rendered.contains("__FASTSH_SAVINGS_CONFIG__"));
+        assert!(!rendered.contains("__WYLDSH_SAVINGS_CONFIG__"));
         assert!(rendered.contains("\"shell_bytes_per_token\":3.3"));
         assert!(rendered.contains("\"web_bytes_per_token\":4.2"));
 
@@ -1780,7 +1780,7 @@ mod tests {
         assert!(!UI_HTML_TEMPLATE.contains("Reset ledger"));
         assert!(!UI_HTML_TEMPLATE.contains("Telemetry Ledger"));
 
-        // Verify FASTSH_NO_DOUBLE_CLICK_UI semantics
+        // Verify WYLDSH_NO_DOUBLE_CLICK_UI semantics
         assert!(!is_double_click_ui_disabled_val(""));
         assert!(!is_double_click_ui_disabled_val("0"));
         assert!(!is_double_click_ui_disabled_val("false"));
@@ -1796,7 +1796,7 @@ mod tests {
 
     #[test]
     fn http_headers_include_frame_guard_and_slowloris_hits_2s_deadline() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-hdr-deadline-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-hdr-deadline-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1849,7 +1849,7 @@ mod tests {
 
     #[test]
     fn concurrency_cap_returns_503_without_stalling_accept_loop() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-503-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-503-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -1893,7 +1893,7 @@ mod tests {
 
     #[test]
     fn ledger_cache_hits_on_unchanged_tails_appends_and_resets_on_truncation() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-ledger-cache-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-ledger-cache-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let cache = Mutex::new(LedgerCache::default());
 
@@ -1904,7 +1904,7 @@ mod tests {
             v: 1,
             ts,
             client: "cli".into(),
-            project: "fastsh".into(),
+            project: "wyldsh".into(),
             tool: "run".into(),
             ops: vec!["echo".into()],
             op_sig: "echo".into(),
@@ -1988,7 +1988,7 @@ mod tests {
         assert!(should_watchdog_stop(190_000, 1_000, 5_000, 0, true, 3_000));
 
         // Live end-to-end test simulating `--browser` mode (`app_child = None`)
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-browser-wd-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-browser-wd-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();
@@ -2012,7 +2012,7 @@ mod tests {
 
         let (code_gb, _) = send_raw_http(
             srv.addr,
-            &format!("POST /api/goodbye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Fastsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
+            &format!("POST /api/goodbye HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Wyldsh-Token: {tok}\r\nContent-Length: 0\r\n\r\n"),
         );
         assert_eq!(code_gb, 200);
 
@@ -2029,7 +2029,7 @@ mod tests {
 
     #[test]
     fn snapshot_endpoint_validates_date_range_params_and_ui_has_localized_picker() {
-        let tmp = std::env::temp_dir().join(format!("fastsh-ui-dates-{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-dates-{}.jsonl", std::process::id()));
         let _ = fs::remove_file(&tmp);
         let mut srv = start_ui_server_background(0, Some(tmp.clone())).unwrap();
         let port = srv.addr.port();

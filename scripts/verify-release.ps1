@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Verifies a built fastsh.exe binary (and optional SHA256SUMS.txt / git tag).
+    Verifies a built wyldsh.exe binary (and optional SHA256SUMS.txt / git tag).
     Compatible with both Windows PowerShell 5.1 and PowerShell 7+.
 #>
 [CmdletBinding()]
@@ -336,16 +336,16 @@ if ($CheckTag) {
 }
 
 # 2. Verify --version
-$verRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments '--version' -TimeoutMs $TimeoutMs -EnvOverrides @{ FASTSH_NO_METRICS = '1' }
+$verRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments '--version' -TimeoutMs $TimeoutMs -EnvOverrides @{ WYLDSH_NO_METRICS = '1' }
 if ($verRes.ExitCode -ne 0) {
-    throw "fastsh --version failed (exit $($verRes.ExitCode)): $($verRes.Stderr)"
+    throw "wyldsh --version failed (exit $($verRes.ExitCode)): $($verRes.Stderr)"
 }
 $verOut = $verRes.Stdout.Trim()
 if ($targetVersion) {
-    if ($verOut -ne "fastsh $targetVersion") {
-        throw "Unexpected --version output: '$verOut' (expected 'fastsh $targetVersion')"
+    if ($verOut -ne "wyldsh $targetVersion") {
+        throw "Unexpected --version output: '$verOut' (expected 'wyldsh $targetVersion')"
     }
-} elseif ($verOut -notmatch '^fastsh\s+\d+\.\d+\.\d+') {
+} elseif ($verOut -notmatch '^wyldsh\s+\d+\.\d+\.\d+') {
     throw "Unexpected --version output: '$verOut'"
 }
 Write-Host "[OK] --version: $verOut"
@@ -408,10 +408,10 @@ if ($null -eq $pe.GroupIconBytes -or $pe.GroupIconBytes.Length -eq 0) {
     throw "Embedded RT_GROUP_ICON (14/1) missing from PE resources"
 }
 $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($resolvedExe)
-if ($fvi.OriginalFilename -ne 'fastsh.exe') {
+if ($fvi.OriginalFilename -ne 'wyldsh.exe') {
     throw "Unexpected FileVersionInfo.OriginalFilename: '$($fvi.OriginalFilename)'"
 }
-if ($fvi.ProductName -ne 'fastsh') {
+if ($fvi.ProductName -ne 'wyldsh') {
     throw "Unexpected FileVersionInfo.ProductName: '$($fvi.ProductName)'"
 }
 if (-not $fvi.FileDescription) {
@@ -424,16 +424,16 @@ if ($targetVersion) {
 }
 Write-Host "[OK] Embedded RT_VERSION verified ($($fvi.ProductName) $($fvi.FileVersion), OriginalFilename=$($fvi.OriginalFilename))"
 
-# 4. Verify fastsh doctor
+# 4. Verify wyldsh doctor
 $doctorTimeout = [Math]::Max($TimeoutMs, 30000)
-$docRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments 'doctor' -TimeoutMs $doctorTimeout -EnvOverrides @{ FASTSH_NO_METRICS = '1' }
+$docRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe -Arguments 'doctor' -TimeoutMs $doctorTimeout -EnvOverrides @{ WYLDSH_NO_METRICS = '1' }
 if ($docRes.ExitCode -ne 0) {
-    throw "fastsh doctor failed (exit $($docRes.ExitCode)): $($docRes.Stderr)"
+    throw "wyldsh doctor failed (exit $($docRes.ExitCode)): $($docRes.Stderr)"
 }
-if ($docRes.Stdout -notmatch 'fastsh doctor' -or $docRes.Stdout -notmatch 'piped `\| rg` self-test:\s+PASS') {
-    throw "fastsh doctor output missing expected PASS markers:`n$($docRes.Stdout)"
+if ($docRes.Stdout -notmatch 'wyldsh doctor' -or $docRes.Stdout -notmatch 'piped `\| rg` self-test:\s+PASS') {
+    throw "wyldsh doctor output missing expected PASS markers:`n$($docRes.Stdout)"
 }
-Write-Host "[OK] fastsh doctor passed"
+Write-Host "[OK] wyldsh doctor passed"
 
 # 5. Verify live MCP tools/list & tools/call (run + run_batch) with drained stderr and timeouts
 $psi = New-Object System.Diagnostics.ProcessStartInfo
@@ -445,7 +445,7 @@ $psi.RedirectStandardOutput = $true
 $psi.RedirectStandardError = $true
 $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
 $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
-$psi.Environment['FASTSH_NO_METRICS'] = '1'
+$psi.Environment['WYLDSH_NO_METRICS'] = '1'
 
 $proc = [System.Diagnostics.Process]::Start($psi)
 try {

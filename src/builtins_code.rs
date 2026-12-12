@@ -3847,7 +3847,7 @@ mod tests {
 
     #[test]
     fn outline_max_lines_zero_and_slice_past_eof() {
-        let base = std::env::temp_dir().join(format!("fastsh_code_tests_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_code_tests_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let rs = base.join("m.rs");
@@ -3893,7 +3893,7 @@ mod tests {
 
     #[test]
     fn outline_match_filters_declarations_before_the_line_limit() {
-        let base = std::env::temp_dir().join(format!("fastsh_outline_match_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_outline_match_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let file = "path_only.rs";
@@ -3945,7 +3945,7 @@ mod tests {
 
     #[test]
     fn outline_strips_utf8_bom_on_line_one_and_jq_respects_abort() {
-        let base = std::env::temp_dir().join(format!("fastsh_code_bom_abort_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_code_bom_abort_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let rs = base.join("bom.rs");
@@ -4042,7 +4042,7 @@ mod tests {
         assert_eq!(jq_rcs.exit_code, 0, "stderr: {}", jq_rcs.stderr);
         assert_eq!(jq_rcs.stdout.trim(), "b");
 
-        let base = std::env::temp_dir().join(format!("fastsh_code_t2_flags_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_code_t2_flags_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         let file = base.join("sample.rs");
@@ -4081,7 +4081,7 @@ mod tests {
 
     #[tokio::test]
     async fn outline_uses_workspace_walk_gitignore_hint_and_root_fence() {
-        let base = std::env::temp_dir().join(format!("fastsh_outline_walk_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_outline_walk_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let repo = base.join("repo");
         let outside = base.join("outside");
@@ -4289,7 +4289,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave2_jq_order_group_flatten_and_outline_cs_java_kt_md_hints() {
-        let dir = std::env::temp_dir().join(format!("fastsh_wave2_code_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_wave2_code_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let cwd_s = dir.to_string_lossy().to_string();
@@ -4435,7 +4435,7 @@ mod tests {
     #[tokio::test]
     async fn markdown_outline_handles_inline_triple_backticks_and_tabs() {
         let dir = std::env::temp_dir().join(format!(
-            "fastsh_md_outline_fix_{}",
+            "wyldsh_md_outline_fix_{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
@@ -4458,7 +4458,7 @@ mod tests {
 
     #[tokio::test]
     async fn jq_arg_and_argjson_variable_bindings_issue104() {
-        let dir = std::env::temp_dir().join(format!("fastsh_jq_args104_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_jq_args104_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let cwd_s = dir.to_string_lossy().to_string();

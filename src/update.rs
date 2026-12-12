@@ -1,7 +1,7 @@
-//! Explicit opt-in self-updater (`fastsh update [--check]`).
+//! Explicit opt-in self-updater (`wyldsh update [--check]`).
 //!
 //! Security & reliability invariants:
-//! - Strictly opt-in via `fastsh update [--check]` (zero background network calls).
+//! - Strictly opt-in via `wyldsh update [--check]` (zero background network calls).
 //! - Enforces `SsrfPolicy::Strict` + live env/WinINET proxy support via `web::client_for_strict_url`.
 //! - Pins HTTPS downloads strictly to official GitHub release hosts on every hop/redirect.
 //! - Verifies downloaded binary SHA-256 against `SHA256SUMS.txt` via Windows CNG (`hash_ops`)
@@ -22,7 +22,7 @@ use serde::Deserialize;
 
 use crate::{hash_ops, web};
 
-const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/QwinkleTee/fastsh/releases/latest";
+const RELEASES_LATEST_URL: &str = "https://api.github.com/repos/wyrtensi/wyldsh/releases/latest";
 const MAX_METADATA_BYTES: usize = 512 * 1024;
 const MAX_BINARY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
@@ -45,9 +45,9 @@ struct GithubAsset {
 
 fn current_asset_name() -> Result<&'static str, String> {
     if cfg!(target_arch = "x86_64") {
-        Ok("fastsh-windows-x86_64.exe")
+        Ok("wyldsh-windows-x86_64.exe")
     } else if cfg!(target_arch = "aarch64") {
-        Ok("fastsh-windows-arm64.exe")
+        Ok("wyldsh-windows-arm64.exe")
     } else {
         Err(format!(
             "unsupported CPU architecture '{}' for prebuilt Windows release assets",
@@ -123,26 +123,26 @@ fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
         .replace('/', "\\");
     if lower.contains("\\target\\debug\\") || lower.contains("\\target\\release\\") {
         return Err(format!(
-            "refusing to self-update a Cargo build artifact ({}). Install via `fastsh install` or rebuild with `cargo build --release --locked`.",
+            "refusing to self-update a Cargo build artifact ({}). Install via `wyldsh install` or rebuild with `cargo build --release --locked`.",
             exe_path.display()
         ));
     }
     if lower.contains("\\scoop\\") {
         return Err(format!(
-            "fastsh appears to be managed by Scoop ({}). Run `scoop update fastsh` instead.",
+            "wyldsh appears to be managed by Scoop ({}). Run `scoop update wyldsh` instead.",
             exe_path.display()
         ));
     }
     if lower.contains("\\windowsapps\\") || lower.contains("\\winget\\") {
         return Err(format!(
-            "fastsh appears to be managed by winget/MSIX ({}). Run `winget upgrade fastsh` instead.",
+            "wyldsh appears to be managed by winget/MSIX ({}). Run `winget upgrade wyldsh` instead.",
             exe_path.display()
         ));
     }
     Ok(())
 }
 
-/// Best-effort sweep of leftover `fastsh.exe.old.<pid>` and `fastsh.exe.tmp.<pid>` artifacts
+/// Best-effort sweep of leftover `wyldsh.exe.old.<pid>` and `wyldsh.exe.tmp.<pid>` artifacts
 /// next to `exe_path` (locked files still held by an older running MCP server are skipped safely).
 pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     let Some(dir) = exe_path.parent() else {
@@ -317,7 +317,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
     let current_ver = parse_semver(current_str)
         .ok_or_else(|| format!("invalid current package version '{current_str}'"))?;
     let exe_path = std::env::current_exe()
-        .map_err(|e| format!("failed to locate current fastsh executable: {e}"))?;
+        .map_err(|e| format!("failed to locate current wyldsh executable: {e}"))?;
     cleanup_stale_exe_artifacts(&exe_path);
 
     let asset_name = current_asset_name()?;
@@ -342,18 +342,18 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
 
     if latest_ver <= current_ver {
         return Ok(format!(
-            "fastsh v{current_str} is already up to date (latest: v{latest_clean}).\n"
+            "wyldsh v{current_str} is already up to date (latest: v{latest_clean}).\n"
         ));
     }
 
     if check_only {
         let link = if release.html_url.is_empty() {
-            format!("https://github.com/QwinkleTee/fastsh/releases/tag/{}", release.tag_name)
+            format!("https://github.com/wyrtensi/wyldsh/releases/tag/{}", release.tag_name)
         } else {
             release.html_url
         };
         return Ok(format!(
-            "Update available: fastsh v{current_str} -> v{latest_clean}\nRelease: {link}\nRun `fastsh update` to download, verify SHA-256, and replace the binary.\n"
+            "Update available: wyldsh v{current_str} -> v{latest_clean}\nRelease: {link}\nRun `wyldsh update` to download, verify SHA-256, and replace the binary.\n"
         ));
     }
 
@@ -419,7 +419,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
     cleanup_stale_exe_artifacts(&exe_path);
 
     Ok(format!(
-        "Updated fastsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
+        "Updated wyldsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
         exe_path.display()
     ))
 }
@@ -437,41 +437,41 @@ mod tests {
 
         assert!(is_pinned_github_url(&Url::parse(RELEASES_LATEST_URL).unwrap()));
         assert!(is_pinned_github_url(
-            &Url::parse("https://release-assets.githubusercontent.com/fastsh.exe").unwrap()
+            &Url::parse("https://release-assets.githubusercontent.com/wyldsh.exe").unwrap()
         ));
         assert!(!is_pinned_github_url(
-            &Url::parse("http://api.github.com/repos/QwinkleTee/fastsh/releases/latest").unwrap()
+            &Url::parse("http://api.github.com/repos/wyrtensi/wyldsh/releases/latest").unwrap()
         ));
         assert!(!is_pinned_github_url(
-            &Url::parse("https://evil.example.com/fastsh.exe").unwrap()
+            &Url::parse("https://evil.example.com/wyldsh.exe").unwrap()
         ));
 
         let sha_good = "a".repeat(64);
         let sums = format!(
-            "{sha_good}  fastsh-windows-x86_64.exe\n{}  fastsh-windows-arm64.exe\n",
+            "{sha_good}  wyldsh-windows-x86_64.exe\n{}  wyldsh-windows-arm64.exe\n",
             "b".repeat(64)
         );
         assert_eq!(
-            parse_sha256_for_asset(&sums, "fastsh-windows-x86_64.exe").unwrap(),
+            parse_sha256_for_asset(&sums, "wyldsh-windows-x86_64.exe").unwrap(),
             sha_good
         );
         assert!(parse_sha256_for_asset(&sums, "missing.exe").is_err());
 
-        assert!(check_updatable_exe_path(Path::new(r"C:\repo\target\release\fastsh.exe")).is_err());
-        assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\scoop\apps\fastsh\fastsh.exe")).is_err());
-        assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\fastsh.exe")).is_err());
-        assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\AppData\Local\fastsh\fastsh.exe")).is_ok());
+        assert!(check_updatable_exe_path(Path::new(r"C:\repo\target\release\wyldsh.exe")).is_err());
+        assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\scoop\apps\wyldsh\wyldsh.exe")).is_err());
+        assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\wyldsh.exe")).is_err());
+        assert!(check_updatable_exe_path(Path::new(r"C:\Users\u\AppData\Local\wyldsh\wyldsh.exe")).is_ok());
     }
 
     #[test]
     fn replace_exe_atomic_swaps_and_cleans_stale_artifacts() {
-        let dir = std::env::temp_dir().join(format!("fastsh_update_swap_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_update_swap_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let target = dir.join("fastsh.exe");
-        let tmp = dir.join("fastsh.exe.tmp.999");
-        let stale_old = dir.join("fastsh.exe.old.123");
+        let target = dir.join("wyldsh.exe");
+        let tmp = dir.join("wyldsh.exe.tmp.999");
+        let stale_old = dir.join("wyldsh.exe.old.123");
         let keep_other = dir.join("other.txt");
         fs::write(&target, b"old_bin").unwrap();
         fs::write(&tmp, b"new_bin").unwrap();
@@ -492,8 +492,8 @@ mod tests {
     #[test]
     fn parse_sha256_for_asset_strips_utf8_bom() {
         let hex = "a".repeat(64);
-        let sums = format!("\u{FEFF}{hex}  fastsh-windows-x86_64.exe\n");
-        let parsed = parse_sha256_for_asset(&sums, "fastsh-windows-x86_64.exe").unwrap();
+        let sums = format!("\u{FEFF}{hex}  wyldsh-windows-x86_64.exe\n");
+        let parsed = parse_sha256_for_asset(&sums, "wyldsh-windows-x86_64.exe").unwrap();
         assert_eq!(parsed, hex);
     }
 }

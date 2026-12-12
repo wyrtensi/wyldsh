@@ -51,7 +51,7 @@ fn build_manifest(major: u16, minor: u16, patch: u16, manifest_arch: &str) -> Ve
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
 <assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\" xmlns:asmv3=\"urn:schemas-microsoft-com:asm.v3\">\n\
-  <assemblyIdentity version=\"{major}.{minor}.{patch}.0\" processorArchitecture=\"{manifest_arch}\" name=\"fastsh\" type=\"win32\"/>\n\
+  <assemblyIdentity version=\"{major}.{minor}.{patch}.0\" processorArchitecture=\"{manifest_arch}\" name=\"wyldsh\" type=\"win32\"/>\n\
   <trustInfo xmlns=\"urn:schemas-microsoft-com:asm.v3\">\n\
     <security>\n\
       <requestedPrivileges>\n\
@@ -125,7 +125,7 @@ fn build_version_info(
         ("FileDescription", description),
         ("FileVersion", pkg_version),
         ("InternalName", product_name),
-        ("OriginalFilename", "fastsh.exe"),
+        ("OriginalFilename", "wyldsh.exe"),
         ("ProductName", product_name),
         ("ProductVersion", pkg_version),
     ];
@@ -168,7 +168,7 @@ fn build_version_info(
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=Cargo.toml");
-    println!("cargo:rerun-if-changed=assets/fastsh.ico");
+    println!("cargo:rerun-if-changed=assets/wyldsh.ico");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -176,8 +176,8 @@ fn main() {
         return;
     }
 
-    let ico = fs::read("assets/fastsh.ico").expect("failed to read assets/fastsh.ico");
-    assert!(ico.len() >= 6, "assets/fastsh.ico too small");
+    let ico = fs::read("assets/wyldsh.ico").expect("failed to read assets/wyldsh.ico");
+    assert!(ico.len() >= 6, "assets/wyldsh.ico too small");
     let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
     assert!(count > 0 && ico.len() >= 6 + count * 16, "invalid ICO header");
 
@@ -240,9 +240,9 @@ fn main() {
         .parse()
         .expect("invalid CARGO_PKG_VERSION_PATCH");
     let pkg_version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| format!("{major}.{minor}.{patch}"));
-    let pkg_name = env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "fastsh".to_string());
+    let pkg_name = env::var("CARGO_PKG_NAME").unwrap_or_else(|_| "wyldsh".to_string());
     let pkg_desc = env::var("CARGO_PKG_DESCRIPTION")
-        .unwrap_or_else(|_| "Fast native Windows 10/11 command runner, web distiller, and MCP server".to_string());
+        .unwrap_or_else(|_| "Wildly fast native Windows 10/11 command runner, warm PowerShell pool, web distiller, and MCP server".to_string());
 
     // RT_MANIFEST = 24, resource ID = 1
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
@@ -263,8 +263,8 @@ fn main() {
     pad4(&mut res);
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-    let res_path = out_dir.join("fastsh.res");
-    fs::write(&res_path, res).expect("failed to write fastsh.res");
+    let res_path = out_dir.join("wyldsh.res");
+    fs::write(&res_path, res).expect("failed to write wyldsh.res");
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
     // Reserve an 8 MiB stack on the Windows main thread (default is 1 MiB; committed lazily
     // by the OS) so CLI runs match the Tokio worker stack budget.

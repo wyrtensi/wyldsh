@@ -302,7 +302,7 @@ mod tests {
         fn new(tag: &str) -> Self {
             let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "fastsh_atomic_fs_{tag}_{}_{seq}",
+                "wyldsh_atomic_fs_{tag}_{}_{seq}",
                 std::process::id()
             ));
             let _ = fs::remove_dir_all(&path);

@@ -16,12 +16,12 @@ use super::fence::{
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 
 pub(super) type FetchPipeSpec = (Vec<String>, bool, Option<usize>);
-pub(super) const DYN_EXEC_INTERNAL: &str = "__fastsh_dyn_exec";
-pub(super) const ARITH_EXEC_INTERNAL: &str = "__fastsh_arith";
-pub(super) const PARAM_EXEC_INTERNAL: &str = "__fastsh_param";
-pub(super) const WORD_EXEC_INTERNAL: &str = "__fastsh_word_exec";
-pub(super) const WORD_SETVAR_INTERNAL: &str = "__fastsh_setvar";
-pub(super) const MULTI_REDIR_INTERNAL: &str = "__fastsh_multiredir";
+pub(super) const DYN_EXEC_INTERNAL: &str = "__wyldsh_dyn_exec";
+pub(super) const ARITH_EXEC_INTERNAL: &str = "__wyldsh_arith";
+pub(super) const PARAM_EXEC_INTERNAL: &str = "__wyldsh_param";
+pub(super) const WORD_EXEC_INTERNAL: &str = "__wyldsh_word_exec";
+pub(super) const WORD_SETVAR_INTERNAL: &str = "__wyldsh_setvar";
+pub(super) const MULTI_REDIR_INTERNAL: &str = "__wyldsh_multiredir";
 
 const HEAD_PIPE_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("quiet", Some('q'), Some("quiet")).with_aliases(&["silent"]),
@@ -1039,7 +1039,7 @@ pub(super) fn unescape_backtick_body(raw: &str, in_dq: bool) -> String {
 // rejects commands with >= 2 redirects. For simple commands carrying 2..=8
 // redirects, we parse each file target into a real `parser::Word`, store the
 // left-to-right spec list in `RewriteTable` (`RewriteEntry::MultiRedir`), and
-// emit `<prefix>__fastsh_multiredir <idx> <cmd...>` so redirect targets are
+// emit `<prefix>__wyldsh_multiredir <idx> <cmd...>` so redirect targets are
 // never flattened into shell argv (zero command/arg injection, full shell state
 // preservation for `cd`/`export`/`exit`/`${x:=v}`, shared `--root` AST walk).
 // Subshell groups `(...) >a 2>b` are already subshells and wrap cleanly as

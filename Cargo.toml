@@ -1,11 +1,11 @@
 [package]
-name = "fastsh"
-version = "1.4.3"
+name = "wyldsh"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
-description = "Fast native Windows 10/11 command runner, web distiller, and MCP server"
-repository = "https://github.com/QwinkleTee/fastsh"
+description = "Wildly fast native Windows 10/11 command runner, warm PowerShell pool, web distiller, and MCP server"
+repository = "https://github.com/wyrtensi/wyldsh"
 readme = "README.md"
 keywords = ["windows", "mcp", "shell", "cli", "ai"]
 categories = ["command-line-utilities", "development-tools"]

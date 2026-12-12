@@ -2291,7 +2291,7 @@ pub(crate) fn run_which_sync(
             if is_builtin {
                 found = true;
                 if !silent {
-                    out.push_str(&format!("{name}: fastsh built-in\n"));
+                    out.push_str(&format!("{name}: wyldsh built-in\n"));
                 }
             }
             for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
@@ -2308,7 +2308,7 @@ pub(crate) fn run_which_sync(
             }
         } else if is_builtin {
             if !silent {
-                out.push_str(&format!("{name}: fastsh built-in\n"));
+                out.push_str(&format!("{name}: wyldsh built-in\n"));
             }
         } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
             if !silent {
@@ -5957,7 +5957,7 @@ mod tests {
 
     #[tokio::test]
     async fn posix_flags_and_64bit_printf_edge_cases() {
-        let base = std::env::temp_dir().join(format!("fastsh_t2_flags_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_t2_flags_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
         fs::write(base.join("a.txt"), "one\n").unwrap();
@@ -6043,7 +6043,7 @@ mod tests {
 
     #[tokio::test]
     async fn wave3_track2_awk_printf_progfile_and_coreutils_polish() {
-        let base = std::env::temp_dir().join(format!("fastsh_w3_t2_text_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_w3_t2_text_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let repo = base.join("repo");
         let outside = base.join("outside");
@@ -6437,7 +6437,7 @@ mod tests {
         assert!(r_pe.used_builtin && !r_pe.used_external);
         assert!(!r_pe.stdout.trim().is_empty());
 
-        let r_pe_miss = crate::shell::run_command("printenv FASTSH_MISSING_VAR_XYZ", None, None)
+        let r_pe_miss = crate::shell::run_command("printenv WYLDSH_MISSING_VAR_XYZ", None, None)
             .await
             .unwrap();
         assert_eq!(r_pe_miss.exit_code, 1);
@@ -6547,7 +6547,7 @@ mod tests {
 
         // End-to-end via `awk -f` temp file (matches issue #50 repro)
         let awk_file = std::env::temp_dir().join(format!(
-            "fastsh_awk_depth_repro_{}.awk",
+            "wyldsh_awk_depth_repro_{}.awk",
             std::process::id()
         ));
         std::fs::write(&awk_file, &plus_25k).unwrap();

@@ -619,7 +619,7 @@ fn looks_like_powershell_cmdlet(raw: &str) -> bool {
 fn format_command_not_found(raw: &str) -> String {
     if looks_like_powershell_cmdlet(raw) {
         format!(
-            "{raw}: command not found (PowerShell cmdlet — fastsh executes POSIX commands like ls, fd, rg, cat, jq; use POSIX built-ins or fall back to pwsh)"
+            "{raw}: command not found (PowerShell cmdlet — wyldsh executes POSIX commands like ls, fd, rg, cat, jq; use POSIX built-ins or fall back to pwsh)"
         )
     } else {
         format!("{raw}: command not found")
@@ -1186,7 +1186,7 @@ fn create_overlapped_pipe_pair() -> Result<(OwnedHandle, OwnedHandle, String), S
     let pid = std::process::id();
     let seq = PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
     let rand = RandomState::new().build_hasher().finish();
-    let pipe_name = format!(r"\\.\pipe\fastsh-{pid}-{seq}-{rand:016x}");
+    let pipe_name = format!(r"\\.\pipe\wyldsh-{pid}-{seq}-{rand:016x}");
     let pipe_w = to_wide_null(OsStr::new(&pipe_name));
 
     let sa_server = SECURITY_ATTRIBUTES {
@@ -3074,7 +3074,7 @@ mod tests {
 
     #[test]
     fn resolve_executable_prefers_pathext_over_extensionless_shim() {
-        let base = std::env::temp_dir().join(format!("fastsh_rw_pathext_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_rw_pathext_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let bin = base.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
@@ -3131,7 +3131,7 @@ mod tests {
 
     #[test]
     fn cmd_batch_shim_executes_without_expanding_percent_vars() {
-        let base = std::env::temp_dir().join(format!("fastsh_rw_pct_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_rw_pct_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let bat = base.join("echo_arg.cmd");
@@ -3191,7 +3191,7 @@ mod tests {
 
     #[test]
     fn resolve_executable_filters_non_exec_honors_env_pathext_dotted_and_stale_cache() {
-        let base = std::env::temp_dir().join(format!("fastsh_rw_res_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_rw_res_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let dir1 = base.join("d1");
         let dir2 = base.join("d2");
@@ -3242,8 +3242,8 @@ mod tests {
     fn overlapped_named_pipe_is_unique_and_single_instance() {
         let (s1, c1, name1) = create_overlapped_pipe_pair().unwrap();
         let (s2, c2, name2) = create_overlapped_pipe_pair().unwrap();
-        assert!(name1.starts_with(r"\\.\pipe\fastsh-"));
-        assert!(name2.starts_with(r"\\.\pipe\fastsh-"));
+        assert!(name1.starts_with(r"\\.\pipe\wyldsh-"));
+        assert!(name2.starts_with(r"\\.\pipe\wyldsh-"));
         assert_ne!(name1, name2);
 
         // nMaxInstances = 1: a second CreateFileW on pipe 1 must fail while instance 1 is connected.
@@ -3453,15 +3453,15 @@ mod tests {
     #[test]
     fn build_env_block_cached_reuses_identical_and_rebuilds_on_change() {
         let mut env1 = HashMap::new();
-        env1.insert(OsString::from("FASTSH_ENV_TEST_A"), OsString::from("1"));
-        env1.insert(OsString::from("FASTSH_ENV_TEST_B"), OsString::from("two"));
+        env1.insert(OsString::from("WYLDSH_ENV_TEST_A"), OsString::from("1"));
+        env1.insert(OsString::from("WYLDSH_ENV_TEST_B"), OsString::from("two"));
 
         let b1 = build_env_block_cached(&env1);
         let b2 = build_env_block_cached(&env1);
         assert!(Arc::ptr_eq(&b1, &b2), "identical env map should reuse Arc block");
 
         let mut env2 = env1.clone();
-        env2.insert(OsString::from("FASTSH_ENV_TEST_B"), OsString::from("changed"));
+        env2.insert(OsString::from("WYLDSH_ENV_TEST_B"), OsString::from("changed"));
         let b3 = build_env_block_cached(&env2);
         assert!(!Arc::ptr_eq(&b1, &b3), "mutated env map must rebuild block");
         assert_ne!(*b1, *b3);
@@ -3470,7 +3470,7 @@ mod tests {
     #[test]
     fn path_cache_local_cwd_shadows_global_hit() {
         let base = std::env::temp_dir().join(format!(
-            "fastsh_path_shadow_{}",
+            "wyldsh_path_shadow_{}",
             std::process::id()
         ));
         let dir_global = base.join("global_bin");
@@ -3481,7 +3481,7 @@ mod tests {
         std::fs::create_dir_all(&dir_cwd1).unwrap();
         std::fs::create_dir_all(&dir_cwd2).unwrap();
 
-        let tool_name = "fastsh_shadow_probe_tool";
+        let tool_name = "wyldsh_shadow_probe_tool";
         let global_cmd = dir_global.join(format!("{tool_name}.cmd"));
         let local_cmd = dir_cwd2.join(format!("{tool_name}.cmd"));
         std::fs::write(&global_cmd, "@echo global\r\n").unwrap();
@@ -3510,7 +3510,7 @@ mod tests {
 
     #[test]
     fn resolves_npm_and_pnpm_node_cmd_shims_and_skips_arbitrary_batch_files() {
-        let base = std::env::temp_dir().join(format!("fastsh_shim_test_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_shim_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("node_modules").join("pnpm").join("bin")).unwrap();
         let fake_node = base.join("node.exe");
@@ -3573,7 +3573,7 @@ mod tests {
     #[test]
     fn resolves_official_npm_npx_shims_and_rejects_custom_env_cmd() {
         let base =
-            std::env::temp_dir().join(format!("fastsh_real_npm_shim_{}", std::process::id()));
+            std::env::temp_dir().join(format!("wyldsh_real_npm_shim_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(base.join("node_modules").join("npm").join("bin")).unwrap();
         std::fs::create_dir_all(base.join("node_modules").join("corepack").join("dist")).unwrap();
@@ -3693,7 +3693,7 @@ mod tests {
         LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
 
         let isolated_dir =
-            std::env::temp_dir().join(format!("fastsh_iso_path_{}", std::process::id()));
+            std::env::temp_dir().join(format!("wyldsh_iso_path_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&isolated_dir);
         std::fs::create_dir_all(&isolated_dir).unwrap();
 
@@ -3746,13 +3746,13 @@ mod tests {
     #[test]
     fn refreshed_registry_path_propagates_to_which_all_and_child_env() {
         let _guard = PATH_REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let base = std::env::temp_dir().join(format!("fastsh_reg_prop_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_reg_prop_{}", std::process::id()));
         let reg_dir = base.join("reg_bin");
         let isolated_cwd = base.join("cwd");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&reg_dir).unwrap();
         std::fs::create_dir_all(&isolated_cwd).unwrap();
-        let fake_exe = reg_dir.join("fastsh_reg_probe.exe");
+        let fake_exe = reg_dir.join("wyldsh_reg_probe.exe");
         std::fs::write(&fake_exe, b"MZ").unwrap();
 
         let global_env = cached_process_env();
@@ -3774,7 +3774,7 @@ mod tests {
         LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
 
         let all_hits = resolve_all_executables(
-            OsStr::new("fastsh_reg_probe"),
+            OsStr::new("wyldsh_reg_probe"),
             &isolated_cwd,
             &global_env,
         );
@@ -3820,7 +3820,7 @@ mod tests {
     #[test]
     fn cmd_shim_rejects_arbitrary_if_exist_and_relative_target_paths() {
         let base =
-            std::env::temp_dir().join(format!("fastsh_shim_guard_{}", std::process::id()));
+            std::env::temp_dir().join(format!("wyldsh_shim_guard_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let fake_exe = base.join("app.exe");
@@ -3833,7 +3833,7 @@ mod tests {
         )
         .unwrap();
 
-        let cwd_rel_name = format!("fastsh_rel_target_{}.exe", std::process::id());
+        let cwd_rel_name = format!("wyldsh_rel_target_{}.exe", std::process::id());
         let cwd_rel_exe = std::env::current_dir().unwrap().join(&cwd_rel_name);
         std::fs::write(&cwd_rel_exe, b"MZ").unwrap();
         let rel_cmd = base.join("rel.cmd");

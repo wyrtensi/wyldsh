@@ -28,10 +28,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
+      - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: stable
           targets: ${{ matrix.target }}
           components: clippy
 
@@ -46,4 +46,4 @@ jobs:
 
       - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\wyldsh.exe -ExpectedArch ${{ matrix.arch }}

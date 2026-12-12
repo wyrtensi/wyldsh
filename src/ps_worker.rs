@@ -12,7 +12,7 @@ use crate::runner_win::{self, OwnedHandle, SpawnedProcess};
 use crate::shell::RunOutput;
 
 const MAX_WARM_WORKERS: usize = 4;
-const SENTINEL_PREFIX: &str = "\x1e__FASTSH_PS_DONE_";
+const SENTINEL_PREFIX: &str = "\x1e__WYLDSH_PS_DONE_";
 
 static PS_POOL: OnceLock<PsWorkerPool> = OnceLock::new();
 static PS_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -202,7 +202,7 @@ pub fn detect_powershell(cmd: &str) -> Option<&str> {
     }
 
     // Never hijack explicit `powershell ...` or `pwsh ...` external process invocations
-    // (e.g. `fastsh doctor` benchmarks stock PowerShell startup via `powershell -NoProfile ...`).
+    // (e.g. `wyldsh doctor` benchmarks stock PowerShell startup via `powershell -NoProfile ...`).
     if starts_with_explicit_ps_exe(trimmed) {
         return None;
     }
@@ -695,9 +695,9 @@ while ($true) {
         [Console]::Out.Flush()
         [Console]::Error.Flush()
         if ($__id) {
-            [Console]::Error.Write(([char]0x1e) + '__FASTSH_PS_DONE_' + $__id + "`n")
+            [Console]::Error.Write(([char]0x1e) + '__WYLDSH_PS_DONE_' + $__id + "`n")
             [Console]::Error.Flush()
-            [Console]::Out.Write(([char]0x1e) + '__FASTSH_PS_DONE_' + $__id + ':' + $__exit + "`n")
+            [Console]::Out.Write(([char]0x1e) + '__WYLDSH_PS_DONE_' + $__id + ':' + $__exit + "`n")
             [Console]::Out.Flush()
         }
     }
@@ -737,7 +737,7 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 fn resolve_powershell_exe() -> Result<PathBuf, String> {
-    if let Ok(custom) = std::env::var("FASTSH_PS_EXE") {
+    if let Ok(custom) = crate::env_var_compat("WYLDSH_PS_EXE", "FASTSH_PS_EXE") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
@@ -747,7 +747,7 @@ fn resolve_powershell_exe() -> Result<PathBuf, String> {
             if let Ok(found) = which::which(trimmed) {
                 return Ok(found);
             }
-            return Err(format!("FASTSH_PS_EXE '{trimmed}' not found"));
+            return Err(format!("WYLDSH_PS_EXE '{trimmed}' not found"));
         }
     }
 
@@ -1311,15 +1311,15 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
 
         let mut env = HashMap::new();
-        env.insert(OsString::from("FASTSH_TEST_VAR"), OsString::from("value_42"));
-        let out_env = run_powershell("$env:FASTSH_TEST_VAR", &cwd, Some(&env), Some(15_000), Instant::now())
+        env.insert(OsString::from("WYLDSH_TEST_VAR"), OsString::from("value_42"));
+        let out_env = run_powershell("$env:WYLDSH_TEST_VAR", &cwd, Some(&env), Some(15_000), Instant::now())
             .await
             .unwrap();
         assert_eq!(out_env.exit_code, 0);
         assert_eq!(out_env.stdout.trim(), "value_42");
 
         // Env override must not leak to the next call on the same warm worker.
-        let out_clean = run_powershell("if ($env:FASTSH_TEST_VAR) { 'LEAKED' } else { 'CLEAN' }", &cwd, None, Some(15_000), Instant::now())
+        let out_clean = run_powershell("if ($env:WYLDSH_TEST_VAR) { 'LEAKED' } else { 'CLEAN' }", &cwd, None, Some(15_000), Instant::now())
             .await
             .unwrap();
         assert_eq!(out_clean.stdout.trim(), "CLEAN");
@@ -1363,7 +1363,7 @@ mod tests {
 
         // Non-terminating cmdlet error returns non-zero exit code + stderr.
         let missing = crate::shell::run_command(
-            "Get-Item 'definitely_nonexistent_fastsh_test_file_xyz'",
+            "Get-Item 'definitely_nonexistent_wyldsh_test_file_xyz'",
             Some(&cwd_str),
             Some(15_000),
         )
@@ -1417,7 +1417,7 @@ mod tests {
     #[tokio::test]
     async fn warm_powershell_releases_cwd_lock_isolates_script_env_and_preserves_long_lines() {
         // 1. Directory lock must be released after command completes.
-        let temp_dir = std::env::temp_dir().join(format!("fastsh_ps_cwd_lock_{}", std::process::id()));
+        let temp_dir = std::env::temp_dir().join(format!("wyldsh_ps_cwd_lock_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
         let out_dir = run_powershell("Get-Location | Select-Object -ExpandProperty Path", &temp_dir, None, Some(15_000), Instant::now())
@@ -1429,7 +1429,7 @@ mod tests {
         // 2. Script-level `$env:` mutation and `$ErrorActionPreference` must not leak across calls.
         let cwd = std::env::current_dir().unwrap();
         let out_mut = run_powershell(
-            "$env:FASTSH_LEAK_CHECK = 'leaked'; $ErrorActionPreference = 'Stop'; Write-Host 'host-msg'",
+            "$env:WYLDSH_LEAK_CHECK = 'leaked'; $ErrorActionPreference = 'Stop'; Write-Host 'host-msg'",
             &cwd,
             None,
             Some(15_000),
@@ -1441,7 +1441,7 @@ mod tests {
         assert!(out_mut.stdout.contains("host-msg"), "Write-Host output missing: {}", out_mut.stdout);
 
         let out_check = run_powershell(
-            "\"$($env:FASTSH_LEAK_CHECK)|$ErrorActionPreference\"",
+            "\"$($env:WYLDSH_LEAK_CHECK)|$ErrorActionPreference\"",
             &cwd,
             None,
             Some(15_000),
@@ -1492,7 +1492,7 @@ mod tests {
         // 2. Global variables, global functions, and case-only env changes do not leak across calls.
         let orig_user = std::env::var("USERNAME").unwrap_or_default();
         let out_define = run_powershell(
-            "$global:FASTSH_GLOBAL_LEAK = 'dirty'; function global:FastshLeakedFn { 'fn-dirty' }; $origVal = $env:USERNAME; if ($origVal) { $env:USERNAME = $origVal.ToUpper() }; Write-Output 'defined'",
+            "$global:WYLDSH_GLOBAL_LEAK = 'dirty'; function global:WyldshLeakedFn { 'fn-dirty' }; $origVal = $env:USERNAME; if ($origVal) { $env:USERNAME = $origVal.ToUpper() }; Write-Output 'defined'",
             &cwd,
             None,
             Some(15_000),
@@ -1504,7 +1504,7 @@ mod tests {
         assert_eq!(out_define.stdout.trim(), "defined");
 
         let out_isolated = run_powershell(
-            "$v = if (Test-Path Variable:global:FASTSH_GLOBAL_LEAK) { 'LEAK' } else { 'OK' }; $f = if (Test-Path Function:FastshLeakedFn) { 'LEAK' } else { 'OK' }; Write-Output \"$v|$f|$($env:USERNAME)\"",
+            "$v = if (Test-Path Variable:global:WYLDSH_GLOBAL_LEAK) { 'LEAK' } else { 'OK' }; $f = if (Test-Path Function:WyldshLeakedFn) { 'LEAK' } else { 'OK' }; Write-Output \"$v|$f|$($env:USERNAME)\"",
             &cwd,
             None,
             Some(15_000),

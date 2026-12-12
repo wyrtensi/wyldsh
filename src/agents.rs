@@ -116,14 +116,14 @@ pub enum RuntimeEnvRule {
     KeyValueContains { key: &'static str, substr: &'static str },
 }
 
-/// Tool-name style used when rendering fastsh usage rules for a host.
+/// Tool-name style used when rendering wyldsh usage rules for a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleNaming {
     /// Antigravity's `call_mcp_tool` invocation convention.
     AntigravityCallMcp,
-    /// Host surfaces fastsh tools as `mcp__fastsh__run` (Claude Code, DSH, Pi).
+    /// Host surfaces wyldsh tools as `mcp__wyldsh__run` (Claude Code, DSH, Pi).
     DoubleUnderscore,
-    /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__fastsh_run`).
+    /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__wyldsh_run`).
     Omp,
     /// Unprefixed names (`run`, `run_batch`, `session`).
     Plain,
@@ -231,7 +231,7 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[
             AgentRuleSpec {
                 base: HomeBase::UserProfile,
-                rel_path: &[".gemini", "config", "rules", "fastsh.md"],
+                rel_path: &[".gemini", "config", "rules", "wyldsh.md"],
                 format: RuleFormat::OwnedFile {
                     always_on_frontmatter: true,
                     naming: RuleNaming::AntigravityCallMcp,
@@ -240,7 +240,7 @@ pub const AGENTS: &[AgentSpec] = &[
             },
             AgentRuleSpec {
                 base: HomeBase::UserProfile,
-                rel_path: &[".gemini", "antigravity", "global_workflows", "fastsh.md"],
+                rel_path: &[".gemini", "antigravity", "global_workflows", "wyldsh.md"],
                 format: RuleFormat::OwnedFile {
                     always_on_frontmatter: false,
                     naming: RuleNaming::AntigravityCallMcp,
@@ -288,7 +288,7 @@ pub const AGENTS: &[AgentSpec] = &[
         },
         rules: &[AgentRuleSpec {
             base: HomeBase::ClaudeConfigDir,
-            rel_path: &["rules", "fastsh.md"],
+            rel_path: &["rules", "wyldsh.md"],
             format: RuleFormat::OwnedFile {
                 always_on_frontmatter: false,
                 naming: RuleNaming::DoubleUnderscore,
@@ -670,7 +670,7 @@ pub const AGENTS: &[AgentSpec] = &[
         hook: Some(AgentHookSpec {
             kind: AgentHookKind::OmpGuardTs,
             base: HomeBase::OmpAgentHome,
-            rel_path: &["extensions", "fastsh-guard.ts"],
+            rel_path: &["extensions", "wyldsh-guard.ts"],
         }),
     },
     // 15. Pi
@@ -715,7 +715,7 @@ pub const AGENTS: &[AgentSpec] = &[
         hook: Some(AgentHookSpec {
             kind: AgentHookKind::PiGuardTs,
             base: HomeBase::PiAgentHome,
-            rel_path: &["extensions", "fastsh-guard.ts"],
+            rel_path: &["extensions", "wyldsh-guard.ts"],
         }),
     },
     // 16. OpenClaw
@@ -1038,7 +1038,7 @@ pub fn normalize_client(raw: &str) -> String {
     if low.is_empty() {
         return "other".to_string();
     }
-    if low == "cli" || low == "fastsh-cli" {
+    if low == "cli" || low == "wyldsh-cli" || low == "fastsh-cli" {
         return "cli".to_string();
     }
     for agent in AGENTS {
@@ -1521,7 +1521,7 @@ mod tests {
         assert_eq!(normalize_client("Claude Desktop"), "claude-desktop");
         assert_eq!(normalize_client("agy"), "antigravity");
         assert_eq!(normalize_client("agy-cli"), "antigravity");
-        assert_eq!(normalize_client("fastsh-cli"), "cli");
+        assert_eq!(normalize_client("wyldsh-cli"), "cli");
         assert_eq!(normalize_client("omp"), "oh-my-pi");
         assert_eq!(normalize_client("oh-my-pi"), "oh-my-pi");
         assert_eq!(normalize_client("omp-cli"), "oh-my-pi");

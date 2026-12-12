@@ -35,7 +35,11 @@ use session::SessionManager;
 use shell::BatchJob;
 
 #[derive(Parser)]
-#[command(name = "fastsh", version, about = "Fast native Windows 11 command runner & MCP server")]
+#[command(
+    name = "wyldsh",
+    version,
+    about = "Wildly fast native Windows 10/11 command runner, warm PowerShell pool, web distiller, and MCP server"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -53,7 +57,7 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
-        /// Suppress the timing footnote (also honors FASTSH_QUIET=1)
+        /// Suppress the timing footnote (also honors WYLDSH_QUIET=1)
         #[arg(short = 'q', long)]
         quiet: bool,
     },
@@ -76,7 +80,7 @@ enum Commands {
     },
     /// Run 1-second latency profiler and Windows 11 Dev Drive check
     Doctor,
-    /// Auto-configure fastsh for installed AI coding agents
+    /// Auto-configure wyldsh for installed AI coding agents
     Install {
         /// Preview detected agents and target config paths without modifying files
         #[arg(long)]
@@ -84,7 +88,7 @@ enum Commands {
         /// Optional safety fence directory passed as `--root` in generated MCP configs
         #[arg(long)]
         root: Option<String>,
-        /// Also write concise fastsh usage rules and enforcement hooks for detected agents
+        /// Also write concise wyldsh usage rules and enforcement hooks for detected agents
         #[arg(long)]
         with_rules: bool,
         /// Skip installing PreToolUse enforcement hooks when using --with-rules
@@ -97,7 +101,7 @@ enum Commands {
         #[arg(long)]
         profile: Option<String>,
     },
-    /// Remove fastsh from detected AI coding agent configs
+    /// Remove wyldsh from detected AI coding agent configs
     Uninstall {
         /// Preview changes without modifying files
         #[arg(long)]
@@ -110,7 +114,7 @@ enum Commands {
     },
     /// Start MCP stdio server
     Mcp {
-        /// Restrict file mutations and cwd inside this root directory (also reads FASTSH_ROOT)
+        /// Restrict file mutations and cwd inside this root directory (also reads WYLDSH_ROOT)
         #[arg(long)]
         root: Option<String>,
     },
@@ -147,7 +151,7 @@ enum Commands {
         #[arg(long, value_name = "YYYY-MM-DD")]
         to: Option<String>,
     },
-    /// Check for or install the latest verified GitHub release of fastsh
+    /// Check for or install the latest verified GitHub release of wyldsh
     Update {
         /// Only check whether a newer release is available without modifying the binary
         #[arg(long)]
@@ -257,7 +261,7 @@ struct SessionArgs {
 }
 
 #[derive(Clone)]
-struct FastshMcp {
+struct WyldshMcp {
     tool_router: ToolRouter<Self>,
     sessions: Arc<SessionManager>,
     metrics_writer: Arc<metrics::MetricsWriter>,
@@ -266,7 +270,7 @@ struct FastshMcp {
     client_name: Arc<OnceLock<String>>,
 }
 
-impl FastshMcp {
+impl WyldshMcp {
     fn new(root: Option<PathBuf>) -> Self {
         Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::new()))
     }
@@ -401,7 +405,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 }
 
 #[tool_router]
-impl FastshMcp {
+impl WyldshMcp {
     #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
     async fn run(
         &self,
@@ -711,7 +715,7 @@ impl FastshMcp {
 }
 
 #[tool_handler(router = self.tool_router)]
-impl ServerHandler for FastshMcp {
+impl ServerHandler for WyldshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops or shell functions; PowerShell cmdlets, `$env:`, and explicit `ps:` run via warm PowerShell 5.1 pool; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
@@ -772,17 +776,35 @@ fn resolve_cli_root_from_env(
         Ok(val) => Ok(Some(shell::resolve_root_dir(&val)?)),
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(std::env::VarError::NotUnicode(_)) => {
-            anyhow::bail!("FASTSH_ROOT is not valid Unicode/UTF-8")
+            anyhow::bail!("WYLDSH_ROOT is not valid Unicode/UTF-8")
         }
     }
 }
 
-fn resolve_cli_root(root_flag: Option<String>) -> anyhow::Result<Option<PathBuf>> {
-    resolve_cli_root_from_env(root_flag, std::env::var("FASTSH_ROOT"))
+pub(crate) fn env_var_compat(primary: &str, legacy: &str) -> Result<String, std::env::VarError> {
+    match std::env::var(primary) {
+        Err(std::env::VarError::NotPresent) => std::env::var(legacy),
+        other => other,
+    }
 }
 
-/// Resolves the CLI working directory under `FASTSH_ROOT` against the caller's actual
-/// process working directory instead of silently rebasing into `FASTSH_ROOT`.
+pub(crate) fn env_var_os_compat(primary: &str, legacy: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(primary).or_else(|| std::env::var_os(legacy))
+}
+
+pub(crate) fn env_flag_compat(primary: &str, legacy: &str) -> bool {
+    match env_var_compat(primary, legacy) {
+        Ok(v) => install::env_flag_str_enabled(&v),
+        Err(_) => false,
+    }
+}
+
+fn resolve_cli_root(root_flag: Option<String>) -> anyhow::Result<Option<PathBuf>> {
+    resolve_cli_root_from_env(root_flag, env_var_compat("WYLDSH_ROOT", "FASTSH_ROOT"))
+}
+
+/// Resolves the CLI working directory under `WYLDSH_ROOT` against the caller's actual
+/// process working directory instead of silently rebasing into `WYLDSH_ROOT`.
 /// Keeps in-root subdirectories intact and lets out-of-root working directories fail closed
 /// with `[blocked by --root: ...]` and exit 1.
 fn resolve_cli_effective_cwd_from(
@@ -841,14 +863,8 @@ fn main() -> anyhow::Result<()> {
     res
 }
 
-fn env_flag_truthy(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-}
-
 /// Applies `smart_digest` structural mapping to unpiped, unfiltered CLI `fetch` responses
-/// above the default single-run output cap so CLI `fastsh run "fetch <url>"` matches MCP `run`.
+/// above the default single-run output cap so CLI `wyldsh run "fetch <url>"` matches MCP `run`.
 /// Pass `--raw` or `--max-chars 0` (or pipe/redirect `fetch`) for the full body.
 fn apply_cli_fetch_digest(out: &mut shell::RunOutput) -> usize {
     let raw_bytes = out.stdout.len() + out.stderr.len();
@@ -937,7 +953,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             metrics::attach_replaceable_hint(&mut out, &cmd);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
+            let suppress_footer = quiet || env_flag_compat("WYLDSH_QUIET", "FASTSH_QUIET");
             let stdout_is_tty = stdout.is_terminal();
             write_cli_run_output(
                 &out,
@@ -1108,7 +1124,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Hook { .. } => unreachable!("handled cleanly before runtime startup"),
         Commands::Mcp { root } => {
             let resolved_root = resolve_cli_root(root)?;
-            let mcp = FastshMcp::new(resolved_root);
+            let mcp = WyldshMcp::new(resolved_root);
             let metrics_writer = mcp.metrics_writer();
             let service = mcp.serve(rmcp::transport::stdio()).await?;
             let wait_res = service.waiting().await;
@@ -1195,7 +1211,7 @@ mod tests {
 
     #[test]
     fn mcp_schema_has_zero_anyof_and_keeps_three_tools() {
-        let srv = FastshMcp::new(None);
+        let srv = WyldshMcp::new(None);
         let tools = srv.tool_router.list_all();
         assert_eq!(tools.len(), 3);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
@@ -1237,11 +1253,11 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let metrics_file = std::env::temp_dir().join(format!(
-            "fastsh_mcp_err_metrics_{}.jsonl",
+            "wyldsh_mcp_err_metrics_{}.jsonl",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&metrics_file);
-        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone());
         let writer = mcp.metrics_writer();
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -1415,9 +1431,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cli_fastsh_root_does_not_silently_rebase_out_of_root_or_subdir_cwd() {
+    async fn cli_wyldsh_root_does_not_silently_rebase_out_of_root_or_subdir_cwd() {
         let base = std::env::temp_dir().join(format!(
-            "fastsh_issue47_cli_cwd_{}_{}",
+            "wyldsh_issue47_cli_cwd_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1437,7 +1453,7 @@ mod tests {
         let canon_root = shell::canonicalize_clean(&root).unwrap();
         let canon_sub = shell::canonicalize_clean(&sub).unwrap();
 
-        // 1. Issue #47: caller's process cwd is `base` (outside FASTSH_ROOT) and `--cwd` is omitted.
+        // 1. Issue #47: caller's process cwd is `base` (outside WYLDSH_ROOT) and `--cwd` is omitted.
         // Effective CLI cwd stays `base`, so `rm -rf root` / `rm -rf outside` fail closed with exit 1
         // instead of silently rebasing into `root` and returning exit 0 on ENOENT.
         let cwd_outside = resolve_cli_effective_cwd_from(None, Some(&canon_root), &base);
@@ -1460,7 +1476,7 @@ mod tests {
         assert!(root.join("rootfile.txt").is_file());
         assert!(outside.join("out.txt").is_file());
 
-        // 2. Caller's process cwd is `root/sub` (inside FASTSH_ROOT): stays in `root/sub`, does not jump up to `root`.
+        // 2. Caller's process cwd is `root/sub` (inside WYLDSH_ROOT): stays in `root/sub`, does not jump up to `root`.
         let cwd_sub = resolve_cli_effective_cwd_from(None, Some(&canon_root), &sub);
         let out_pwd = shell::run_cli_command_with_root(
             "pwd",
@@ -1562,7 +1578,7 @@ mod tests {
     #[tokio::test]
     async fn cli_run_preserves_raw_binary_stdout_when_redirected_and_keeps_utf16_and_gbk_text() {
         let base = std::env::temp_dir().join(format!(
-            "fastsh_issue48_bin_cli_{}_{}",
+            "wyldsh_issue48_bin_cli_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1603,7 +1619,7 @@ mod tests {
         assert_eq!(out_deno.exit_code, 0);
         assert_eq!(out_deno.raw_stdout_bytes.as_deref(), Some(bin.as_slice()));
 
-        // 3. Inside-fastsh redirect (`cat bin.dat > copy.dat`) stays byte-identical
+        // 3. Inside-wyldsh redirect (`cat bin.dat > copy.dat`) stays byte-identical
         let out_in =
             shell::run_cli_command_with_root("cat bin.dat > copy.dat", Some(&cwd), None, None)
                 .await
@@ -1634,11 +1650,11 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let metrics_file = std::env::temp_dir().join(format!(
-            "fastsh_mcp_issue50_{}.jsonl",
+            "wyldsh_mcp_issue50_{}.jsonl",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&metrics_file);
-        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone());
         let writer = mcp.metrics_writer();
 
         let (server_io, client_io) = tokio::io::duplex(256 * 1024);
@@ -1712,11 +1728,11 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let metrics_file = std::env::temp_dir().join(format!(
-            "fastsh_mcp_client_attr_{tag}_{}.jsonl",
+            "wyldsh_mcp_client_attr_{tag}_{}.jsonl",
             std::process::id()
         ));
         let _ = std::fs::remove_file(&metrics_file);
-        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone());
         let writer = mcp.metrics_writer();
 
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -1848,7 +1864,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_host_negotiated_mtu_caps_antigravity_and_unknown_at_8800_and_large_hosts_at_16384() {
         let dir = std::env::temp_dir().join(format!(
-            "fastsh_mcp_mtu_{}_{}",
+            "wyldsh_mcp_mtu_{}_{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2022,7 +2038,7 @@ mod tests {
     #[tokio::test]
     async fn mcp_run_batch_reserve_output_bytes_issue109() {
         let dir = std::env::temp_dir().join(format!(
-            "fastsh-issue109-mcp-{}",
+            "wyldsh-issue109-mcp-{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2108,9 +2124,9 @@ mod tests {
 
     #[test]
     fn mcp_server_instructions_accurately_describe_powershell_support() {
-        let server = FastshMcp::with_metrics_path(
+        let server = WyldshMcp::with_metrics_path(
             None,
-            std::env::temp_dir().join(format!("fastsh_info_test_{}.jsonl", std::process::id())),
+            std::env::temp_dir().join(format!("wyldsh_info_test_{}.jsonl", std::process::id())),
         );
         let info = ServerHandler::get_info(&server);
         let instr = info.instructions.as_deref().unwrap_or("");
@@ -2122,5 +2138,26 @@ mod tests {
             instr.contains("PowerShell") && instr.contains("ps:"),
             "instructions should mention warm PowerShell / ps: support: {instr}"
         );
+    }
+
+    #[test]
+    fn env_compat_prefers_wyldsh_and_falls_back_to_fastsh() {
+        let p = "WYLDSH_UNIT_COMPAT_TEST_PRIMARY";
+        let l = "FASTSH_UNIT_COMPAT_TEST_LEGACY";
+        std::env::remove_var(p);
+        std::env::remove_var(l);
+        assert!(matches!(env_var_compat(p, l), Err(std::env::VarError::NotPresent)));
+        assert!(!env_flag_compat(p, l));
+
+        std::env::set_var(l, "1");
+        assert_eq!(env_var_compat(p, l).as_deref(), Ok("1"));
+        assert!(env_flag_compat(p, l));
+
+        std::env::set_var(p, "0");
+        assert_eq!(env_var_compat(p, l).as_deref(), Ok("0"));
+        assert!(!env_flag_compat(p, l));
+
+        std::env::remove_var(p);
+        std::env::remove_var(l);
     }
 }

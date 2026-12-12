@@ -71,7 +71,7 @@ fn split_encoding_suffixes(label: &str) -> (&str, IconvTargetFlags) {
 /// Explicit encoding mode requested by `-E/--encoding` or defaulted to automatic handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EncodingMode {
-    /// Default UTF-8 search with BOM sniffing and optional `FASTSH_FALLBACK_ENCODING`.
+    /// Default UTF-8 search with BOM sniffing and optional `WYLDSH_FALLBACK_ENCODING`.
     Auto,
     /// Disable BOM sniffing and fallback transcoding (`-E none`).
     None,
@@ -146,12 +146,12 @@ pub(crate) fn to_grep_encoding(enc: &'static Encoding) -> Option<GrepEncoding> {
 
 /// Reads the search fallback encoding from a shell env map or process env fallback.
 ///
-/// An explicit `FASTSH_FALLBACK_ENCODING` wins, an explicitly disabled value stays disabled,
+/// An explicit `WYLDSH_FALLBACK_ENCODING` wins, an explicitly disabled value stays disabled,
 /// and an unset value uses the active Windows console/OEM/CJK-ACP code page, matching
 /// [`decode_bytes_smart`].
 ///
 /// When `env` is `Some(map)`, only the shell env map is consulted so `unset` / `env -i`
-/// cannot resurrect a host `FASTSH_FALLBACK_ENCODING`. When `env` is `None`, the process
+/// cannot resurrect a host `WYLDSH_FALLBACK_ENCODING`. When `env` is `None`, the process
 /// environment is consulted directly.
 pub(crate) fn fallback_encoding_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
@@ -177,10 +177,10 @@ fn fallback_encoding_with_system(
     }
 }
 
-/// Tri-state fallback encoding preference resolved from `FASTSH_FALLBACK_ENCODING`.
+/// Tri-state fallback encoding preference resolved from `WYLDSH_FALLBACK_ENCODING`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FallbackPreference {
-    /// Explicit non-UTF-8 fallback encoding requested via `FASTSH_FALLBACK_ENCODING`.
+    /// Explicit non-UTF-8 fallback encoding requested via `WYLDSH_FALLBACK_ENCODING`.
     Explicit(&'static Encoding),
     /// Explicitly disabled (`none`, `utf-8`, empty, or invalid value in env).
     Disabled,
@@ -188,14 +188,14 @@ pub(crate) enum FallbackPreference {
     Unset,
 }
 
-/// Resolves `FASTSH_FALLBACK_ENCODING` into a tri-state [`FallbackPreference`].
+/// Resolves `WYLDSH_FALLBACK_ENCODING` into a tri-state [`FallbackPreference`].
 pub(crate) fn fallback_preference_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
 ) -> FallbackPreference {
     if let Some(map) = env {
         fallback_preference_from_env_with_host(Some(map), None)
     } else {
-        let host = std::env::var("FASTSH_FALLBACK_ENCODING").ok();
+        let host = crate::env_var_compat("WYLDSH_FALLBACK_ENCODING", "FASTSH_FALLBACK_ENCODING").ok();
         fallback_preference_from_env_with_host(None, host.as_deref())
     }
 }
@@ -205,7 +205,9 @@ fn fallback_preference_from_env_with_host(
     host_fallback: Option<&str>,
 ) -> FallbackPreference {
     let raw = match env {
-        Some(map) => match find_env_var_ci(map, "FASTSH_FALLBACK_ENCODING") {
+        Some(map) => match find_env_var_ci(map, "WYLDSH_FALLBACK_ENCODING")
+            .or_else(|| find_env_var_ci(map, "FASTSH_FALLBACK_ENCODING"))
+        {
             Some(v) => v,
             None => return FallbackPreference::Unset,
         },
@@ -394,7 +396,7 @@ fn decode_utf16_if_text(body: &[u8], enc: &'static Encoding) -> Option<String> {
 }
 
 /// Decodes raw bytes to UTF-8 text strictly first, falling back to UTF-16 BOM, explicit
-/// `FASTSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
+/// `WYLDSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
 /// resorting to lossy `U+FFFD` replacement.
 pub(crate) fn decode_bytes_with_system_fallback(
     bytes: &[u8],
@@ -720,7 +722,7 @@ pub(crate) fn verify_lossless_source_roundtrip(
         };
     if !roundtrip_exact {
         return Err(
-            "refusing to edit non-UTF-8 file in-place without lossless encoding (set FASTSH_FALLBACK_ENCODING=<enc>)"
+            "refusing to edit non-UTF-8 file in-place without lossless encoding (set WYLDSH_FALLBACK_ENCODING=<enc>)"
                 .to_string(),
         );
     }
@@ -809,7 +811,7 @@ pub(crate) fn append_lossy_encoding_warning(stderr: &mut String, invalid_sequenc
         .map(|e| e.name().to_ascii_lowercase())
         .unwrap_or_else(|| "gbk".to_string());
     stderr.push_str(&format!(
-        "[encoding: {invalid_sequences} invalid UTF-8 sequence(s) replaced — set FASTSH_FALLBACK_ENCODING={hint}]\n"
+        "[encoding: {invalid_sequences} invalid UTF-8 sequence(s) replaced — set WYLDSH_FALLBACK_ENCODING={hint}]\n"
     ));
 }
 
@@ -1913,8 +1915,8 @@ mod tests {
 
     #[test]
     fn fallback_encoding_respects_explicit_env_map_absence() {
-        // [P1] When Some(env_map) is passed without FASTSH_FALLBACK_ENCODING (e.g. after
-        // `unset` or `env -i`), host process FASTSH_FALLBACK_ENCODING must NOT be resurrected.
+        // [P1] When Some(env_map) is passed without WYLDSH_FALLBACK_ENCODING (e.g. after
+        // `unset` or `env -i`), host process WYLDSH_FALLBACK_ENCODING must NOT be resurrected.
         let empty: HashMap<OsString, OsString> = HashMap::new();
         assert_eq!(fallback_encoding_from_env_with_host(Some(&empty), Some("cp932")), None);
         assert_eq!(
@@ -1923,14 +1925,14 @@ mod tests {
         );
 
         let mut with_unset_val: HashMap<OsString, OsString> = HashMap::new();
-        with_unset_val.insert(OsString::from("FASTSH_FALLBACK_ENCODING"), OsString::from(""));
+        with_unset_val.insert(OsString::from("WYLDSH_FALLBACK_ENCODING"), OsString::from(""));
         assert_eq!(
             fallback_encoding_from_env_with_host(Some(&with_unset_val), Some("cp932")),
             None
         );
 
         let mut with_gbk: HashMap<OsString, OsString> = HashMap::new();
-        with_gbk.insert(OsString::from("fastsh_fallback_encoding"), OsString::from("gbk"));
+        with_gbk.insert(OsString::from("wyldsh_fallback_encoding"), OsString::from("gbk"));
         assert_eq!(
             fallback_encoding_from_env_with_host(Some(&with_gbk), Some("cp932")),
             Some(encoding_rs::GBK)
@@ -2029,7 +2031,7 @@ mod tests {
     #[tokio::test]
     async fn iconv_safe_atomic_and_suffixes_and_rg_regressions() {
         let base = std::env::temp_dir().join(format!(
-            "fastsh_track_a_enc_test_{}",
+            "wyldsh_track_a_enc_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
@@ -2040,7 +2042,7 @@ mod tests {
         let kanji_sjis = convert_bytes("漢".as_bytes(), UTF_8, encoding_rs::SHIFT_JIS, false).unwrap();
         std::fs::write(base.join("kanji.txt"), &kanji_sjis).unwrap();
         let r_kanji = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=cp932 rg '漢' kanji.txt",
+            "WYLDSH_FALLBACK_ENCODING=cp932 rg '漢' kanji.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2144,7 +2146,7 @@ mod tests {
         let u16_nobom = convert_bytes(b"alpha\nbomless_u16_hit\n", UTF_8, UTF_16LE, false).unwrap();
         std::fs::write(base.join("nobom_u16le.txt"), &u16_nobom).unwrap();
         let r_nobom = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=utf-16le rg 'bomless_u16_hit' nobom_u16le.txt",
+            "WYLDSH_FALLBACK_ENCODING=utf-16le rg 'bomless_u16_hit' nobom_u16le.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2154,10 +2156,10 @@ mod tests {
         assert_eq!(r_nobom.exit_code, 0, "stderr: {}", r_nobom.stderr);
         assert!(r_nobom.stdout.contains("bomless_u16_hit"), "stdout: {}", r_nobom.stdout);
 
-        // 5. [P1] `unset FASTSH_FALLBACK_ENCODING` is respected by `rg`: the inline cp932 is
+        // 5. [P1] `unset WYLDSH_FALLBACK_ENCODING` is respected by `rg`: the inline cp932 is
         //    dropped and only the host's system code page fallback applies.
         let r_unset = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=cp932; unset FASTSH_FALLBACK_ENCODING; rg '漢' kanji.txt",
+            "WYLDSH_FALLBACK_ENCODING=cp932; unset WYLDSH_FALLBACK_ENCODING; rg '漢' kanji.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2174,9 +2176,9 @@ mod tests {
             "unset must fall back to the system code page only"
         );
 
-        // `FASTSH_FALLBACK_ENCODING=none` still disables the system code page fallback.
+        // `WYLDSH_FALLBACK_ENCODING=none` still disables the system code page fallback.
         let r_none = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=none rg '漢' kanji.txt",
+            "WYLDSH_FALLBACK_ENCODING=none rg '漢' kanji.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2326,7 +2328,7 @@ mod tests {
     #[tokio::test]
     async fn gbk_fallback_works_across_builtins_child_stdout_and_preserves_raw_pipes() {
         let base = std::env::temp_dir().join(format!(
-            "fastsh_issue37_gbk_test_{}",
+            "wyldsh_issue37_gbk_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
@@ -2343,15 +2345,15 @@ mod tests {
         let gbk_file = base.join("gbk.txt");
         std::fs::write(&gbk_file, &gbk_bytes).unwrap();
 
-        // 1. Inline FASTSH_FALLBACK_ENCODING=gbk works for cat, cat -n, head, slice, awk, sed, and child stdout.
+        // 1. Inline WYLDSH_FALLBACK_ENCODING=gbk works for cat, cat -n, head, slice, awk, sed, and child stdout.
         for cmd in [
-            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt",
-            "FASTSH_FALLBACK_ENCODING=gbk cat -n gbk.txt",
-            "FASTSH_FALLBACK_ENCODING=gbk head -n 1 gbk.txt",
-            "FASTSH_FALLBACK_ENCODING=gbk slice gbk.txt:1-2",
-            "FASTSH_FALLBACK_ENCODING=gbk awk '{print $0}' gbk.txt",
-            "FASTSH_FALLBACK_ENCODING=gbk sed 's/测试/通过/' gbk.txt",
-            "FASTSH_FALLBACK_ENCODING=gbk cmd /c type gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=gbk cat gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=gbk cat -n gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=gbk head -n 1 gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=gbk slice gbk.txt:1-2",
+            "WYLDSH_FALLBACK_ENCODING=gbk awk '{print $0}' gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=gbk sed 's/测试/通过/' gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=gbk cmd /c type gbk.txt",
         ] {
             let res = crate::shell::run_command_with_root(cmd, Some(&cwd_str), Some(5000), Some(&base))
                 .await
@@ -2376,7 +2378,7 @@ mod tests {
 
         // 2. Redirects and pipes stay byte-transparent (zero double-decoding / corruption).
         let r_copy = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt > copy.gbk",
+            "WYLDSH_FALLBACK_ENCODING=gbk cat gbk.txt > copy.gbk",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2387,7 +2389,7 @@ mod tests {
         assert_eq!(std::fs::read(base.join("copy.gbk")).unwrap(), gbk_bytes);
 
         let r_pipe = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt | iconv -f gbk -t utf-8",
+            "WYLDSH_FALLBACK_ENCODING=gbk cat gbk.txt | iconv -f gbk -t utf-8",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2397,10 +2399,10 @@ mod tests {
         assert_eq!(r_pipe.exit_code, 0, "stderr: {}", r_pipe.stderr);
         assert_eq!(r_pipe.stdout, "中文测试内容\n第二行GBK\n");
 
-        // 3. Explicit FASTSH_FALLBACK_ENCODING=none suppresses warning cleanly; unset emits warning
+        // 3. Explicit WYLDSH_FALLBACK_ENCODING=none suppresses warning cleanly; unset emits warning
         //    on non-CP936 hosts when invalid UTF-8 bytes are lossily replaced.
         let r_none = crate::shell::run_command_with_root(
-            "FASTSH_FALLBACK_ENCODING=none cat gbk.txt",
+            "WYLDSH_FALLBACK_ENCODING=none cat gbk.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2425,7 +2427,7 @@ mod tests {
             assert_eq!(r_warn.exit_code, 0);
             if r_warn.stdout.contains('\u{FFFD}') {
                 assert!(
-                    r_warn.stderr.contains("[encoding:") && r_warn.stderr.contains("FASTSH_FALLBACK_ENCODING="),
+                    r_warn.stderr.contains("[encoding:") && r_warn.stderr.contains("WYLDSH_FALLBACK_ENCODING="),
                     "expected actionable encoding warning on stderr, got: {}",
                     r_warn.stderr
                 );

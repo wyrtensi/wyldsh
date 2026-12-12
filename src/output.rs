@@ -21,7 +21,7 @@ const MAX_CSI_SEQ_BYTES: usize = 256;
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub fn env_max_output_bytes() -> Option<usize> {
-    std::env::var("FASTSH_MAX_OUTPUT_BYTES")
+    crate::env_var_compat("WYLDSH_MAX_OUTPUT_BYTES", "FASTSH_MAX_OUTPUT_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
 }
@@ -41,9 +41,9 @@ pub fn host_default_run_mtu(client: &str) -> usize {
     }
 }
 
-fn is_fastsh_overflow_filename(name: &str) -> bool {
+fn is_wyldsh_overflow_filename(name: &str) -> bool {
     let Some(stem) = name
-        .strip_prefix("fastsh-out-")
+        .strip_prefix("wyldsh-out-")
         .and_then(|rest| rest.strip_suffix(".txt"))
     else {
         return false;
@@ -72,7 +72,7 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !is_fastsh_overflow_filename(name_str) {
+        if !is_wyldsh_overflow_filename(name_str) {
             continue;
         }
         let path = entry.path();
@@ -118,7 +118,7 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     let mut last_err = None;
     for _ in 0..8 {
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
-        let save_path = temp_dir.join(format!("fastsh-out-{pid}-{ms}-{seq}.txt"));
+        let save_path = temp_dir.join(format!("wyldsh-out-{pid}-{ms}-{seq}.txt"));
         match OpenOptions::new().write(true).create_new(true).open(&save_path) {
             Ok(mut f) => {
                 f.write_all(text.as_bytes())?;
@@ -3802,7 +3802,7 @@ mod tests {
         assert!(long_url_b.len() > 140);
         let full_cached_b = "# System Notes\n\nFiller intro.\n\n## File Watcher\nUses ReadDirectoryChangesW overlapped IO and queue_events cleanly.\n\n## Footer\nEnd notes.\n".to_string()
             + &"More unrelated filler text paragraph here.\n\n".repeat(60);
-        let tmp_txt = std::env::temp_dir().join(format!("fastsh-batch-query-{}.txt", std::process::id()));
+        let tmp_txt = std::env::temp_dir().join(format!("wyldsh-batch-query-{}.txt", std::process::id()));
         std::fs::write(&tmp_txt, &full_cached_b).unwrap();
         let mut run_web_b = mk_run(&"x".repeat(4000));
         run_web_b.source_ref = Some(SourceRef {
@@ -4082,16 +4082,16 @@ mod tests {
     fn save_overflow_file_uses_pid_and_lazy_gc() {
         let p = save_overflow_file("overflow payload").unwrap();
         let fname = p.file_name().unwrap().to_str().unwrap();
-        let pid_prefix = format!("fastsh-out-{}-", std::process::id());
+        let pid_prefix = format!("wyldsh-out-{}-", std::process::id());
         assert!(fname.starts_with(&pid_prefix), "missing PID in spill filename: {fname}");
         let _ = std::fs::remove_file(&p);
 
         // Lazy GC retention test on an isolated directory
-        let gc_dir = std::env::temp_dir().join(format!("fastsh_gc_test_{}", std::process::id()));
+        let gc_dir = std::env::temp_dir().join(format!("wyldsh_gc_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&gc_dir);
         std::fs::create_dir_all(&gc_dir).unwrap();
         for i in 0..5 {
-            std::fs::write(gc_dir.join(format!("fastsh-out-1-1-{i}.txt")), b"old").unwrap();
+            std::fs::write(gc_dir.join(format!("wyldsh-out-1-1-{i}.txt")), b"old").unwrap();
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
         // Cap max_files to 2 so oldest 3 are evicted while newest 2 stay
@@ -4203,7 +4203,7 @@ mod tests {
     #[test]
     fn render_source_ref_respects_filtered_and_raw_semantics() {
         let pid = std::process::id();
-        let cache_file = std::env::temp_dir().join(format!("fastsh-render-src-{pid}.txt"));
+        let cache_file = std::env::temp_dir().join(format!("wyldsh-render-src-{pid}.txt"));
         let full_doc = "# Full Document\n\n## Alpha Section\nContains alpha_secret_token here.\n\n## Beta Section\nContains beta_only_token with [DocLink](https://docs.example.test/sub).\n";
         std::fs::write(&cache_file, full_doc).unwrap();
 
@@ -4308,29 +4308,29 @@ mod tests {
     #[test]
     fn overflow_filename_matcher_and_gc_leaves_unrelated_files_untouched() {
         // Matcher unit checks
-        assert!(is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1.txt"));
-        assert!(is_fastsh_overflow_filename("fastsh-out-0-0-0.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1-2.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-notes.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-abc-1.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1a.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out--1700000000000-1.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234--1.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-.txt"));
-        assert!(!is_fastsh_overflow_filename("other-1234-1700000000000-1.txt"));
-        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1.log"));
+        assert!(is_wyldsh_overflow_filename("wyldsh-out-1234-1700000000000-1.txt"));
+        assert!(is_wyldsh_overflow_filename("wyldsh-out-0-0-0.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234-1.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234-1700000000000-1-2.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-notes.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234-abc-1.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234-1700000000000-1a.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out--1700000000000-1.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234--1.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234-1700000000000-.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-.txt"));
+        assert!(!is_wyldsh_overflow_filename("other-1234-1700000000000-1.txt"));
+        assert!(!is_wyldsh_overflow_filename("wyldsh-out-1234-1700000000000-1.log"));
 
         // Isolated GC directory test
         let gc_dir =
-            std::env::temp_dir().join(format!("fastsh_gc_strict_test_{}", std::process::id()));
+            std::env::temp_dir().join(format!("wyldsh_gc_strict_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&gc_dir);
         std::fs::create_dir_all(&gc_dir).unwrap();
 
-        let unrelated = gc_dir.join("fastsh-out-notes.txt");
-        let expired_spill = gc_dir.join("fastsh-out-1234-1700000000000-1.txt");
-        let fresh_spill = gc_dir.join("fastsh-out-1234-1700000000000-2.txt");
+        let unrelated = gc_dir.join("wyldsh-out-notes.txt");
+        let expired_spill = gc_dir.join("wyldsh-out-1234-1700000000000-1.txt");
+        let fresh_spill = gc_dir.join("wyldsh-out-1234-1700000000000-2.txt");
 
         let old_time = SystemTime::now()
             .checked_sub(Duration::from_secs(3600))
@@ -4350,7 +4350,7 @@ mod tests {
 
         gc_overflow_files_in_dir(&gc_dir, 60, 10);
 
-        assert!(unrelated.exists(), "unrelated fastsh-out-notes.txt should remain untouched");
+        assert!(unrelated.exists(), "unrelated wyldsh-out-notes.txt should remain untouched");
         assert!(!expired_spill.exists(), "expired overflow file should be deleted");
         assert!(fresh_spill.exists(), "fresh overflow file should be kept");
 

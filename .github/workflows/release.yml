@@ -23,19 +23,19 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             arch: amd64
-            asset: fastsh-windows-x86_64.exe
+            asset: wyldsh-windows-x86_64.exe
           - name: ARM64
             os: windows-11-arm
             target: aarch64-pc-windows-msvc
             arch: arm64
-            asset: fastsh-windows-arm64.exe
+            asset: wyldsh-windows-arm64.exe
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain
+      - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.1"
+          toolchain: stable
           targets: ${{ matrix.target }}
           components: clippy
 
@@ -55,7 +55,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           $asset = '${{ matrix.asset }}'
           $target = '${{ matrix.target }}'
-          Copy-Item target\release\fastsh.exe "dist\$asset"
+          Copy-Item target\release\wyldsh.exe "dist\$asset"
 
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           $hash = (Get-FileHash "dist\$asset" -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -64,7 +64,7 @@ jobs:
           Get-Content $shaPath
 
           $meta = cargo metadata --filter-platform $target --format-version 1 --locked | ConvertFrom-Json
-          $deps = $meta.packages | Where-Object { $_.name -ne 'fastsh' } | Sort-Object name
+          $deps = $meta.packages | Where-Object { $_.name -ne 'wyldsh' } | Sort-Object name
           $licLines = @()
           foreach ($p in $deps) {
             $lic = if ($p.license) { $p.license } elseif ($p.license_file) { "see $($p.license_file)" } else { "unspecified" }
@@ -98,7 +98,7 @@ jobs:
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: fastsh-windows-${{ matrix.arch }}
+          name: wyldsh-windows-${{ matrix.arch }}
           path: |
             dist/${{ matrix.asset }}
             dist/SHA256SUMS-${{ matrix.arch }}.txt
@@ -116,7 +116,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: fastsh-windows-*
+          pattern: wyldsh-windows-*
           merge-multiple: true
           path: dist
 
@@ -127,7 +127,7 @@ jobs:
           cat dist/SHA256SUMS-amd64.txt dist/SHA256SUMS-arm64.txt | sort -k2 > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           {
-            echo "Third-Party Crate Licenses bundled in fastsh (Windows x86_64 & ARM64 MSVC)"
+            echo "Third-Party Crate Licenses bundled in wyldsh (Windows x86_64 & ARM64 MSVC)"
             echo "=========================================================================="
             echo ""
             cat dist/THIRD_PARTY_LICENSES-amd64.txt dist/THIRD_PARTY_LICENSES-arm64.txt | LC_ALL=C sort -u
@@ -138,23 +138,23 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/fastsh-windows-x86_64.exe
-            dist/fastsh-windows-arm64.exe
+            dist/wyldsh-windows-x86_64.exe
+            dist/wyldsh-windows-arm64.exe
             dist/SHA256SUMS.txt
             dist/THIRD_PARTY_LICENSES.txt
           generate_release_notes: true
           body: |
             ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
+            Download `wyldsh-windows-x86_64.exe` (Intel/AMD) or `wyldsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
 
             ```powershell
             # 1. Verify SHA-256 against SHA256SUMS.txt (replace x86_64 with arm64 on Snapdragon/ARM64)
-            Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
+            Get-FileHash .\wyldsh-windows-x86_64.exe -Algorithm SHA256
 
             # 2. Preview detected AI agents without editing anything
-            .\fastsh-windows-x86_64.exe install --dry-run
+            .\wyldsh-windows-x86_64.exe install --dry-run
 
-            # 3. Install to %LOCALAPPDATA%\fastsh\fastsh.exe and wire MCP configs (.fastsh.bak backups)
-            .\fastsh-windows-x86_64.exe install --with-rules
+            # 3. Install to %LOCALAPPDATA%\wyldsh\wyldsh.exe and wire MCP configs (.wyldsh.bak backups)
+            .\wyldsh-windows-x86_64.exe install --with-rules
             ```

@@ -1107,8 +1107,11 @@ fn is_builtin_opted_out_env(
         return false;
     }
     let val_opt = match env {
-        Some(map) => lookup_env_ci(map, "FASTSH_NO_BUILTIN").map(|v| v.to_string_lossy().into_owned()),
-        None => std::env::var_os("FASTSH_NO_BUILTIN").map(|v| v.to_string_lossy().into_owned()),
+        Some(map) => lookup_env_ci(map, "WYLDSH_NO_BUILTIN")
+            .or_else(|| lookup_env_ci(map, "FASTSH_NO_BUILTIN"))
+            .map(|v| v.to_string_lossy().into_owned()),
+        None => crate::env_var_os_compat("WYLDSH_NO_BUILTIN", "FASTSH_NO_BUILTIN")
+            .map(|v| v.to_string_lossy().into_owned()),
     };
     val_opt.is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
 }
@@ -1118,7 +1121,8 @@ fn is_builtin_opted_out_state(spec: &BuiltinSpec, state: &ShellState, has_root: 
         return false;
     }
     state
-        .get_var(OsStr::new("FASTSH_NO_BUILTIN"))
+        .get_var(OsStr::new("WYLDSH_NO_BUILTIN"))
+        .or_else(|| state.get_var(OsStr::new("FASTSH_NO_BUILTIN")))
         .map(|v| v.to_string_lossy())
         .is_some_and(|v| parse_no_builtin_opt_out(&v, spec.name))
 }
@@ -1276,7 +1280,7 @@ impl ShellCommand for OptOutBuiltinCommand {
                 .is_some()
                 {
                     let fallback_msg = format!(
-                        "[fastsh: {reason} — falling back to external '{}']",
+                        "[wyldsh: {reason} — falling back to external '{}']",
                         self.spec.name
                     );
                     let mut fallback_stderr = context.stderr.clone();
@@ -1652,7 +1656,7 @@ fn execute_sub_raw<'a>(
         });
         let code =
             execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
-        // Arithmetic expansion `$((...))` is lowered to `$(__fastsh_arith ...)`, so a
+        // Arithmetic expansion `$((...))` is lowered to `$(__wyldsh_arith ...)`, so a
         // succeeding arithmetic expansion must not clobber an earlier `$(...)` exit status.
         if !is_arith || code != 0 {
             let _ = LAST_SUB_STATUS.try_with(|s| s.set(Some(code)));
@@ -3090,7 +3094,7 @@ fn build_custom_commands(
 }
 
 #[cfg(test)]
-const TEST_BLOCK_LOCALSET_INTERNAL: &str = "__fastsh_block_localset";
+const TEST_BLOCK_LOCALSET_INTERNAL: &str = "__wyldsh_block_localset";
 
 #[cfg(test)]
 pub(super) type TestBlockGate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
@@ -3150,7 +3154,7 @@ const BG_ASYNC_GRACE_MS: u64 = 150;
 const BG_ABORT_GRACE_MS: u64 = 20;
 const WATCHDOG_GRACE_MS: u64 = 1000;
 const WATCHDOG_STDERR_MARKER: &str =
-    "[fastsh: watchdog fired — internal deadlock, worker thread leaked]\n";
+    "[wyldsh: watchdog fired — internal deadlock, worker thread leaked]\n";
 const WATCHDOG_HINT: &str =
     "command stalled an internal worker thread; please report an issue with the command";
 
@@ -3221,8 +3225,8 @@ impl ShellCommand for PwdCommand {
     }
 }
 
-const FG_DONE_INTERNAL: &str = "__fastsh_fg_done";
-const FG_EXIT_INTERNAL: &str = "__fastsh_fg_exit";
+const FG_DONE_INTERNAL: &str = "__wyldsh_fg_done";
+const FG_EXIT_INTERNAL: &str = "__wyldsh_fg_exit";
 const BG_SESSION_HINT: &str = "use session(action=\"start\") for persistent servers";
 
 struct FgAsyncTracker {
@@ -4440,7 +4444,7 @@ fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
-            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+            "shell parse error: {raw}\nHint: wyldsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
         )
     } else {
         format!("shell parse error: {raw}")
@@ -4669,8 +4673,8 @@ async fn try_direct_external(
     if root.is_some() && (name.contains('/') || name.contains('\\') || name.contains(':')) {
         return Ok(None);
     }
-    // Preserve live FASTSH_NO_BUILTIN propagation to nested child processes.
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
+    // Preserve live WYLDSH_NO_BUILTIN propagation to nested child processes.
+    if std::env::var_os("WYLDSH_NO_BUILTIN").is_some() {
         return Ok(None);
     }
 
@@ -4916,7 +4920,7 @@ async fn try_direct_builtin(
     } else {
         HashMap::new()
     };
-    sync_live_env_var(&mut direct_env, "FASTSH_FALLBACK_ENCODING");
+    sync_live_env_var(&mut direct_env, "WYLDSH_FALLBACK_ENCODING");
     let (mut exit_code, mut stdout, mut stderr, mut used_external) =
         if let Some(reason) = &pre_fallback_reason {
             (2, String::new(), format!("{reason}\n"), false)
@@ -5119,7 +5123,7 @@ async fn try_direct_builtin(
                     stdout = dec_out.text;
                     let ext_err = dec_err.text;
                     stderr = format!(
-                        "[fastsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
+                        "[wyldsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
                     );
                 }
                 Err(msg) => {
@@ -5338,10 +5342,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
     let mut env_vars = runner_win::cached_process_env();
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
-        sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
+    if std::env::var_os("WYLDSH_NO_BUILTIN").is_some() {
+        sync_live_env_var(&mut env_vars, "WYLDSH_NO_BUILTIN");
     }
-    sync_live_env_var(&mut env_vars, "FASTSH_FALLBACK_ENCODING");
+    sync_live_env_var(&mut env_vars, "WYLDSH_FALLBACK_ENCODING");
     if let Some(extra) = extra_env {
         for (k, v) in extra {
             let stale_key = env_vars

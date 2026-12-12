@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>fastsh</title>
+<title>wyldsh</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root {
@@ -1050,7 +1050,7 @@
     <div class="hdr-left">
       <div class="brand" id="liveBrand" title="Polling every 1.5s" data-i18n-title="live.polling">
         <span class="dot dot-live" id="liveDot"></span>
-        <span>fastsh</span>
+        <span>wyldsh</span>
       </div>
       <div class="active-filter-pill" id="activeFilterPill">
         <span id="filterLabel"></span>
@@ -1104,13 +1104,13 @@
 
   <section class="cold-box" id="coldBox">
     <div class="cold-kicker" data-i18n="cold.kicker">No Activity Yet</div>
-    <h1 class="cold-title" data-i18n="cold.title">fastsh · standing by</h1>
+    <h1 class="cold-title" data-i18n="cold.title">wyldsh · standing by</h1>
     <p class="cold-sub" data-i18n="cold.sub">No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.</p>
     <div class="cold-hosts" id="coldHosts"></div>
     <div class="cold-actions">
       <button type="button" class="cta-signal" id="coldDiagBtn" data-i18n="menu.runDiag">Run 1s diagnostic</button>
       <div class="cmd-pill">
-        <span>fastsh install --with-rules</span>
+        <span>wyldsh install --with-rules</span>
         <button type="button" class="cmd-copy" id="copyInstallBtn" data-i18n="cold.copy">Copy</button>
       </div>
     </div>
@@ -1260,8 +1260,8 @@
 
 <script>
 (() => {
-  const TOKEN = "__FASTSH_CSRF_TOKEN__";
-  const CUSTOM_LOCALES = __FASTSH_CUSTOM_LOCALES__;
+  const TOKEN = "__WYLDSH_CSRF_TOKEN__";
+  const CUSTOM_LOCALES = __WYLDSH_CUSTOM_LOCALES__;
   const UI_FONT = '"Segoe UI", -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif';
 
   const BUILTIN_LANGS = new Set(["en", "ja", "zh"]);
@@ -1314,7 +1314,7 @@
       "alert.configuredIdle.title": "{name} configured — awaiting first call",
       "alert.configuredIdle.detail": "MCP config detected, zero calls recorded yet. Reload MCP or restart that client if you expected live traffic.",
       "cold.kicker": "No Activity Yet",
-      "cold.title": "fastsh · standing by",
+      "cold.title": "wyldsh · standing by",
       "cold.sub": "No runs recorded yet. Connect an AI host or run a 1-second self-diagnostic to verify native built-ins and telemetry capture.",
       "cold.copy": "Copy",
       "status.configured": "configured",
@@ -1351,9 +1351,9 @@
       "est.shellBpt": "Shell bytes / tok",
       "est.webBpt": "Web bytes / tok",
       "est.rateTip": "Assumed $ per million input tokens. Preset prices are placeholders, not your plan's billing rate.",
-      "est.shellBptTip": "Assumed bytes per token for shell output (code, logs and JSON fragment into more tokens). Fastsh stores bytes, not tokens, so this is a guess.",
-      "est.webBptTip": "Assumed bytes per token for web text (mostly prose, fewer tokens per byte). Fastsh stores bytes, not tokens, so this is a guess.",
-      "est.turnKTokTip": "Assumed context resent per avoided turn. The host's real context size is not visible to fastsh.",
+      "est.shellBptTip": "Assumed bytes per token for shell output (code, logs and JSON fragment into more tokens). Wyldsh stores bytes, not tokens, so this is a guess.",
+      "est.webBptTip": "Assumed bytes per token for web text (mostly prose, fewer tokens per byte). Wyldsh stores bytes, not tokens, so this is a guess.",
+      "est.turnKTokTip": "Assumed context resent per avoided turn. The host's real context size is not visible to wyldsh.",
       "est.rangeTip": " · Range ${low}-${high} (unmapped hosts at preset min/max)",
       "tab.hosts": "Hosts",
       "tab.activity": "Activity",
@@ -1426,7 +1426,7 @@
       "share.turnsSub1": "{cmds} in {batches}",
       "share.footerHosts": "Hosts: {hosts}",
       "share.footerDefault": "Local Windows MCP shell + web telemetry",
-      "share.footerRight": "fastsh · 100% local",
+      "share.footerRight": "wyldsh · 100% local",
       "toast.diagOk": "Self-diagnostic recorded",
       "toast.diagFail": "Diagnostic failed: {msg}",
       "toast.copiedCmd": "Copied command",
@@ -1490,7 +1490,7 @@
       "alert.configuredIdle.title": "{name} 設定済み — 初回呼び出し待機中",
       "alert.configuredIdle.detail": "MCP 設定は検出済みですが実行記録がまだありません。通信が見られない場合はクライアントを再起動するか MCP を再読込してください。",
       "cold.kicker": "集計データなし",
-      "cold.title": "fastsh · 待機中",
+      "cold.title": "wyldsh · 待機中",
       "cold.sub": "まだ実行履歴がありません。AI ホストを接続するか、1秒セルフ診断を実行してビルトイン動作と集計を確認してください。",
       "cold.copy": "コピー",
       "status.configured": "設定済み",
@@ -1529,7 +1529,7 @@
       "est.rateTip": "入力100万トークンあたりの仮定単価。プリセット価格は目安であり契約単価ではありません。",
       "est.shellBptTip": "シェル出力の1トークンあたり仮定バイト数（コードやログは細かく分割されます）。バイト数のみ記録するため推定値です。",
       "est.webBptTip": "Web本文の1トークンあたり仮定バイト数（文章中心のためバイト/トークンが大きめです）。推定値です。",
-      "est.turnKTokTip": "削減1ターンあたり再送される仮定コンテキスト量。実際のコンテキスト長はfastshから見えません。",
+      "est.turnKTokTip": "削減1ターンあたり再送される仮定コンテキスト量。実際のコンテキスト長はwyldshから見えません。",
       "est.rangeTip": " · 範囲 ${low}-${high} (未割当ホストをプリセット最小/最大で試算)",
       "tab.hosts": "ホスト",
       "tab.activity": "アクティビティ",
@@ -1602,7 +1602,7 @@
       "share.turnsSub1": "{cmds} / {batches}",
       "share.footerHosts": "ホスト: {hosts}",
       "share.footerDefault": "ローカル Windows MCP シェル + Web テレメトリ",
-      "share.footerRight": "fastsh · 100% ローカル",
+      "share.footerRight": "wyldsh · 100% ローカル",
       "toast.diagOk": "セルフ診断を記録しました",
       "toast.diagFail": "診断に失敗しました: {msg}",
       "toast.copiedCmd": "コマンドをコピーしました",
@@ -1660,7 +1660,7 @@
       "alert.configuredIdle.title": "{name} 已配置 — 等待首次调用",
       "alert.configuredIdle.detail": "已检测到 MCP 配置但尚无调用记录。若预期已有流量，请重载 MCP 或重启该客户端。",
       "cold.kicker": "暂无统计记录",
-      "cold.title": "fastsh · 待命中",
+      "cold.title": "wyldsh · 待命中",
       "cold.sub": "尚无运行记录。请连接 AI 助手或运行 1 秒自检以验证内置命令和本地统计。",
       "cold.copy": "复制",
       "status.configured": "已配置",
@@ -1697,9 +1697,9 @@
       "est.shellBpt": "Shell 字节 / tok",
       "est.webBpt": "网页字节 / tok",
       "est.rateTip": "每百万输入 token 的假设单价。预设价格仅为参考，并非您的实际账单费率。",
-      "est.shellBptTip": "Shell 输出的假设每 token 字节数（代码、日志与 JSON 切分更细）。fastsh 仅记录字节数，因此为估算值。",
+      "est.shellBptTip": "Shell 输出的假设每 token 字节数（代码、日志与 JSON 切分更细）。wyldsh 仅记录字节数，因此为估算值。",
       "est.webBptTip": "网页正文的假设每 token 字节数（以自然语言为主，每 token 字节数更高）。此项为估算值。",
-      "est.turnKTokTip": "每减少一轮假设少重发的上下文量。fastsh 无法读取宿主真实的上下文长度。",
+      "est.turnKTokTip": "每减少一轮假设少重发的上下文量。wyldsh 无法读取宿主真实的上下文长度。",
       "est.rangeTip": " · 区间 ${low}-${high}（未映射宿主按预设最低/最高费率估算）",
       "tab.hosts": "主机",
       "tab.activity": "活动",
@@ -1772,7 +1772,7 @@
       "share.turnsSub1": "{cmds} / {batches}",
       "share.footerHosts": "主机: {hosts}",
       "share.footerDefault": "本地 Windows MCP Shell + 网页统计",
-      "share.footerRight": "fastsh · 100% 本地",
+      "share.footerRight": "wyldsh · 100% 本地",
       "toast.diagOk": "已记录自检结果",
       "toast.diagFail": "自检失败: {msg}",
       "toast.copiedCmd": "已复制命令",
@@ -1866,7 +1866,7 @@
   }
 
   function detectDefaultLang() {
-    const saved = normalizeLang(lsGet("fastsh_lang", ""));
+    const saved = normalizeLang(lsGet("wyldsh_lang", ""));
     if (saved) return saved;
     const nav = normalizeLang(navigator.language || (navigator.languages && navigator.languages[0]) || "");
     return nav || "en";
@@ -1923,7 +1923,7 @@
     document.documentElement.lang = norm.replace(/_/g, "-");
     const sel = $("langSel");
     if (sel) sel.value = norm;
-    if (persist) lsSet("fastsh_lang", norm);
+    if (persist) lsSet("wyldsh_lang", norm);
     applyStaticI18n();
     setLiveStatus(st.liveOk !== false);
     if (st.snap) {
@@ -1933,7 +1933,7 @@
     }
   }
 
-  const SERVER_SAVINGS = __FASTSH_SAVINGS_CONFIG__;
+  const SERVER_SAVINGS = __WYLDSH_SAVINGS_CONFIG__;
 
   let PRESETS = [
     { id: "gemini",  label: "Gemini",  rate: 1.25 },
@@ -2022,16 +2022,16 @@
     return DEFAULTS.preset;
   }
 
-  const storedPresetRaw = lsGet("fastsh_rate_preset", "");
+  const storedPresetRaw = lsGet("wyldsh_rate_preset", "");
   const initialPreset = normalizePresetId(storedPresetRaw);
 
   const initParams = new URLSearchParams(window.location.search);
   const st = {
-    win: lsGet("fastsh_win", "24h"),
+    win: lsGet("wyldsh_win", "24h"),
     from: (initParams.get("from") || "").trim(),
     to: (initParams.get("to") || "").trim(),
-    chartMode: lsGet("fastsh_chart", "data"),
-    theme: lsGet("fastsh_theme", "dark"),
+    chartMode: lsGet("wyldsh_chart", "data"),
+    theme: lsGet("wyldsh_theme", "dark"),
     lang: "en",
     liveOk: true,
     client: null,
@@ -2040,12 +2040,12 @@
     traceCat: "all",
     preset: initialPreset || DEFAULTS.preset,
     presetExplicit: initialPreset !== null,
-    customRate: lsNum("fastsh_custom_rate", DEFAULTS.customRate, 0.01),
-    spawnMs: lsNum("fastsh_spawn_ms", DEFAULTS.spawnMs, 0),
-    turnS: lsNum("fastsh_turn_s", DEFAULTS.turnS, 0),
-    shellBpt: lsNum("fastsh_shell_bpt", lsNum("fastsh_bpt", DEFAULTS.shellBpt, 1), 1),
-    webBpt: lsNum("fastsh_web_bpt", lsNum("fastsh_bpt", DEFAULTS.webBpt, 1), 1),
-    turnKTok: lsNum("fastsh_turn_ktok", DEFAULTS.turnKTok, 0),
+    customRate: lsNum("wyldsh_custom_rate", DEFAULTS.customRate, 0.01),
+    spawnMs: lsNum("wyldsh_spawn_ms", DEFAULTS.spawnMs, 0),
+    turnS: lsNum("wyldsh_turn_s", DEFAULTS.turnS, 0),
+    shellBpt: lsNum("wyldsh_shell_bpt", lsNum("wyldsh_bpt", DEFAULTS.shellBpt, 1), 1),
+    webBpt: lsNum("wyldsh_web_bpt", lsNum("wyldsh_bpt", DEFAULTS.webBpt, 1), 1),
+    turnKTok: lsNum("wyldsh_turn_ktok", DEFAULTS.turnKTok, 0),
     snap: null,
     lastFp: "",
     hoverIdx: -1,
@@ -2150,11 +2150,11 @@
   function overrideFlags() {
     const lsHas = keys => keys.some(k => lsGet(k, "") !== "");
     return [
-      lsHas(["fastsh_turn_ktok", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_bpt"])
+      lsHas(["wyldsh_turn_ktok", "wyldsh_shell_bpt", "wyldsh_web_bpt", "wyldsh_bpt"])
         || st.turnKTok !== DEFAULTS.turnKTok
         || st.shellBpt !== DEFAULTS.shellBpt
         || st.webBpt !== DEFAULTS.webBpt,
-      lsHas(["fastsh_spawn_ms", "fastsh_turn_s"])
+      lsHas(["wyldsh_spawn_ms", "wyldsh_turn_s"])
         || st.spawnMs !== DEFAULTS.spawnMs
         || st.turnS !== DEFAULTS.turnS
     ];
@@ -2279,7 +2279,7 @@
     st.theme = theme;
     document.documentElement.setAttribute("data-theme", theme);
     $("themeBtn").textContent = theme === "dark" ? "☀︎" : "☾";
-    lsSet("fastsh_theme", theme);
+    lsSet("wyldsh_theme", theme);
     if (st.tab === "activity" && st.snap) {
       requestAnimationFrame(drawTimeline);
     }
@@ -2315,7 +2315,7 @@
     if ($("dateFrom")) $("dateFrom").value = "";
     if ($("dateTo")) $("dateTo").value = "";
     syncUrlDateParams();
-    lsSet("fastsh_win", w);
+    lsSet("wyldsh_win", w);
     updateWinButtons();
     st.hoverIdx = -1;
     refresh(true);
@@ -2323,7 +2323,7 @@
 
   function setChartMode(mode) {
     st.chartMode = mode;
-    lsSet("fastsh_chart", mode);
+    lsSet("wyldsh_chart", mode);
     document.querySelectorAll(".mode-btn").forEach(btn => {
       btn.classList.toggle("active", btn.dataset.chart === mode);
     });
@@ -2385,7 +2385,7 @@
   async function postApi(path) {
     const res = await fetch(path, {
       method: "POST",
-      headers: { "X-Fastsh-Token": TOKEN }
+      headers: { "X-Wyldsh-Token": TOKEN }
     });
     if (!res.ok) {
       const txt = await res.text().catch(() => "");
@@ -3093,7 +3093,7 @@
       btn.addEventListener("click", () => {
         st.preset = btn.dataset.preset;
         st.presetExplicit = true;
-        lsSet("fastsh_rate_preset", st.preset);
+        lsSet("wyldsh_rate_preset", st.preset);
         renderPopoverInputs();
         if (st.snap) renderHero(st.snap);
         if ($("shareModal").classList.contains("open")) renderShareCard();
@@ -3175,7 +3175,7 @@
     ctx.font = `600 22px ${UI_FONT}`;
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
-    ctx.fillText("fastsh", 76, 66);
+    ctx.fillText("wyldsh", 76, 66);
 
     const winLabel = snap.window === "custom"
       ? formatCustomRangeLabel(snap.from_date, snap.to_date)
@@ -3285,12 +3285,12 @@
 
     if (snap.savings_config) {
       applySavingsConfig(snap.savings_config);
-      if (lsGet("fastsh_custom_rate", "") === "") st.customRate = DEFAULTS.customRate;
-      if (lsGet("fastsh_spawn_ms", "") === "") st.spawnMs = DEFAULTS.spawnMs;
-      if (lsGet("fastsh_turn_s", "") === "") st.turnS = DEFAULTS.turnS;
-      if (lsGet("fastsh_shell_bpt", "") === "" && lsGet("fastsh_bpt", "") === "") st.shellBpt = DEFAULTS.shellBpt;
-      if (lsGet("fastsh_web_bpt", "") === "" && lsGet("fastsh_bpt", "") === "") st.webBpt = DEFAULTS.webBpt;
-      if (lsGet("fastsh_turn_ktok", "") === "") st.turnKTok = DEFAULTS.turnKTok;
+      if (lsGet("wyldsh_custom_rate", "") === "") st.customRate = DEFAULTS.customRate;
+      if (lsGet("wyldsh_spawn_ms", "") === "") st.spawnMs = DEFAULTS.spawnMs;
+      if (lsGet("wyldsh_turn_s", "") === "") st.turnS = DEFAULTS.turnS;
+      if (lsGet("wyldsh_shell_bpt", "") === "" && lsGet("wyldsh_bpt", "") === "") st.shellBpt = DEFAULTS.shellBpt;
+      if (lsGet("wyldsh_web_bpt", "") === "" && lsGet("wyldsh_bpt", "") === "") st.webBpt = DEFAULTS.webBpt;
+      if (lsGet("wyldsh_turn_ktok", "") === "") st.turnKTok = DEFAULTS.turnKTok;
     }
 
     renderFilterAndAlerts(snap);
@@ -3371,14 +3371,14 @@
 
     $("estResetBtn").addEventListener("click", () => {
       for (const k of [
-        "fastsh_rate_preset",
-        "fastsh_bpt",
-        "fastsh_custom_rate",
-        "fastsh_spawn_ms",
-        "fastsh_turn_s",
-        "fastsh_shell_bpt",
-        "fastsh_web_bpt",
-        "fastsh_turn_ktok"
+        "wyldsh_rate_preset",
+        "wyldsh_bpt",
+        "wyldsh_custom_rate",
+        "wyldsh_spawn_ms",
+        "wyldsh_turn_s",
+        "wyldsh_shell_bpt",
+        "wyldsh_web_bpt",
+        "wyldsh_turn_ktok"
       ]) {
         lsRemove(k);
       }
@@ -3401,8 +3401,8 @@
         st.preset = "custom";
         st.presetExplicit = true;
         st.customRate = v;
-        lsSet("fastsh_rate_preset", "custom");
-        lsSet("fastsh_custom_rate", v);
+        lsSet("wyldsh_rate_preset", "custom");
+        lsSet("wyldsh_custom_rate", v);
         $("presetGrid").querySelectorAll(".preset-btn").forEach(b => b.classList.remove("active"));
         refreshMeasuredIfOpen();
         if (st.snap) renderHero(st.snap);
@@ -3411,11 +3411,11 @@
     });
 
     for (const [id, key, field, min] of [
-      ["inpTurnKTok", "fastsh_turn_ktok", "turnKTok", 0],
-      ["inpSpawnMs", "fastsh_spawn_ms", "spawnMs", 0],
-      ["inpTurnS", "fastsh_turn_s", "turnS", 0],
-      ["inpShellBpt", "fastsh_shell_bpt", "shellBpt", 1],
-      ["inpWebBpt", "fastsh_web_bpt", "webBpt", 1]
+      ["inpTurnKTok", "wyldsh_turn_ktok", "turnKTok", 0],
+      ["inpSpawnMs", "wyldsh_spawn_ms", "spawnMs", 0],
+      ["inpTurnS", "wyldsh_turn_s", "turnS", 0],
+      ["inpShellBpt", "wyldsh_shell_bpt", "shellBpt", 1],
+      ["inpWebBpt", "wyldsh_web_bpt", "webBpt", 1]
     ]) {
       $(id).addEventListener("input", e => {
         const v = parseFloat(e.target.value);
@@ -3456,7 +3456,7 @@
 
     $("copyInstallBtn").addEventListener("click", async () => {
       try {
-        await navigator.clipboard.writeText("fastsh install --with-rules");
+        await navigator.clipboard.writeText("wyldsh install --with-rules");
         showToast(tr("toast.copiedCmd"));
       } catch (_) {
         showToast(tr("toast.copyUnavail"));
@@ -3542,7 +3542,7 @@
       renderShareCard();
       const a = document.createElement("a");
       const suffix = (st.from || st.to) ? [st.from || "start", st.to || "now"].join("_") : st.win;
-      a.download = `fastsh-${suffix}.png`;
+      a.download = `wyldsh-${suffix}.png`;
       a.href = $("shareCanvas").toDataURL("image/png");
       a.click();
     });
@@ -3622,7 +3622,7 @@
       try {
         fetch("/api/goodbye", {
           method: "POST",
-          headers: { "X-Fastsh-Token": TOKEN },
+          headers: { "X-Wyldsh-Token": TOKEN },
           keepalive: true
         }).catch(() => {});
       } catch (_) {}

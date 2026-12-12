@@ -1,6 +1,6 @@
 //! Native Windows CNG (`bcrypt.dll`) cryptographic hashing built-ins
 //! (`md5sum`, `sha1sum`, `sha256sum`, `sha384sum`, `sha512sum`) and shared
-//! SHA-256 verification helper for `fastsh update`.
+//! SHA-256 verification helper for `wyldsh update`.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -739,8 +739,8 @@ mod tests {
 
     #[tokio::test]
     async fn hash_builtins_stdin_files_check_and_root_fence() {
-        let dir = std::env::temp_dir().join(format!("fastsh_hash_ops_{}", std::process::id()));
-        let outside = std::env::temp_dir().join(format!("fastsh_hash_outside_{}.txt", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_hash_ops_{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("wyldsh_hash_outside_{}.txt", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("hello.bin"), b"abc\r\n\x00").unwrap();

@@ -10,19 +10,19 @@ A concise description of what happened vs. what you expected.
 
 ## Reproduction Command
 ```bash
-# Exact `fastsh run`, `fastsh batch`, or MCP tool call payload
+# Exact `wyldsh run`, `wyldsh batch`, or MCP tool call payload
 ```
 
-## Environment & `fastsh doctor`
+## Environment & `wyldsh doctor`
 - **Windows version:** (e.g., Windows 11 24H2)
 - **AI client (if MCP):** (e.g., Claude Code CLI, Claude Desktop, Antigravity, Cursor, Windsurf, Codex CLI)
-- **`fastsh --version`:**
+- **`wyldsh --version`:**
 
 <details>
-<summary>Output of <code>fastsh doctor</code> (scrub any private paths if needed)</summary>
+<summary>Output of <code>wyldsh doctor</code> (scrub any private paths if needed)</summary>
 
 ```text
-Paste `fastsh doctor` output here
+Paste `wyldsh doctor` output here
 ```
 
 </details>

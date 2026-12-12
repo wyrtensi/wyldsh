@@ -356,7 +356,7 @@ fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfi
                     .collect()
             })
             .unwrap_or_default(),
-        allow_cidrs: env_lookup_ci(env, &["FASTSH_SSRF_ALLOW_CIDRS"])
+        allow_cidrs: env_lookup_ci(env, &["WYLDSH_SSRF_ALLOW_CIDRS", "FASTSH_SSRF_ALLOW_CIDRS"])
             .map(|s| parse_cidr_list(&s))
             .unwrap_or_default(),
     };
@@ -489,7 +489,7 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
             for addr in &addrs {
                 if !is_ip_allowed_with_allowlist(addr.ip(), policy, &allow_cidrs) {
                     let hint = if is_fake_ip_candidate(addr.ip()) {
-                        " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
+                        " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or WYLDSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
                     } else {
                         ""
                     };
@@ -559,7 +559,7 @@ fn build_http_client(
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .user_agent(concat!(
-            "fastsh/",
+            "wyldsh/",
             env!("CARGO_PKG_VERSION"),
             " (Windows NT 10.0; Win64; x64)"
         ))
@@ -631,10 +631,10 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
 fn default_cache_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("cache").join("web");
+            return PathBuf::from(local).join("wyldsh").join("cache").join("web");
         }
     }
-    std::env::temp_dir().join("fastsh-web-cache")
+    std::env::temp_dir().join("wyldsh-web-cache")
 }
 
 /// Pure-Rust 128-bit FNV-1a hex digest for compact cache keys without extra crates.
@@ -1570,7 +1570,7 @@ async fn validate_hop_and_route(
     for addr in addrs {
         if !is_ip_allowed_with_allowlist(addr.ip(), policy, &proxy_cfg.allow_cidrs) {
             let hint = if is_fake_ip_candidate(addr.ip()) {
-                " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
+                " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or WYLDSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
             } else {
                 ""
             };
@@ -1610,8 +1610,8 @@ fn client_for_hop(
     }
 }
 
-/// Validates a strict public URL (honoring live env + WinINET proxies & `FASTSH_SSRF_ALLOW_CIDRS`)
-/// and returns the matching `reqwest::Client`. Used by `websearch` providers and `fastsh update`.
+/// Validates a strict public URL (honoring live env + WinINET proxies & `WYLDSH_SSRF_ALLOW_CIDRS`)
+/// and returns the matching `reqwest::Client`. Used by `websearch` providers and `wyldsh update`.
 pub(crate) async fn client_for_strict_url(
     url_str: &str,
     env: Option<&HashMap<OsString, OsString>>,
@@ -3995,7 +3995,7 @@ async fn query_provider(
             let client = client_for(endpoint, SsrfPolicy::Strict)?;
             let req = match key {
                 Some(key) => client.post(endpoint).header("X-API-Key", key),
-                None => client.post(endpoint).header("X-Keenable-Title", "fastsh"),
+                None => client.post(endpoint).header("X-Keenable-Title", "wyldsh"),
             };
             req.header(ACCEPT, "application/json")
                 .json(&body)
@@ -4480,7 +4480,7 @@ mod tests {
         assert!(arxiv_pdf_hint(&u3, "application/pdf").is_empty());
         assert!(arxiv_pdf_hint(&u1, "text/html").is_empty());
 
-        let tmp = std::env::temp_dir().join(format!("fastsh-web-split-cache-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh-web-split-cache-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let rt = WebRuntime {
@@ -4582,7 +4582,7 @@ mod tests {
 
     #[tokio::test]
     async fn out_bare_parent_304_with_location_and_binary_atomic_cleanup() {
-        let bare_dir = std::env::temp_dir().join(format!("fastsh_web_bare_{}", std::process::id()));
+        let bare_dir = std::env::temp_dir().join(format!("wyldsh_web_bare_{}", std::process::id()));
         let _ = fs::remove_dir_all(&bare_dir);
         fs::create_dir_all(&bare_dir).unwrap();
         let mut bare_atomic = SafeAtomicFile::create(&bare_dir.join("bare_filename.md"), None, false).unwrap();
@@ -4672,7 +4672,7 @@ mod tests {
             res_304.stdout
         );
 
-        let bin_dir = std::env::temp_dir().join(format!("fastsh_web_bin_{}", std::process::id()));
+        let bin_dir = std::env::temp_dir().join(format!("wyldsh_web_bin_{}", std::process::id()));
         let _ = fs::remove_dir_all(&bin_dir);
         fs::create_dir_all(&bin_dir).unwrap();
         let bin_out = bin_dir.join("artifact.bin");
@@ -4855,7 +4855,7 @@ mod tests {
 
     #[test]
     fn cache_sidecars_roundtrip_display_and_structure_through_disk() {
-        let tmp = std::env::temp_dir().join(format!("fastsh_web_sidecar_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh_web_sidecar_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let rt = WebRuntime {
@@ -4923,7 +4923,7 @@ mod tests {
 
     #[test]
     fn gc_stamp_file_gates_the_scan_across_processes() {
-        let dir = std::env::temp_dir().join(format!("fastsh_gc_stamp_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_gc_stamp_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let orphan_key = format!("{:032x}", 0xabc123u64);
@@ -4946,7 +4946,7 @@ mod tests {
     #[tokio::test]
     async fn fresh_cache_hit_serves_without_dns_lookup() {
         let rt = web_runtime().expect("runtime");
-        let url = "http://fastsh-offline-bench.invalid/doc.md";
+        let url = "http://wyldsh-offline-bench.invalid/doc.md";
         let body = "# Offline\n\nWarm cached marker text.\n";
         write_cache(
             rt,
@@ -4986,7 +4986,7 @@ mod tests {
 
     #[test]
     fn corrupt_struct_sidecar_same_length_is_dropped_without_panic() {
-        let tmp = std::env::temp_dir().join(format!("fastsh_web_corrupt_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh_web_corrupt_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let rt = WebRuntime {
@@ -5124,7 +5124,7 @@ mod tests {
 
     #[tokio::test]
     async fn out_file_rejects_directories_streams_raw_over_2mb_and_enforces_cap() {
-        let base = std::env::temp_dir().join(format!("fastsh_web_out_p0_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("wyldsh_web_out_p0_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let root_dir = base.join("sandbox");
         let sub_dir = root_dir.join("existing_dir");
@@ -5330,7 +5330,7 @@ mod tests {
 
     #[test]
     fn web_cache_gc_evicts_expired_orphans_and_excess_bytes() {
-        let dir = std::env::temp_dir().join(format!("fastsh_web_gc_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_web_gc_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -5383,7 +5383,7 @@ mod tests {
 
     #[test]
     fn web_cache_gc_preserves_unrelated_txt_and_meta_json() {
-        let dir = std::env::temp_dir().join(format!("fastsh_web_gc_unrelated_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("wyldsh_web_gc_unrelated_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
@@ -5633,7 +5633,7 @@ mod tests {
             .unwrap();
         assert!(socks_err.contains("SOCKS proxy"), "got: {socks_err}");
 
-        // 4. Explicit FASTSH_SSRF_ALLOW_CIDRS allows declared fake-IP CIDRs while blocking IMDS/RFC1918
+        // 4. Explicit WYLDSH_SSRF_ALLOW_CIDRS allows declared fake-IP CIDRs while blocking IMDS/RFC1918
         let allow_cidrs = parse_cidr_list("198.18.0.0/15, fc00::/18");
         assert!(is_ip_allowed_with_allowlist(
             "198.18.0.5".parse().unwrap(),
@@ -5659,7 +5659,7 @@ mod tests {
 
     #[test]
     fn mem_cache_evicts_lru_instead_of_clearing_all() {
-        let tmp = std::env::temp_dir().join(format!("fastsh_web_lru_{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("wyldsh_web_lru_{}", std::process::id()));
         let rt = WebRuntime {
             strict_client: Client::new(),
             loopback_client: Client::new(),
