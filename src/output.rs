@@ -140,10 +140,62 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     }))
 }
 
-/// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences while preserving plain UTF-8 text.
+/// Collapses intra-line `\r` carriage-return progress overwrites while preserving `\r\n` and `\n`.
+pub fn collapse_carriage_returns(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut has_bare_cr = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(idx + 1) != Some(&b'\n') {
+            has_bare_cr = true;
+            break;
+        }
+    }
+    if !has_bare_cr {
+        return input.to_string();
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0usize;
+    while start <= bytes.len() {
+        let rel_nl = bytes[start..].iter().position(|&b| b == b'\n');
+        let (line_slice, has_nl) = match rel_nl {
+            Some(pos) => (&input[start..start + pos], true),
+            None => (&input[start..], false),
+        };
+        let had_crlf = has_nl && line_slice.ends_with('\r');
+        let core = if had_crlf {
+            &line_slice[..line_slice.len() - 1]
+        } else {
+            line_slice
+        };
+        let core_trimmed = core.trim_end_matches('\r');
+        if core_trimmed.as_bytes().contains(&b'\r') {
+            let final_seg = core_trimmed
+                .rsplit('\r')
+                .find(|seg| !seg.is_empty())
+                .unwrap_or("");
+            out.push_str(final_seg);
+        } else {
+            out.push_str(core_trimmed);
+        }
+        if had_crlf {
+            out.push_str("\r\n");
+        } else if has_nl {
+            out.push('\n');
+        }
+        match rel_nl {
+            Some(pos) => start += pos + 1,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences and collapses
+/// intra-line `\r` progress overwrites while preserving plain UTF-8 text and `\r\n`.
 pub fn strip_ansi(input: &str) -> String {
     if !input.as_bytes().contains(&0x1b) {
-        return input.to_string();
+        return collapse_carriage_returns(input);
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -231,7 +283,9 @@ pub fn strip_ansi(input: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    let plain = String::from_utf8(out)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    collapse_carriage_returns(&plain)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -354,6 +408,13 @@ fn contains_cjk_error_outside_zero(trimmed: &str, kw: &str) -> bool {
 }
 
 fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
+    let is_docker_step = trimmed.starts_with('#')
+        && trimmed[1..]
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count()
+            > 0
+        && (trimmed.contains(" [") || trimmed.contains(" CACHED") || trimmed.contains(" DONE "));
     let prefix_match = trimmed.starts_with("Compiling ")
         || trimmed.starts_with("Downloading ")
         || trimmed.starts_with("Downloaded ")
@@ -361,7 +422,18 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
         || trimmed.starts_with("Blocking waiting for file lock")
         || trimmed.starts_with("Locking ")
         || trimmed.starts_with("Fresh ")
-        || trimmed.starts_with("Checking ");
+        || trimmed.starts_with("Checking ")
+        || is_docker_step
+        || trimmed.ends_with("Pulling fs layer")
+        || trimmed.ends_with("Waiting")
+        || trimmed.ends_with("Verifying Checksum")
+        || trimmed.ends_with("Download complete")
+        || trimmed.ends_with("Pull complete")
+        || trimmed.contains("Extracting [")
+        || trimmed.contains("Downloading [")
+        || trimmed.starts_with("Progress: resolved ")
+        || trimmed.starts_with("Packages: +")
+        || trimmed.starts_with("Scope: all ");
     prefix_match
         && !lower.contains("error:")
         && !lower.contains("error[")
@@ -371,7 +443,41 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
         && !lower.contains("warning:")
 }
 
+fn strip_optional_test_timestamp(s: &str) -> &str {
+    let b = s.as_bytes();
+    if b.len() > 6
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[2] == b':'
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+    {
+        if b[5] == b' ' {
+            return s[6..].trim_start();
+        }
+        if b.len() > 9
+            && b[5] == b':'
+            && b[6].is_ascii_digit()
+            && b[7].is_ascii_digit()
+            && b[8] == b' '
+        {
+            return s[9..].trim_start();
+        }
+    }
+    s
+}
+
 fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
+    let after_ts = strip_optional_test_timestamp(trimmed);
+    let is_flutter_pass = if let Some(after_plus) = after_ts.strip_prefix('+') {
+        let digits = after_plus
+            .bytes()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+        digits > 0 && after_plus[digits..].starts_with(": ") && !after_ts.ends_with("[E]")
+    } else {
+        false
+    };
     let pass_shape = (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("PASSED ")
@@ -379,7 +485,9 @@ fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
         || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
         || trimmed.starts_with("--- PASS")
         || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
-        || trimmed.starts_with("✓ ");
+        || trimmed.starts_with("✓ ")
+        || trimmed.starts_with("√ ")
+        || is_flutter_pass;
     pass_shape
         && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
         && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
@@ -975,31 +1083,77 @@ fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
             if body_budget < 24 {
                 break;
             }
-            let head_target = body_budget / 2;
-            let tail_target = body_budget - head_target;
+            let slice_bounds = |budget: usize| -> (usize, usize) {
+                let h_target = budget / 2;
+                let t_target = budget - h_target;
+                let mut h_end = floor_char_boundary(text, h_target);
+                if let Some(nl) = text[..h_end].rfind('\n') {
+                    if nl > h_end / 3 {
+                        h_end = nl + 1;
+                    }
+                }
+                let raw_t_start = total.saturating_sub(t_target);
+                let mut t_start = ceil_char_boundary(text, raw_t_start.max(h_end));
+                if let Some(nl) = text[t_start..].find('\n') {
+                    if t_start + nl + 1 < total {
+                        t_start += nl + 1;
+                    }
+                }
+                (h_end, t_start)
+            };
 
-            let mut head_end = floor_char_boundary(text, head_target);
-            if let Some(nl) = text[..head_end].rfind('\n') {
-                if nl > head_end / 3 {
-                    head_end = nl + 1;
+            let (mut head_end, mut tail_start) = slice_bounds(body_budget);
+            let mut diag_block = String::new();
+            if max_bytes > probe_marker.len() + 256 && head_end < tail_start {
+                let diag_cap = (body_budget / 4).max(96);
+                let header = "[middle diagnostics]\n";
+                if diag_cap > header.len() + 24 {
+                    let mut rescued: Vec<&str> = Vec::new();
+                    let mut used = header.len() + 2;
+                    for raw_line in text[head_end..tail_start].lines() {
+                        let trimmed = raw_line.trim();
+                        if trimmed.is_empty() || !is_hard_error_line(trimmed) {
+                            continue;
+                        }
+                        if rescued.contains(&trimmed) {
+                            continue;
+                        }
+                        let max_line = diag_cap.saturating_sub(used + 1);
+                        if max_line < 16 {
+                            break;
+                        }
+                        let clipped = &trimmed[..floor_char_boundary(trimmed, max_line)];
+                        used += clipped.len() + 1;
+                        rescued.push(clipped);
+                        if rescued.len() >= 8 {
+                            break;
+                        }
+                    }
+                    if !rescued.is_empty() {
+                        diag_block = format!("{header}{}\n\n", rescued.join("\n"));
+                    }
                 }
             }
-
-            let raw_tail_start = total.saturating_sub(tail_target);
-            let mut tail_start = ceil_char_boundary(text, raw_tail_start.max(head_end));
-            if let Some(nl) = text[tail_start..].find('\n') {
-                if tail_start + nl + 1 < total {
-                    tail_start += nl + 1;
-                }
+            if !diag_block.is_empty() && body_budget > diag_block.len() + 64 {
+                (head_end, tail_start) = slice_bounds(body_budget - diag_block.len());
+            } else {
+                diag_block.clear();
             }
 
             let (head, tail) = balance_head_tail_fences(text, head_end, tail_start);
             let omitted = total.saturating_sub(head_end + total.saturating_sub(tail_start));
             let marker = make_marker(omitted);
             let candidate = if tail.is_empty() {
-                format!("{head}{}", marker.trim_end_matches('\n'))
+                if diag_block.is_empty() {
+                    format!("{head}{}", marker.trim_end_matches('\n'))
+                } else {
+                    format!(
+                        "{head}{marker}{}",
+                        diag_block.trim_end_matches('\n')
+                    )
+                }
             } else {
-                format!("{head}{marker}{tail}")
+                format!("{head}{marker}{diag_block}{tail}")
             };
             if candidate.len() <= max_bytes {
                 return candidate;
@@ -5060,5 +5214,57 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             reserved_out.contains("full batch saved to:"),
             "missing batch spill footer:\n{reserved_out}"
         );
+    }
+
+    #[test]
+    fn strip_ansi_collapses_cr_progress_bars_while_preserving_crlf() {
+        let raw = "Header\r\nDownloading 10%\rDownloading 55%\rDownloading 100%\r\nDone\r\n";
+        assert_eq!(strip_ansi(raw), "Header\r\nDownloading 100%\r\nDone\r\n");
+        assert_eq!(collapse_carriage_returns("spin 1\rspin 2\rfinal"), "final");
+    }
+
+    #[test]
+    fn fold_compact_collapses_docker_pnpm_pytest_and_piped_flutter_but_keeps_failures() {
+        let mut noisy = String::new();
+        for i in 1..=8 {
+            noisy.push_str(&format!("#4 [{i}/8] Pulling fs layer\n"));
+        }
+        noisy.push_str("Image built\n");
+        for i in 1..=7 {
+            noisy.push_str(&format!("Progress: resolved {i}0, reused {i}0, downloaded 0\n"));
+        }
+        for i in 1..=8 {
+            noisy.push_str(&format!("tests/test_api.py::test_case_{i} PASSED [ 12%]\n"));
+        }
+        noisy.push_str("FAILED tests/test_api.py::test_broken - AssertionError: boom\n");
+        for i in 1..=8 {
+            noisy.push_str(&format!("00:0{i} +{i}: test/widget_test.dart: case {i}\n"));
+        }
+        noisy.push_str("00:09 +8 -1: test/widget_test.dart: broken widget [E]\n");
+
+        let folded = fold_compact(&noisy);
+        assert!(folded.contains("[folded 8 build/compile progress lines]"), "{folded}");
+        assert!(folded.contains("[folded 7 build/compile progress lines]"), "{folded}");
+        assert!(folded.contains("[folded 8 passing test lines]"), "{folded}");
+        assert!(folded.contains("FAILED tests/test_api.py::test_broken - AssertionError: boom"));
+        assert!(folded.contains("00:09 +8 -1: test/widget_test.dart: broken widget [E]"));
+    }
+
+    #[test]
+    fn truncate_head_tail_rescues_middle_diagnostics_and_preserves_utf8_cap() {
+        let mut log = String::new();
+        for i in 0..120 {
+            log.push_str(&format!("info line {i:03} — обычный лог сборки модуля\n"));
+        }
+        log.push_str("error[E0425]: cannot find value `missing_sym` in this scope\n");
+        log.push_str("Traceback (most recent call last): File \"app.py\", line 14\n");
+        for i in 120..240 {
+            log.push_str(&format!("cleanup line {i:03} — завершение шага\n"));
+        }
+        let capped =
+            truncate_head_tail_strict(&log, 2_400, "full output saved to: C:\\temp\\out.txt");
+        assert!(capped.len() <= 2_400, "exceeded cap: {}", capped.len());
+        assert!(capped.contains("error[E0425]: cannot find value `missing_sym`"));
+        assert!(capped.contains("Traceback (most recent call last)"));
     }
 }
