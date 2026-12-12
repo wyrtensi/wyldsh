@@ -768,6 +768,25 @@ enum StreamMsg {
     StderrEof,
 }
 
+fn push_capped_ps_chunk(buf: &mut String, chunk: &str, append_newline: bool, limit: usize) {
+    if buf.len() >= limit {
+        return;
+    }
+    let remaining = limit - buf.len();
+    if chunk.len() < remaining {
+        buf.push_str(chunk);
+        if append_newline {
+            buf.push('\n');
+        }
+    } else {
+        let mut end = remaining.min(chunk.len());
+        while end > 0 && !chunk.is_char_boundary(end) {
+            end -= 1;
+        }
+        buf.push_str(&chunk[..end]);
+    }
+}
+
 #[derive(Serialize)]
 struct PsRequest<'a> {
     id: &'a str,
@@ -941,26 +960,44 @@ impl PsWorker {
                     if let Some(pos) = line.find(&out_marker) {
                         let before = &line[..pos];
                         if !before.is_empty() {
-                            stdout_buf.push_str(before);
+                            push_capped_ps_chunk(
+                                &mut stdout_buf,
+                                before,
+                                false,
+                                runner_win::MAX_PIPE_CAPTURE_BYTES,
+                            );
                         }
                         let after = line[pos + out_marker.len()..].trim();
                         exit_code = after.parse::<i32>().unwrap_or(1);
                         stdout_done = true;
                     } else {
-                        stdout_buf.push_str(&line);
-                        stdout_buf.push('\n');
+                        push_capped_ps_chunk(
+                            &mut stdout_buf,
+                            &line,
+                            true,
+                            runner_win::MAX_PIPE_CAPTURE_BYTES,
+                        );
                     }
                 }
                 StreamMsg::StderrLine(line) => {
                     if let Some(pos) = line.find(&err_marker) {
                         let before = &line[..pos];
                         if !before.is_empty() {
-                            stderr_buf.push_str(before);
+                            push_capped_ps_chunk(
+                                &mut stderr_buf,
+                                before,
+                                false,
+                                runner_win::MAX_PIPE_CAPTURE_BYTES,
+                            );
                         }
                         stderr_done = true;
                     } else {
-                        stderr_buf.push_str(&line);
-                        stderr_buf.push('\n');
+                        push_capped_ps_chunk(
+                            &mut stderr_buf,
+                            &line,
+                            true,
+                            runner_win::MAX_PIPE_CAPTURE_BYTES,
+                        );
                     }
                 }
                 StreamMsg::StdoutEof => {
@@ -1558,5 +1595,32 @@ mod tests {
             "cancellation did not abort in-flight PowerShell promptly: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn ps_worker_caps_captured_stdout_to_pipe_limit_and_stays_alive() {
+        let mut worker = PsWorker::spawn().expect("spawn ps worker");
+        let cwd = std::env::temp_dir();
+        // Emit ~18 MiB (> runner_win::MAX_PIPE_CAPTURE_BYTES = 16 MiB) quickly via Console::Out.
+        let big_script = "$s = 'x' * 65536; for ($i = 0; $i -lt 288; $i++) { [Console]::Out.WriteLine($s) }";
+        let (code, stdout, stderr, timed_out, _) = worker
+            .run(big_script, &cwd, None, Some(20_000), None)
+            .expect("big ps run");
+        assert_eq!(code, 0, "expected exit 0, stderr={stderr}");
+        assert!(!timed_out, "big ps run timed out");
+        assert!(
+            stdout.len() <= runner_win::MAX_PIPE_CAPTURE_BYTES,
+            "PsWorker stdout exceeded MAX_PIPE_CAPTURE_BYTES: {} > {}",
+            stdout.len(),
+            runner_win::MAX_PIPE_CAPTURE_BYTES
+        );
+        assert!(worker.alive, "PsWorker should remain alive after capped output");
+
+        // Follow-up command on the same warm worker must still succeed cleanly.
+        let (code2, stdout2, stderr2, _, _) = worker
+            .run("Write-Output 'still_alive'", &cwd, None, Some(5_000), None)
+            .expect("follow-up ps run");
+        assert_eq!(code2, 0, "follow-up failed: {stderr2}");
+        assert_eq!(stdout2.trim(), "still_alive");
     }
 }

@@ -412,6 +412,17 @@ fn contains_cjk_error_outside_zero(trimmed: &str, kw: &str) -> bool {
     false
 }
 
+fn is_docker_layer_status(trimmed: &str, suffix: &str) -> bool {
+    let Some(prefix) = trimmed.strip_suffix(suffix) else {
+        return false;
+    };
+    let Some(layer_id) = prefix.trim_end().strip_suffix(':') else {
+        return false;
+    };
+    let layer_id = layer_id.trim();
+    (6..=64).contains(&layer_id.len()) && layer_id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
     let is_docker_step = trimmed.starts_with('#')
         && trimmed[1..]
@@ -430,7 +441,7 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
         || trimmed.starts_with("Checking ")
         || is_docker_step
         || trimmed.ends_with("Pulling fs layer")
-        || trimmed.ends_with("Waiting")
+        || is_docker_layer_status(trimmed, "Waiting")
         || trimmed.ends_with("Verifying Checksum")
         || trimmed.ends_with("Download complete")
         || trimmed.ends_with("Pull complete")
@@ -448,7 +459,7 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
         && !lower.contains("warning:")
 }
 
-fn strip_optional_test_timestamp(s: &str) -> &str {
+fn strip_test_timestamp(s: &str) -> Option<&str> {
     let b = s.as_bytes();
     if b.len() > 6
         && b[0].is_ascii_digit()
@@ -458,7 +469,7 @@ fn strip_optional_test_timestamp(s: &str) -> &str {
         && b[4].is_ascii_digit()
     {
         if b[5] == b' ' {
-            return s[6..].trim_start();
+            return Some(s[6..].trim_start());
         }
         if b.len() > 9
             && b[5] == b':'
@@ -466,23 +477,22 @@ fn strip_optional_test_timestamp(s: &str) -> &str {
             && b[7].is_ascii_digit()
             && b[8] == b' '
         {
-            return s[9..].trim_start();
+            return Some(s[9..].trim_start());
         }
     }
-    s
+    None
 }
 
 fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
-    let after_ts = strip_optional_test_timestamp(trimmed);
-    let is_flutter_pass = if let Some(after_plus) = after_ts.strip_prefix('+') {
-        let digits = after_plus
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
-        digits > 0 && after_plus[digits..].starts_with(": ") && !after_ts.ends_with("[E]")
-    } else {
-        false
-    };
+    let is_flutter_pass = strip_test_timestamp(trimmed).is_some_and(|after_ts| {
+        after_ts.strip_prefix('+').is_some_and(|after_plus| {
+            let digits = after_plus
+                .bytes()
+                .take_while(|b| b.is_ascii_digit())
+                .count();
+            digits > 0 && after_plus[digits..].starts_with(": ") && !after_ts.ends_with("[E]")
+        })
+    });
     let pass_shape = (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
         || trimmed.starts_with("PASS ")
         || trimmed.starts_with("PASSED ")
@@ -1113,6 +1123,7 @@ fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
                 let diag_cap = (body_budget / 4).max(96);
                 let header = "[middle diagnostics]\n";
                 if diag_cap > header.len() + 24 {
+                    const MAX_DIAG_LINE_BYTES: usize = 160;
                     let mut rescued: Vec<&str> = Vec::new();
                     let mut used = header.len() + 2;
                     for raw_line in text[head_end..tail_start].lines() {
@@ -1120,14 +1131,14 @@ fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
                         if trimmed.is_empty() || !is_hard_error_line(trimmed) {
                             continue;
                         }
-                        if rescued.contains(&trimmed) {
-                            continue;
-                        }
-                        let max_line = diag_cap.saturating_sub(used + 1);
+                        let max_line = diag_cap.saturating_sub(used + 1).min(MAX_DIAG_LINE_BYTES);
                         if max_line < 16 {
                             break;
                         }
                         let clipped = &trimmed[..floor_char_boundary(trimmed, max_line)];
+                        if clipped.is_empty() || rescued.contains(&clipped) {
+                            continue;
+                        }
                         used += clipped.len() + 1;
                         rescued.push(clipped);
                         if rescued.len() >= 8 {
@@ -1135,7 +1146,16 @@ fn fit_head_tail_with_note(text: &str, max_bytes: usize, note: &str) -> String {
                         }
                     }
                     if !rescued.is_empty() {
-                        diag_block = format!("{header}{}\n\n", rescued.join("\n"));
+                        let mut diag_ft = digest::FenceTracker::default();
+                        for line in &rescued {
+                            diag_ft.feed_line(line);
+                        }
+                        let mut body = rescued.join("\n");
+                        if let Some(close) = diag_ft.closing_fence() {
+                            body.push('\n');
+                            body.push_str(&close);
+                        }
+                        diag_block = format!("{header}{body}\n\n");
                     }
                 }
             }
@@ -5295,5 +5315,69 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         );
         let non_exact = StreamBody::from_run_for_codec(&out, false, &OutputCodec::Auto);
         assert_eq!(non_exact.stdout, "beta\n");
+    }
+
+    #[test]
+    fn fold_compact_ignores_non_docker_waiting_and_untimestamped_plus_lines() {
+        let mut text = String::new();
+        for i in 1..=8 {
+            text.push_str(&format!("Worker {i}: Waiting\n"));
+        }
+        for i in 1..=8 {
+            text.push_str(&format!("+{i}: metric item {i}\n"));
+        }
+        for i in 1..=8 {
+            text.push_str(&format!("a1b2c3d4e5f{i:x}: Waiting\n"));
+        }
+        let folded = fold_compact(&text);
+        assert!(
+            folded.contains("Worker 1: Waiting") && folded.contains("Worker 8: Waiting"),
+            "non-Docker Waiting lines must not be folded:\n{folded}"
+        );
+        assert!(
+            folded.contains("+1: metric item 1") && folded.contains("+8: metric item 8"),
+            "un-timestamped +<digits>: lines must not be folded:\n{folded}"
+        );
+        assert!(
+            folded.contains("[folded 8 build/compile progress lines]"),
+            "Docker layer Waiting lines should still fold:\n{folded}"
+        );
+    }
+
+    #[test]
+    fn truncate_head_tail_dedups_clipped_middle_diagnostics_and_balances_fences() {
+        let mut log = String::new();
+        for i in 0..90 {
+            log.push_str(&format!("info head line {i:03} padding padding padding\n"));
+        }
+        // 1. Error line starting with a markdown fence opener must not leave fences unbalanced.
+        log.push_str("```error: unclosed fence diagnostic\n");
+        // 2. Two long error lines with the same clipped prefix (each > per-line cap / remaining cap).
+        let shared = "error[E0999]: ".to_string() + &"a".repeat(200);
+        log.push_str(&format!("{shared}_FIRST_SUFFIX\n"));
+        log.push_str(&format!("{shared}_SECOND_SUFFIX\n"));
+        for i in 0..90 {
+            log.push_str(&format!("info tail line {i:03} padding padding padding\n"));
+        }
+
+        let capped = truncate_head_tail_strict(&log, 2_400, "full output saved to: out.txt");
+        assert!(capped.len() <= 2_400, "exceeded cap: {}", capped.len());
+        let diag_start = capped
+            .find("[middle diagnostics]")
+            .expect("missing middle diagnostics block");
+        let diag_slice = &capped[diag_start..];
+        let err_count = diag_slice.matches("error[E0999]:").count();
+        assert_eq!(
+            err_count, 1,
+            "duplicate clipped diagnostic should be deduplicated:\n{capped}"
+        );
+        let mut ft = digest::FenceTracker::default();
+        for line in capped.lines() {
+            ft.feed_line(line);
+        }
+        assert!(
+            ft.closing_fence().is_none(),
+            "middle diagnostic opening fence must be balanced:\n{capped}"
+        );
     }
 }

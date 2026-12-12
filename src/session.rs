@@ -54,6 +54,7 @@ enum SessionLaunch {
 struct SessionOutputState {
     buf: VecDeque<u8>,
     recent_history: VecDeque<u8>,
+    recent_history_prev_byte: u8,
     base_offset: u64,
     wait_history_since: u64,
     exited: bool,
@@ -68,6 +69,7 @@ impl SessionOutputState {
         Self {
             buf: VecDeque::with_capacity(capacity),
             recent_history: VecDeque::with_capacity(capacity),
+            recent_history_prev_byte: b'\n',
             base_offset: 0,
             wait_history_since: 0,
             exited: false,
@@ -106,17 +108,35 @@ impl SessionOutputState {
         }
         if data.len() >= RECENT_HISTORY_BYTES {
             let skip = data.len() - RECENT_HISTORY_BYTES;
+            let mut prev = if skip > 0 {
+                data[skip - 1]
+            } else if let Some(&last_old) = self.recent_history.back() {
+                last_old
+            } else {
+                self.recent_history_prev_byte
+            };
             self.recent_history.clear();
             self.recent_history.extend(&data[skip..]);
-            Self::trim_deque_front_utf8_continuations(&mut self.recent_history);
+            if Self::trim_deque_front_utf8_continuations(&mut self.recent_history) > 0 {
+                prev = b'x';
+            }
+            self.recent_history_prev_byte = prev;
             return;
         }
         let total = self.recent_history.len() + data.len();
         if total > RECENT_HISTORY_BYTES {
             let drop_n = total - RECENT_HISTORY_BYTES;
+            let mut prev = if drop_n <= self.recent_history.len() {
+                self.recent_history[drop_n - 1]
+            } else {
+                data[drop_n - self.recent_history.len() - 1]
+            };
             self.recent_history.drain(..drop_n);
             self.recent_history.extend(data);
-            Self::trim_deque_front_utf8_continuations(&mut self.recent_history);
+            if Self::trim_deque_front_utf8_continuations(&mut self.recent_history) > 0 {
+                prev = b'x';
+            }
+            self.recent_history_prev_byte = prev;
         } else {
             self.recent_history.extend(data);
         }
@@ -167,12 +187,12 @@ impl SessionOutputState {
         crate::encoding::decode_vec_smart(bytes, pref, true).text
     }
 
-    fn wait_history_string(&self) -> String {
+    fn wait_history_window(&self) -> (String, u8) {
         let end = self.end_offset();
         let avail = (end.saturating_sub(self.wait_history_since) as usize)
             .min(self.recent_history.len());
         if avail == 0 {
-            return String::new();
+            return (String::new(), b'\n');
         }
         let mut skip = self.recent_history.len() - avail;
         let mut skipped = 0usize;
@@ -184,6 +204,18 @@ impl SessionOutputState {
                 break;
             }
         }
+        let raw_prev = if skip > 0 {
+            self.recent_history[skip - 1]
+        } else {
+            self.recent_history_prev_byte
+        };
+        let prev_byte = if raw_prev == b'\n' {
+            b'\n'
+        } else if raw_prev.is_ascii() && raw_prev != 0x1b {
+            raw_prev
+        } else {
+            b'x'
+        };
         let mut bytes = Vec::with_capacity(self.recent_history.len() - skip);
         let (a, b) = self.recent_history.as_slices();
         if skip < a.len() {
@@ -193,7 +225,10 @@ impl SessionOutputState {
             bytes.extend_from_slice(&b[skip - a.len()..]);
         }
         let pref = crate::encoding::fallback_preference_from_env_map(None);
-        crate::encoding::decode_vec_smart(bytes, pref, true).text
+        (
+            crate::encoding::decode_vec_smart(bytes, pref, true).text,
+            prev_byte,
+        )
     }
 
     /// Extracts an incremental window starting before `cursor`, clamped at `floor_offset`,
@@ -215,11 +250,22 @@ impl SessionOutputState {
             REGEX_SCAN_OVERLAP_BYTES
         };
         let floor = floor_offset.max(self.base_offset);
-        let floor_idx = (floor - self.base_offset).min(self.buf.len() as u64) as usize;
+        let mut floor_idx = (floor - self.base_offset).min(self.buf.len() as u64) as usize;
+        // Align `floor_idx` itself to a UTF-8 char boundary so multiline backtracking can never
+        // revert `start_idx` back onto a continuation byte.
+        let mut floor_skipped = 0usize;
+        while floor_idx < self.buf.len() && floor_skipped < 3 {
+            if (self.buf[floor_idx] & 0b1100_0000) == 0b1000_0000 {
+                floor_idx += 1;
+                floor_skipped += 1;
+            } else {
+                break;
+            }
+        }
         let raw_from = cursor
             .saturating_sub(overlap as u64)
             .max(floor);
-        let mut start_idx = (raw_from - self.base_offset) as usize;
+        let mut start_idx = ((raw_from - self.base_offset) as usize).max(floor_idx);
         let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
             .min(self.buf.len() as u64) as usize;
 
@@ -1151,6 +1197,17 @@ fn wait_until_output_or_exit_ex(
     (body, guard.exited, guard.exit_code, true)
 }
 
+fn matches_with_prev_byte(matcher: &RegexMatcher, text: &str, prev_byte: u8) -> bool {
+    if prev_byte == b'\n' {
+        matcher.is_match(text.as_bytes()).unwrap_or(false)
+    } else {
+        let mut guarded = Vec::with_capacity(text.len() + 1);
+        guarded.push(prev_byte);
+        guarded.extend_from_slice(text.as_bytes());
+        matcher.find_at(&guarded, 1).ok().flatten().is_some()
+    }
+}
+
 fn wait_for_session_condition(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     spec: &WaitForSpec,
@@ -1252,11 +1309,11 @@ fn wait_for_session_condition_ex(
             // recent history since `wait_history_since` once so an already-drained readiness
             // banner is rescued without ever matching stale pre-`write` output.
             if start_cursor.is_none() {
-                let hist = guard.wait_history_string();
+                let (hist, hist_prev_byte) = guard.wait_history_window();
                 if !hist.is_empty() {
                     drop(guard);
                     let cleaned_hist = output::strip_ansi_only(&hist);
-                    let hist_hit = matcher.is_match(cleaned_hist.as_bytes()).unwrap_or(false);
+                    let hist_hit = matches_with_prev_byte(matcher, &cleaned_hist, hist_prev_byte);
                     guard = lock_unpoisoned(lock);
                     if hist_hit {
                         let body = if drain {
@@ -1286,18 +1343,7 @@ fn wait_for_session_condition_ex(
                     if !snap.is_empty() {
                         drop(guard);
                         let cleaned = output::strip_ansi_only(&snap);
-                        let is_hit = if prev_byte == b'\n' {
-                            matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
-                        } else {
-                            let mut guarded = Vec::with_capacity(cleaned.len() + 1);
-                            guarded.push(prev_byte);
-                            guarded.extend_from_slice(cleaned.as_bytes());
-                            matcher
-                                .find_at(&guarded, 1)
-                                .ok()
-                                .flatten()
-                                .is_some()
-                        };
+                        let is_hit = matches_with_prev_byte(matcher, &cleaned, prev_byte);
                         if is_hit {
                             matched = true;
                             guard = lock_unpoisoned(lock);
@@ -2180,6 +2226,7 @@ mod tests {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
             recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
             base_offset: 0,
             wait_history_since: 0,
             exited: false,
@@ -2227,6 +2274,7 @@ mod tests {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
             recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
             base_offset: 0,
             wait_history_since: 0,
             exited: false,
@@ -2260,6 +2308,7 @@ mod tests {
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
                 recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
                 base_offset: 0,
                 wait_history_since: 0,
                 exited: false,
@@ -2333,6 +2382,7 @@ mod tests {
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
                 recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
                 base_offset: 0,
                 wait_history_since: 0,
                 exited: false,
@@ -2442,6 +2492,7 @@ mod tests {
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
                 recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
                 base_offset: 0,
                 wait_history_since: 0,
                 exited: false,
@@ -2493,6 +2544,7 @@ mod tests {
         let mut st = SessionOutputState {
             buf: VecDeque::new(),
             recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
             base_offset: 0,
             wait_history_since: 0,
             exited: false,
@@ -2522,6 +2574,7 @@ mod tests {
         let mut st2 = SessionOutputState {
             buf: VecDeque::new(),
             recent_history: VecDeque::new(),
+            recent_history_prev_byte: b'\n',
             base_offset: 0,
             wait_history_since: 0,
             exited: false,
@@ -2620,6 +2673,51 @@ mod tests {
         assert!(
             !stale_matched,
             "post-write read(wait_for) must not match stale unread pre-write bytes in buf"
+        );
+    }
+
+    #[test]
+    fn wait_history_guards_caret_anchor_when_recent_history_wraps_mid_line() {
+        let mut st = SessionOutputState::new(0);
+        // Push "NOT_READY\n" followed by enough padding so recent_history (64 KiB) wraps
+        // right in the middle of "NOT_READY\n", leaving "READY\n" at index 0.
+        let prefix = b"NOT_";
+        let suffix = b"READY\n";
+        let tail_pad_len = RECENT_HISTORY_BYTES - suffix.len();
+        let mut payload = Vec::with_capacity(prefix.len() + suffix.len() + tail_pad_len);
+        payload.extend_from_slice(prefix);
+        payload.extend_from_slice(suffix);
+        payload.extend(std::iter::repeat_n(b'a', tail_pad_len));
+        st.push_bytes(&payload);
+        // Drain live `buf` so only `recent_history` contains the wrapped "READY\n...".
+        let _ = st.drain_string();
+        st.exited = true;
+        st.stdout_eof = true;
+        st.stderr_eof = true;
+
+        let shared = Arc::new((Mutex::new(st), Condvar::new()));
+        let spec = parse_wait_for("^READY$").unwrap();
+        let (_, _, _, matched) =
+            wait_for_session_condition_ex(&shared, &spec, 150, None, None, false);
+        assert!(
+            !matched,
+            "wrapped recent_history starting mid-line ('NOT_|READY') must not match ^READY$"
+        );
+    }
+
+    #[test]
+    fn snapshot_window_from_multiline_does_not_revert_to_utf8_continuation_floor() {
+        let mut st = SessionOutputState::new(0);
+        // 'п' is 2 UTF-8 bytes [0xD0, 0xBF]; byte offset 1 is a continuation byte.
+        st.push_bytes("привет\nREADY\n".as_bytes());
+        let (snap, _, _, _) = st.snapshot_window_from(1, 1, true);
+        assert!(
+            !snap.contains('\u{FFFD}'),
+            "multiline snapshot_window_from reverted onto UTF-8 continuation floor: {snap:?}"
+        );
+        assert!(
+            snap.starts_with("ривет"),
+            "expected window to start on next valid char boundary 'ривет', got: {snap:?}"
         );
     }
 }

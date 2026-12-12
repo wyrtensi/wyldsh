@@ -436,6 +436,12 @@ fn current_path_matches_global(current_path: Option<&OsStr>) -> bool {
     }
 }
 
+fn current_refreshed_path() -> Option<OsString> {
+    REFRESHED_PATH
+        .get()
+        .and_then(|lock| lock.read().clone())
+}
+
 fn maybe_refresh_cached_path(current_path: Option<&OsStr>) -> Option<OsString> {
     if !current_path_matches_global(current_path) {
         return None;
@@ -821,6 +827,17 @@ pub fn resolve_all_executables(
             }
         }
     }
+    if let Some(updated_path) = maybe_refresh_cached_path(path_var) {
+        for seg in std::env::split_paths(&updated_path) {
+            if seg.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if !search_dirs.iter().any(|d| d == &dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
 
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1023,22 +1040,53 @@ fn build_cmd_batch_command_line(
 
 struct CachedEnvBlock {
     snapshot: Vec<(OsString, OsString)>,
+    path_override: Option<OsString>,
     block: Arc<Vec<u16>>,
 }
 
+fn refreshed_path_override_for_env(env: &HashMap<OsString, OsString>) -> Option<OsString> {
+    let refreshed = current_refreshed_path()?;
+    let cur_path = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    if current_path_matches_global(cur_path) {
+        Some(refreshed)
+    } else {
+        None
+    }
+}
+
+type DefaultEnvBlockEntry = (Option<OsString>, Arc<Vec<u16>>);
+
 fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
+    let path_override = refreshed_path_override_for_env(env);
     if std::ptr::eq(env, cached_process_env_ref()) {
-        static DEFAULT_ENV_BLOCK: OnceLock<Arc<Vec<u16>>> = OnceLock::new();
-        return DEFAULT_ENV_BLOCK
-            .get_or_init(|| Arc::new(build_env_block(env)))
-            .clone();
+        static DEFAULT_ENV_BLOCK: OnceLock<parking_lot::Mutex<Option<DefaultEnvBlockEntry>>> =
+            OnceLock::new();
+        let cache = DEFAULT_ENV_BLOCK.get_or_init(|| parking_lot::Mutex::new(None));
+        {
+            let guard = cache.lock();
+            if let Some((cached_override, block)) = guard.as_ref() {
+                if cached_override == &path_override {
+                    return block.clone();
+                }
+            }
+        }
+        let built = Arc::new(build_env_block_with_path_override(
+            env,
+            path_override.as_deref(),
+        ));
+        *cache.lock() = Some((path_override, built.clone()));
+        return built;
     }
     static ENV_BLOCK_CACHE: OnceLock<parking_lot::Mutex<Option<CachedEnvBlock>>> = OnceLock::new();
     let cache = ENV_BLOCK_CACHE.get_or_init(|| parking_lot::Mutex::new(None));
     {
         let guard = cache.lock();
         if let Some(entry) = guard.as_ref() {
-            if entry.snapshot.len() == env.len()
+            if entry.path_override == path_override
+                && entry.snapshot.len() == env.len()
                 && entry
                     .snapshot
                     .iter()
@@ -1048,19 +1096,31 @@ fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
             }
         }
     }
-    let built = Arc::new(build_env_block(env));
+    let built = Arc::new(build_env_block_with_path_override(
+        env,
+        path_override.as_deref(),
+    ));
     let snapshot: Vec<(OsString, OsString)> = env
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     *cache.lock() = Some(CachedEnvBlock {
         snapshot,
+        path_override,
         block: built.clone(),
     });
     built
 }
 
+#[cfg(test)]
 fn build_env_block(env: &HashMap<OsString, OsString>) -> Vec<u16> {
+    build_env_block_with_path_override(env, None)
+}
+
+fn build_env_block_with_path_override(
+    env: &HashMap<OsString, OsString>,
+    path_override: Option<&OsStr>,
+) -> Vec<u16> {
     let mut dedup: HashMap<String, (OsString, OsString)> = HashMap::with_capacity(env.len());
     for (k, v) in env {
         let ks = k.to_string_lossy();
@@ -1074,6 +1134,16 @@ fn build_env_block(env: &HashMap<OsString, OsString>) -> Vec<u16> {
         }
         let upper = ks.to_ascii_uppercase();
         dedup.insert(upper, (k.clone(), v.clone()));
+    }
+    if let Some(updated_path) = path_override {
+        let vs = updated_path.to_string_lossy();
+        if !vs.contains('\0') {
+            let key = dedup
+                .get("PATH")
+                .map(|(k, _)| k.clone())
+                .unwrap_or_else(|| OsString::from("Path"));
+            dedup.insert("PATH".to_string(), (key, updated_path.to_os_string()));
+        }
     }
     let mut pairs: Vec<(String, OsString, OsString)> = dedup
         .into_iter()
@@ -3647,8 +3717,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&isolated_dir);
     }
 
+    static PATH_REFRESH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn refreshed_path_clears_stale_cache_when_registry_adds_nothing() {
+        let _guard = PATH_REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = cached_process_env();
         let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
         *refreshed_lock.write() = Some(OsString::from(r"C:\stale_nonexistent_dir_xyz"));
@@ -3668,6 +3741,80 @@ mod tests {
                 *refreshed_lock.read()
             );
         }
+    }
+
+    #[test]
+    fn refreshed_registry_path_propagates_to_which_all_and_child_env() {
+        let _guard = PATH_REFRESH_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("fastsh_reg_prop_{}", std::process::id()));
+        let reg_dir = base.join("reg_bin");
+        let isolated_cwd = base.join("cwd");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&reg_dir).unwrap();
+        std::fs::create_dir_all(&isolated_cwd).unwrap();
+        let fake_exe = reg_dir.join("fastsh_reg_probe.exe");
+        std::fs::write(&fake_exe, b"MZ").unwrap();
+
+        let global_env = cached_process_env();
+        let global_path = global_env
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let mut merged_dirs: Vec<PathBuf> = std::env::split_paths(&global_path).collect();
+        merged_dirs.push(reg_dir.clone());
+        let merged_path = std::env::join_paths(&merged_dirs).unwrap();
+
+        let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        *refreshed_lock.write() = Some(merged_path);
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
+
+        let all_hits = resolve_all_executables(
+            OsStr::new("fastsh_reg_probe"),
+            &isolated_cwd,
+            &global_env,
+        );
+
+        let decode_path_from_block = |block: &[u16]| -> Option<String> {
+            let decoded = String::from_utf16_lossy(block);
+            decoded
+                .split('\0')
+                .find(|entry| entry.len() >= 5 && entry[..5].eq_ignore_ascii_case("PATH="))
+                .map(|entry| entry[5..].to_string())
+        };
+        let child_block_global = build_env_block_cached(&global_env);
+        let child_path_global = decode_path_from_block(&child_block_global).unwrap_or_default();
+
+        let mut custom_env = global_env.clone();
+        custom_env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case("PATH"));
+        custom_env.insert(OsString::from("PATH"), isolated_cwd.as_os_str().to_os_string());
+        let child_block_custom = build_env_block_cached(&custom_env);
+        let child_path_custom = decode_path_from_block(&child_block_custom).unwrap_or_default();
+
+        // Always restore global static state before assertions.
+        *refreshed_lock.write() = None;
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let reg_dir_lc = reg_dir.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            all_hits
+                .iter()
+                .any(|p| p.to_string_lossy().eq_ignore_ascii_case(&fake_exe.to_string_lossy())),
+            "which -a (resolve_all_executables) missed refreshed Registry PATH hit: {all_hits:?}"
+        );
+        assert!(
+            child_path_global.to_ascii_lowercase().contains(&reg_dir_lc),
+            "child env block for inherited global PATH did not propagate refreshed Registry PATH: {child_path_global}"
+        );
+        assert!(
+            !child_path_custom.to_ascii_lowercase().contains(&reg_dir_lc),
+            "custom per-command PATH must not be overwritten by refreshed Registry PATH: {child_path_custom}"
+        );
     }
 
     #[test]

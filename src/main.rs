@@ -714,7 +714,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops or shell functions; PowerShell cmdlets, `$env:`, and explicit `ps:` run via warm PowerShell 5.1 pool; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
         )
     }
 
@@ -2104,5 +2104,23 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_server_instructions_accurately_describe_powershell_support() {
+        let server = FastshMcp::with_metrics_path(
+            None,
+            std::env::temp_dir().join(format!("fastsh_info_test_{}.jsonl", std::process::id())),
+        );
+        let info = ServerHandler::get_info(&server);
+        let instr = info.instructions.as_deref().unwrap_or("");
+        assert!(
+            !instr.contains("or PowerShell cmdlets"),
+            "instructions should no longer claim PowerShell cmdlets are unsupported: {instr}"
+        );
+        assert!(
+            instr.contains("PowerShell") && instr.contains("ps:"),
+            "instructions should mention warm PowerShell / ps: support: {instr}"
+        );
     }
 }
