@@ -5,9 +5,29 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to publish (e.g. v1.0.0, must match Cargo.toml; leave empty for artifact-only dry run)"
+        required: false
+        type: string
+        default: ""
+      draft:
+        description: "Create as a draft GitHub Release (workflow_dispatch with tag only)"
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: "Mark as a pre-release (workflow_dispatch with tag only)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || 'dryrun' }}
+  cancel-in-progress: false
 
 jobs:
   build-windows:
@@ -31,6 +51,28 @@ jobs:
             asset: wyldsh-windows-arm64.exe
     steps:
       - uses: actions/checkout@v4
+
+      - name: Validate release tag format (if publishing)
+        shell: pwsh
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG.Trim() }
+          if ($tag) {
+            if ($tag -notmatch '^v\d+\.\d+\.\d+$') {
+              throw "Release tag must match vX.Y.Z (got '$tag')"
+            }
+            $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            if ($tag.Substring(1) -ne $cargoVer) {
+              throw "Release tag '$tag' does not match Cargo.toml version '$cargoVer'"
+            }
+            Write-Host "[OK] Release tag '$tag' matches Cargo.toml version '$cargoVer'"
+          } else {
+            Write-Host "[OK] Artifact-only dry-run build (no tag supplied)"
+          }
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -79,8 +121,10 @@ jobs:
         env:
           GITHUB_REF: ${{ github.ref }}
           GITHUB_REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $tag = if ($env:GITHUB_REF -like 'refs/tags/v*') { $env:GITHUB_REF_NAME } else { $env:INPUT_TAG.Trim() }
           $argsList = @(
             '-NoProfile',
             '-ExecutionPolicy', 'Bypass',
@@ -89,8 +133,8 @@ jobs:
             '-ShaSumsPath', 'dist\SHA256SUMS-${{ matrix.arch }}.txt',
             '-ExpectedArch', '${{ matrix.arch }}'
           )
-          if ($env:GITHUB_REF -like 'refs/tags/v*') {
-            $argsList += @('-CheckTag', $env:GITHUB_REF_NAME)
+          if ($tag) {
+            $argsList += @('-CheckTag', $tag)
           }
           & pwsh @argsList
           if ($LASTEXITCODE -ne 0) { throw "verify-release.ps1 failed with exit code $LASTEXITCODE" }
@@ -108,7 +152,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build-windows
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -137,6 +181,11 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: wyldsh ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+          draft: ${{ inputs.draft == true }}
+          prerelease: ${{ inputs.prerelease == true }}
           files: |
             dist/wyldsh-windows-x86_64.exe
             dist/wyldsh-windows-arm64.exe
@@ -146,7 +195,7 @@ jobs:
           body: |
             ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            Download `wyldsh-windows-x86_64.exe` (Intel/AMD) or `wyldsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
+            Download `wyldsh-windows-x86_64.exe` (Intel/AMD) or `wyldsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not Authenticode-signed, so Windows SmartScreen may prompt once. Verify the checksum against `SHA256SUMS.txt`, or build locally with `cargo build --release --locked`.
 
             ```powershell
             # 1. Verify SHA-256 against SHA256SUMS.txt (replace x86_64 with arm64 on Snapdragon/ARM64)
@@ -158,3 +207,5 @@ jobs:
             # 3. Install to %LOCALAPPDATA%\wyldsh\wyldsh.exe and wire MCP configs (.wyldsh.bak backups)
             .\wyldsh-windows-x86_64.exe install --with-rules
             ```
+
+            Built on [fastsh](https://github.com/QwinkleTee/fastsh) (MIT License).

@@ -66,6 +66,16 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for methodology, full upstream `fastsh` age
 
 ## Quick Start (Windows 10/11)
 
+### Download prebuilt binary (GitHub Releases)
+
+Download `wyldsh-windows-x86_64.exe` (Intel/AMD) or `wyldsh-windows-arm64.exe` (Snapdragon / ARM64) from [GitHub Releases](https://github.com/wyrtensi/wyldsh/releases), verify `SHA256SUMS.txt`, and install:
+
+```powershell
+Get-FileHash .\wyldsh-windows-x86_64.exe -Algorithm SHA256
+.\wyldsh-windows-x86_64.exe install --dry-run
+.\wyldsh-windows-x86_64.exe install --with-rules
+```
+
 ### Build from source (zero C/OpenSSL dependencies, `+crt-static`)
 
 Requires Windows 10/11 (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) and Rust `1.88+`:
