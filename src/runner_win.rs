@@ -8,9 +8,9 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_MORE_DATA,
@@ -36,6 +36,10 @@ use windows_sys::Win32::System::JobObjects::{
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
+};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    KEY_READ, REG_EXPAND_SZ, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
@@ -275,8 +279,21 @@ impl PathCacheLookup for BorrowedPathKey<'_> {
 
 type PathCacheMap = HashMap<PathCacheKey, CachedPathEntry>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdShimTarget {
+    pub program: PathBuf,
+    pub prefix_args: Vec<OsString>,
+}
+
+type ShimCacheValue = (Option<SystemTime>, Option<CmdShimTarget>);
+type ShimCacheMap = HashMap<(PathBuf, u64), ShimCacheValue>;
+
 static PATH_CACHE: OnceLock<parking_lot::RwLock<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
+static REFRESHED_PATH: OnceLock<parking_lot::RwLock<Option<OsString>>> = OnceLock::new();
+static SHIM_CACHE: OnceLock<Mutex<ShimCacheMap>> = OnceLock::new();
+static LAST_PATH_REFRESH_MS: AtomicU64 = AtomicU64::new(0);
+const PATH_REFRESH_THROTTLE_MS: u64 = 10_000;
 
 /// Returns a borrowed reference to the cached process environment snapshot (zero cloning).
 pub fn cached_process_env_ref() -> &'static HashMap<OsString, OsString> {
@@ -286,6 +303,191 @@ pub fn cached_process_env_ref() -> &'static HashMap<OsString, OsString> {
 /// Returns a cached snapshot of the process environment to avoid scanning PEB on every job.
 pub fn cached_process_env() -> HashMap<OsString, OsString> {
     cached_process_env_ref().clone()
+}
+
+fn read_registry_string_value(root_hkey: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    let val_w = to_wide_null(OsStr::new(value_name));
+    let mut hkey: HKEY = null_mut();
+    let rc = unsafe { RegOpenKeyExW(root_hkey, subkey_w.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 || hkey.is_null() {
+        return None;
+    }
+
+    struct RegGuard(HKEY);
+    impl Drop for RegGuard {
+        fn drop(&mut self) {
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = RegGuard(hkey);
+
+    let mut reg_type: u32 = 0;
+    let mut byte_len: u32 = 0;
+    let q1 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null(),
+            &mut reg_type,
+            null_mut(),
+            &mut byte_len,
+        )
+    };
+    if q1 != 0 || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || byte_len == 0 {
+        return None;
+    }
+
+    let word_len = (byte_len as usize).div_ceil(2) + 1;
+    let mut buf: Vec<u16> = vec![0u16; word_len];
+    let mut actual_bytes = (buf.len() * 2) as u32;
+    let q2 = unsafe {
+        RegQueryValueExW(
+            hkey,
+            val_w.as_ptr(),
+            null(),
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut u8,
+            &mut actual_bytes,
+        )
+    };
+    if q2 != 0 {
+        return None;
+    }
+    let words = (actual_bytes as usize) / 2;
+    let slice = &buf[..words.min(buf.len())];
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    Some(OsString::from_wide(&slice[..end]).to_string_lossy().into_owned())
+}
+
+pub(crate) fn expand_env_placeholders(raw: &str, env: &HashMap<OsString, OsString>) -> String {
+    if !raw.contains('%') {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 32);
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = raw[i + 1..].find('%') {
+                let name = &raw[i + 1..i + 1 + rel_end];
+                if !name.is_empty() {
+                    if let Some((_, val)) = env
+                        .iter()
+                        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(name))
+                    {
+                        out.push_str(&val.to_string_lossy());
+                        i += rel_end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = raw[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Reads combined `HKLM` + `HKCU` `Path` values from the Windows Registry and expands `%VAR%`.
+pub fn read_registry_combined_path() -> Option<OsString> {
+    let sys_raw = read_registry_string_value(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        "Path",
+    );
+    let user_raw = read_registry_string_value(HKEY_CURRENT_USER, "Environment", "Path");
+    if sys_raw.is_none() && user_raw.is_none() {
+        return None;
+    }
+
+    let base_env = cached_process_env_ref();
+    let mut parts: Vec<String> = Vec::new();
+    for raw in [sys_raw, user_raw].into_iter().flatten() {
+        let expanded = expand_env_placeholders(&raw, base_env);
+        for seg in expanded.split(';') {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed.to_string());
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(OsString::from(parts.join(";")))
+    }
+}
+
+fn current_path_matches_global(current_path: Option<&OsStr>) -> bool {
+    let global_path = cached_process_env_ref()
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    match (current_path, global_path) {
+        (Some(cur), Some(glob)) => cur
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&glob.to_string_lossy()),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn maybe_refresh_cached_path(current_path: Option<&OsStr>) -> Option<OsString> {
+    if !current_path_matches_global(current_path) {
+        return None;
+    }
+
+    let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let prev = LAST_PATH_REFRESH_MS.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < PATH_REFRESH_THROTTLE_MS {
+        return refreshed_lock.read().clone();
+    }
+    LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
+
+    let reg_path = read_registry_combined_path()?;
+    let mut seen_lower: Vec<String> = Vec::new();
+    let mut merged: Vec<PathBuf> = Vec::new();
+
+    if let Some(cur) = current_path {
+        for p in std::env::split_paths(cur) {
+            if p.as_os_str().is_empty() {
+                continue;
+            }
+            let key = p.to_string_lossy().to_ascii_lowercase();
+            if !seen_lower.contains(&key) {
+                seen_lower.push(key);
+                merged.push(p);
+            }
+        }
+    }
+
+    let initial_count = merged.len();
+    for p in std::env::split_paths(&reg_path) {
+        if p.as_os_str().is_empty() {
+            continue;
+        }
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !seen_lower.contains(&key) {
+            seen_lower.push(key);
+            merged.push(p);
+        }
+    }
+
+    if merged.len() == initial_count {
+        return None;
+    }
+
+    let joined = std::env::join_paths(merged).ok()?;
+    *refreshed_lock.write() = Some(joined.clone());
+    Some(joined)
 }
 
 fn hash_os_str(s: &OsStr) -> u64 {
@@ -519,6 +721,26 @@ pub fn resolve_executable(
         if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
             found = Some(hit);
             break;
+        }
+    }
+
+    if found.is_none() {
+        if let Some(updated_path) = maybe_refresh_cached_path(path_var) {
+            for seg in std::env::split_paths(&updated_path) {
+                if seg.as_os_str().is_empty() {
+                    continue;
+                }
+                let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+                if search_dirs.iter().any(|d| d == &dir) {
+                    continue;
+                }
+                prefix_dirs.push((dir.clone(), dir_mtime_ns(&dir)));
+                let candidate = dir.join(cmd_name);
+                if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
+                    found = Some(hit);
+                    break;
+                }
+            }
         }
     }
 
@@ -977,6 +1199,444 @@ fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"))
 }
 
+fn replace_shim_dir_vars(token: &str, dir_str: &str) -> String {
+    let mut out = token.to_string();
+    for pat in [
+        "%~dp0\\",
+        "%~dp0/",
+        "%~dp0",
+        "%dp0%\\",
+        "%dp0%/",
+        "%dp0%",
+        "%basedir%\\",
+        "%basedir%/",
+        "%basedir%",
+    ] {
+        while let Some(pos) = out.to_ascii_lowercase().find(&pat.to_ascii_lowercase()) {
+            let replacement = if pat.ends_with('\\') || pat.ends_with('/') {
+                format!("{}\\", dir_str.trim_end_matches(['\\', '/']))
+            } else {
+                dir_str.to_string()
+            };
+            out.replace_range(pos..pos + pat.len(), &replacement);
+        }
+    }
+    out.replace('/', "\\")
+}
+
+fn is_node_script_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if matches!(ext.to_ascii_lowercase().as_str(), "js" | "cjs" | "mjs") {
+            return true;
+        }
+    }
+    if let Ok(mut f) = std::fs::File::open(path) {
+        let mut head = [0u8; 64];
+        if let Ok(n) = f.read(&mut head) {
+            let s = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+            return s.starts_with("#!") && s.contains("node");
+        }
+    }
+    false
+}
+
+fn find_env_case_insensitive<'a>(
+    env: &'a HashMap<OsString, OsString>,
+    key: &str,
+) -> Option<&'a OsString> {
+    env.iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v)
+}
+
+fn shim_env_fingerprint(env: &HashMap<OsString, OsString>) -> u64 {
+    let mut h = DefaultHasher::new();
+    for key in [
+        "PATH",
+        "PATHEXT",
+        "APPDATA",
+        "NPM_CONFIG_PREFIX",
+        "NPM_CONFIG_USERCONFIG",
+        "PREFIX",
+        "USERPROFILE",
+        "HOME",
+    ] {
+        key.hash(&mut h);
+        if let Some(val) = find_env_case_insensitive(env, key) {
+            val.to_string_lossy().to_ascii_lowercase().hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn npmrc_has_custom_prefix(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("prefix").or_else(|| {
+            if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("prefix") {
+                Some(&trimmed[6..])
+            } else {
+                None
+            }
+        }) {
+            if rest.trim_start().starts_with('=') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn resolve_official_npm_cli_js(
+    script_dir: &Path,
+    env: &HashMap<OsString, OsString>,
+    cli_filename: &str,
+) -> Option<PathBuf> {
+    for key in ["NPM_CONFIG_PREFIX", "PREFIX", "NPM_CONFIG_USERCONFIG"] {
+        if find_env_case_insensitive(env, key).is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+    }
+    if let Some(home) = find_env_case_insensitive(env, "USERPROFILE")
+        .or_else(|| find_env_case_insensitive(env, "HOME"))
+    {
+        if npmrc_has_custom_prefix(&PathBuf::from(home).join(".npmrc")) {
+            return None;
+        }
+    }
+    if npmrc_has_custom_prefix(&script_dir.join("etc").join("npmrc")) {
+        return None;
+    }
+
+    if let Some(appdata) = find_env_case_insensitive(env, "APPDATA") {
+        if !appdata.is_empty() {
+            let prefix_js = PathBuf::from(appdata)
+                .join("npm")
+                .join("node_modules")
+                .join("npm")
+                .join("bin")
+                .join(cli_filename);
+            if is_node_script_file(&prefix_js) {
+                return Some(prefix_js);
+            }
+        }
+    }
+    let bundled_js = script_dir
+        .join("node_modules")
+        .join("npm")
+        .join("bin")
+        .join(cli_filename);
+    if is_node_script_file(&bundled_js) {
+        Some(bundled_js)
+    } else {
+        None
+    }
+}
+
+fn is_allowed_shim_boilerplate_line(trimmed: &str) -> bool {
+    let body = trimmed.strip_prefix('@').unwrap_or(trimmed).trim();
+    if body.is_empty() || body.starts_with("::") {
+        return true;
+    }
+    let low = body.to_ascii_lowercase();
+    if low == "rem"
+        || low.starts_with("rem ")
+        || matches!(
+            low.as_str(),
+            "echo off"
+                | "setlocal"
+                | "endlocal"
+                | "goto start"
+                | ":find_dp0"
+                | ":start"
+                | "call :find_dp0"
+                | "exit /b"
+                | ")"
+                | ") else ("
+        )
+    {
+        return true;
+    }
+    if (low.starts_with("if exist ") || low.starts_with("if not exist "))
+        && low.ends_with('(')
+        && !low.contains('&')
+        && !low.contains('|')
+    {
+        return true;
+    }
+    if low.starts_with("for /f ")
+        && low.contains("%npm_prefix_js%")
+        && low.ends_with("do (")
+    {
+        return true;
+    }
+    if low.starts_with("set ") {
+        let mut rest = body[4..].trim();
+        if rest.starts_with('"') && rest.ends_with('"') && rest.len() >= 2 {
+            rest = &rest[1..rest.len() - 1];
+        }
+        let Some((var_name, var_val)) = rest.split_once('=') else {
+            return false;
+        };
+        if var_val.contains('&') || var_val.contains('|') {
+            return false;
+        }
+        return matches!(
+            var_name.trim().to_ascii_lowercase().as_str(),
+            "dp0"
+                | "basedir"
+                | "_prog"
+                | "pathext"
+                | "node_exe"
+                | "npm_prefix_js"
+                | "npm_cli_js"
+                | "npm_prefix_npm_cli_js"
+                | "npx_cli_js"
+                | "npm_prefix_npx_cli_js"
+        );
+    }
+    false
+}
+
+fn split_shim_invocation_tokens(seg: &str) -> Option<Vec<String>> {
+    if seg.contains(['&', '|', '<', '>']) {
+        return None;
+    }
+    let mut tokens: Vec<String> = Vec::new();
+    let bytes = seg.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            if i >= bytes.len() {
+                return None;
+            }
+            tokens.push(seg[start..i].to_string());
+            i += 1;
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            tokens.push(seg[start..i].to_string());
+        }
+    }
+    Some(tokens)
+}
+
+/// Parses standard npm / pnpm / yarn / corepack `.cmd` shims into a direct `CmdShimTarget`
+/// (`node.exe <entry.js>` or `<target.exe>`) so `resolve_direct_launch` can bypass `cmd.exe` safely.
+pub fn try_resolve_cmd_shim(
+    script: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Option<CmdShimTarget> {
+    let ext = script.extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("cmd") {
+        return None;
+    }
+    let meta = std::fs::metadata(script).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let mtime = meta.modified().ok();
+    let key = (script.to_path_buf(), shim_env_fingerprint(env));
+    let cache = SHIM_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_mtime, cached_res)) = guard.get(&key) {
+            if *cached_mtime == mtime {
+                if let Some(ref target) = cached_res {
+                    let args_valid = target
+                        .prefix_args
+                        .iter()
+                        .all(|a| Path::new(a).is_file());
+                    if target.program.is_file() && args_valid {
+                        return Some(target.clone());
+                    }
+                } else {
+                    return None;
+                }
+            }
+        }
+    }
+
+    let parsed = parse_cmd_shim_uncached(script, env);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key, (mtime, parsed.clone()));
+    }
+    parsed
+}
+
+#[allow(dead_code)]
+pub fn try_resolve_node_cmd_shim(
+    script: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Option<(PathBuf, PathBuf)> {
+    let target = try_resolve_cmd_shim(script, env)?;
+    if target.prefix_args.len() == 1 {
+        Some((target.program, PathBuf::from(&target.prefix_args[0])))
+    } else {
+        None
+    }
+}
+
+fn parse_cmd_shim_uncached(
+    script: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Option<CmdShimTarget> {
+    let raw = std::fs::read_to_string(script).ok()?;
+    let low_all = raw.to_ascii_lowercase();
+    let script_dir = script.parent()?;
+    let dir_str = script_dir.to_string_lossy();
+
+    let mut resolved: Option<CmdShimTarget> = None;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !trimmed.ends_with("%*") {
+            if !is_allowed_shim_boilerplate_line(trimmed) {
+                return None;
+            }
+            continue;
+        }
+
+        let without_args = trimmed[..trimmed.len() - 2]
+            .trim()
+            .strip_prefix('@')
+            .map(str::trim)
+            .unwrap_or_else(|| trimmed[..trimmed.len() - 2].trim());
+        let seg = if without_args.contains('&') {
+            let low_wo = without_args.to_ascii_lowercase();
+            let prefix_ok = low_wo.starts_with("endlocal & goto #_undefined_#")
+                && low_wo.contains("title %comspec% &");
+            if !prefix_ok {
+                return None;
+            }
+            without_args.rsplit_once('&')?.1.trim()
+        } else {
+            without_args
+        };
+
+        let tokens = split_shim_invocation_tokens(seg)?;
+        let candidate = match tokens.as_slice() {
+            [only_tok] => {
+                let expanded = replace_shim_dir_vars(only_tok, &dir_str);
+                if expanded.contains('%') {
+                    return None;
+                }
+                let exe_path = PathBuf::from(expanded);
+                let is_exe = exe_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+                if !is_exe || !exe_path.is_file() {
+                    return None;
+                }
+                CmdShimTarget {
+                    program: exe_path,
+                    prefix_args: Vec::new(),
+                }
+            }
+            [prog_tok, arg_tok] => {
+                let prog_low = prog_tok.to_ascii_lowercase();
+                let is_node_prog = prog_low == "node"
+                    || prog_low == "node.exe"
+                    || prog_low.ends_with("\\node.exe")
+                    || prog_low.ends_with("/node.exe")
+                    || (prog_low == "%_prog%"
+                        && (low_all.contains("_prog=node") || low_all.contains("node.exe")))
+                    || (prog_low == "%node_exe%" && low_all.contains("node_exe="));
+                if !is_node_prog {
+                    return None;
+                }
+
+                let arg_low = arg_tok.to_ascii_lowercase();
+                let js_candidate = if arg_low == "%npm_cli_js%" {
+                    resolve_official_npm_cli_js(script_dir, env, "npm-cli.js")?
+                } else if arg_low == "%npx_cli_js%" {
+                    resolve_official_npm_cli_js(script_dir, env, "npx-cli.js")?
+                } else {
+                    let expanded = replace_shim_dir_vars(arg_tok, &dir_str);
+                    if expanded.contains('%') {
+                        return None;
+                    }
+                    let p = PathBuf::from(expanded);
+                    if !is_node_script_file(&p) {
+                        return None;
+                    }
+                    p
+                };
+
+                let node_exe = if prog_low == "%_prog%" || prog_low == "%node_exe%" {
+                    let local = script_dir.join("node.exe");
+                    if local.is_file() {
+                        local
+                    } else {
+                        resolve_executable(OsStr::new("node.exe"), script_dir, env).ok()?
+                    }
+                } else if prog_tok.contains(['\\', '/', '%']) {
+                    let expanded = replace_shim_dir_vars(prog_tok, &dir_str);
+                    if expanded.contains('%') {
+                        return None;
+                    }
+                    let local = PathBuf::from(expanded);
+                    if local.is_file() {
+                        local
+                    } else {
+                        resolve_executable(OsStr::new("node.exe"), script_dir, env).ok()?
+                    }
+                } else {
+                    let local = script_dir.join("node.exe");
+                    if local.is_file() {
+                        local
+                    } else {
+                        resolve_executable(OsStr::new("node.exe"), script_dir, env).ok()?
+                    }
+                };
+
+                CmdShimTarget {
+                    program: node_exe,
+                    prefix_args: vec![js_candidate.into_os_string()],
+                }
+            }
+            _ => return None,
+        };
+
+        if let Some(ref prev) = resolved {
+            if prev != &candidate {
+                return None;
+            }
+        } else {
+            resolved = Some(candidate);
+        }
+    }
+    resolved
+}
+
 fn resolve_direct_launch(
     program: &Path,
     args: &[OsString],
@@ -988,6 +1648,15 @@ fn resolve_direct_launch(
         .map(|e| e.to_ascii_lowercase())
         .unwrap_or_default();
     if ext == "cmd" || ext == "bat" {
+        if ext == "cmd" {
+            if let Some(shim) = try_resolve_cmd_shim(program, env) {
+                let mut full_args = Vec::with_capacity(shim.prefix_args.len() + args.len());
+                full_args.extend(shim.prefix_args);
+                full_args.extend_from_slice(args);
+                let cmdline = build_command_line(&shim.program, &full_args)?;
+                return Ok((shim.program, cmdline));
+            }
+        }
         let comspec = resolve_comspec(env);
         let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
         Ok((comspec, cmdline))
@@ -2752,5 +3421,214 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolves_npm_and_pnpm_node_cmd_shims_and_skips_arbitrary_batch_files() {
+        let base = std::env::temp_dir().join(format!("fastsh_shim_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("node_modules").join("pnpm").join("bin")).unwrap();
+        let fake_node = base.join("node.exe");
+        let fake_js = base
+            .join("node_modules")
+            .join("pnpm")
+            .join("bin")
+            .join("pnpm.cjs");
+        std::fs::write(&fake_node, b"MZ").unwrap();
+        std::fs::write(&fake_js, b"// js").unwrap();
+
+        let pnpm_cmd = base.join("pnpm.cmd");
+        std::fs::write(
+            &pnpm_cmd,
+            "@ECHO off\r\nSETLOCAL\r\n\"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n",
+        )
+        .unwrap();
+
+        let npm_dp0_cmd = base.join("tsc.cmd");
+        std::fs::write(
+            &npm_dp0_cmd,
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\nIF EXIST \"%dp0%\\node.exe\" (\r\n  SET \"_prog=%dp0%\\node.exe\"\r\n) ELSE (\r\n  SET \"_prog=node\"\r\n)\r\nendLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \"%_prog%\"  \"%dp0%\\node_modules\\pnpm\\bin\\pnpm.cjs\" %*\r\n",
+        )
+        .unwrap();
+
+        let custom_cmd = base.join("custom.cmd");
+        std::fs::write(&custom_cmd, "@echo off\r\necho hello %1\r\n").unwrap();
+
+        let env = cached_process_env();
+        let (node_out, js_out) =
+            try_resolve_node_cmd_shim(&pnpm_cmd, &env).expect("expected pnpm node shim");
+        assert_eq!(node_out, fake_node);
+        assert_eq!(js_out, fake_js);
+
+        let (node_out2, js_out2) =
+            try_resolve_node_cmd_shim(&npm_dp0_cmd, &env).expect("expected dp0 node shim");
+        assert_eq!(node_out2, fake_node);
+        assert_eq!(js_out2, fake_js);
+
+        assert!(try_resolve_node_cmd_shim(&custom_cmd, &env).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn expand_registry_env_placeholders_substitutes_case_insensitively() {
+        let mut env = HashMap::new();
+        env.insert(OsString::from("SystemRoot"), OsString::from(r"C:\Windows"));
+        env.insert(OsString::from("USERPROFILE"), OsString::from(r"C:\Users\test"));
+        let expanded = expand_env_placeholders(
+            r"%systemroot%\System32;%USERPROFILE%\.cargo\bin;%UNKNOWN_VAR%",
+            &env,
+        );
+        assert_eq!(
+            expanded,
+            r"C:\Windows\System32;C:\Users\test\.cargo\bin;%UNKNOWN_VAR%"
+        );
+    }
+
+    #[test]
+    fn resolves_official_npm_npx_shims_and_rejects_custom_env_cmd() {
+        let base =
+            std::env::temp_dir().join(format!("fastsh_real_npm_shim_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("node_modules").join("npm").join("bin")).unwrap();
+        std::fs::create_dir_all(base.join("node_modules").join("corepack").join("dist")).unwrap();
+        std::fs::create_dir_all(
+            base.join("roaming")
+                .join("npm")
+                .join("node_modules")
+                .join("pnpm"),
+        )
+        .unwrap();
+        let fake_node = base.join("node.exe");
+        let fake_npm_js = base
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npm-cli.js");
+        let fake_npx_js = base
+            .join("node_modules")
+            .join("npm")
+            .join("bin")
+            .join("npx-cli.js");
+        let fake_corepack_js = base
+            .join("node_modules")
+            .join("corepack")
+            .join("dist")
+            .join("corepack.js");
+        let fake_pnpm_exe = base
+            .join("roaming")
+            .join("npm")
+            .join("node_modules")
+            .join("pnpm")
+            .join("pnpm.exe");
+        let fake_app_js = base.join("app.js");
+        std::fs::write(&fake_node, b"MZ").unwrap();
+        std::fs::write(&fake_npm_js, b"// npm-cli").unwrap();
+        std::fs::write(&fake_npx_js, b"// npx-cli").unwrap();
+        std::fs::write(&fake_corepack_js, b"// corepack").unwrap();
+        std::fs::write(&fake_pnpm_exe, b"MZ").unwrap();
+        std::fs::write(&fake_app_js, b"// app").unwrap();
+
+        let npm_cmd = base.join("npm.cmd");
+        std::fs::write(
+            &npm_cmd,
+            ":: Created by npm, please don't edit manually.\r\n@ECHO OFF\r\nSETLOCAL\r\nSET \"NODE_EXE=%~dp0\\node.exe\"\r\nIF NOT EXIST \"%NODE_EXE%\" (\r\n  SET \"NODE_EXE=node\"\r\n)\r\nSET \"NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js\"\r\nSET \"NPM_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npm-cli.js\"\r\nFOR /F \"delims=\" %%F IN ('CALL \"%NODE_EXE%\" \"%NPM_PREFIX_JS%\"') DO (\r\n  SET \"NPM_PREFIX_NPM_CLI_JS=%%F\\node_modules\\npm\\bin\\npm-cli.js\"\r\n)\r\nIF EXIST \"%NPM_PREFIX_NPM_CLI_JS%\" (\r\n  SET \"NPM_CLI_JS=%NPM_PREFIX_NPM_CLI_JS%\"\r\n)\r\n\"%NODE_EXE%\" \"%NPM_CLI_JS%\" %*\r\n",
+        )
+        .unwrap();
+
+        let npx_cmd = base.join("npx.cmd");
+        std::fs::write(
+            &npx_cmd,
+            ":: Created by npm, please don't edit manually.\r\n@ECHO OFF\r\nSETLOCAL\r\nSET \"NODE_EXE=%~dp0\\node.exe\"\r\nIF NOT EXIST \"%NODE_EXE%\" (\r\n  SET \"NODE_EXE=node\"\r\n)\r\nSET \"NPM_PREFIX_JS=%~dp0\\node_modules\\npm\\bin\\npm-prefix.js\"\r\nSET \"NPX_CLI_JS=%~dp0\\node_modules\\npm\\bin\\npx-cli.js\"\r\nFOR /F \"delims=\" %%F IN ('CALL \"%NODE_EXE%\" \"%NPM_PREFIX_JS%\"') DO (\r\n  SET \"NPM_PREFIX_NPX_CLI_JS=%%F\\node_modules\\npm\\bin\\npx-cli.js\"\r\n)\r\nIF EXIST \"%NPM_PREFIX_NPX_CLI_JS%\" (\r\n  SET \"NPX_CLI_JS=%NPM_PREFIX_NPX_CLI_JS%\"\r\n)\r\n\"%NODE_EXE%\" \"%NPX_CLI_JS%\" %*\r\n",
+        )
+        .unwrap();
+
+        let corepack_cmd = base.join("corepack.cmd");
+        std::fs::write(
+            &corepack_cmd,
+            "@SETLOCAL\r\n@IF EXIST \"%~dp0\\node.exe\" (\r\n  \"%~dp0\\node.exe\"  \"%~dp0\\node_modules\\corepack\\dist\\corepack.js\" %*\r\n) ELSE (\r\n  @SET PATHEXT=%PATHEXT:;.JS;=;%\r\n  node  \"%~dp0\\node_modules\\corepack\\dist\\corepack.js\" %*\r\n)\r\n",
+        )
+        .unwrap();
+
+        let pnpm_exe_cmd = base.join("roaming").join("npm").join("pnpm.cmd");
+        std::fs::write(
+            &pnpm_exe_cmd,
+            "@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\"%dp0%\\node_modules\\pnpm\\pnpm.exe\"   %*\r\n",
+        )
+        .unwrap();
+
+        let custom_env_cmd = base.join("server.cmd");
+        std::fs::write(
+            &custom_env_cmd,
+            "@ECHO off\r\nSET NODE_OPTIONS=--max-old-space-size=4096\r\n\"%~dp0\\node.exe\" \"%~dp0\\app.js\" %*\r\n",
+        )
+        .unwrap();
+
+        let mut clean_env = HashMap::new();
+        clean_env.insert(OsString::from("SystemRoot"), OsString::from(r"C:\Windows"));
+
+        assert!(
+            try_resolve_cmd_shim(&custom_env_cmd, &clean_env).is_none(),
+            "custom .cmd with SET NODE_OPTIONS must not bypass cmd.exe"
+        );
+
+        let (n, j) = try_resolve_node_cmd_shim(&npm_cmd, &clean_env)
+            .expect("official npm.cmd should resolve to node.exe + npm-cli.js");
+        assert_eq!(n, fake_node);
+        assert_eq!(j, fake_npm_js);
+
+        let (nx, jx) = try_resolve_node_cmd_shim(&npx_cmd, &clean_env)
+            .expect("official npx.cmd should resolve to node.exe + npx-cli.js");
+        assert_eq!(nx, fake_node);
+        assert_eq!(jx, fake_npx_js);
+
+        let (nc, jc) = try_resolve_node_cmd_shim(&corepack_cmd, &clean_env)
+            .expect("official corepack.cmd should resolve to node.exe + corepack.js");
+        assert_eq!(nc, fake_node);
+        assert_eq!(jc, fake_corepack_js);
+
+        let pnpm_target = try_resolve_cmd_shim(&pnpm_exe_cmd, &clean_env)
+            .expect("1-token pnpm.cmd should resolve directly to pnpm.exe");
+        assert_eq!(pnpm_target.program, fake_pnpm_exe);
+        assert!(pnpm_target.prefix_args.is_empty());
+
+        let mut prefix_env = clean_env.clone();
+        prefix_env.insert(
+            OsString::from("NPM_CONFIG_PREFIX"),
+            base.join("custom_prefix").into_os_string(),
+        );
+        assert!(try_resolve_cmd_shim(&npm_cmd, &prefix_env).is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn registry_path_refresh_skips_custom_per_command_path_override() {
+        let _ = cached_process_env();
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+
+        let isolated_dir =
+            std::env::temp_dir().join(format!("fastsh_iso_path_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&isolated_dir);
+        std::fs::create_dir_all(&isolated_dir).unwrap();
+
+        let mut custom_env = HashMap::new();
+        custom_env.insert(
+            OsString::from("PATH"),
+            isolated_dir.as_os_str().to_os_string(),
+        );
+        custom_env.insert(
+            OsString::from("PATHEXT"),
+            OsString::from(".COM;.EXE;.BAT;.CMD"),
+        );
+
+        let res = resolve_executable(OsStr::new("cmd.exe"), &isolated_dir, &custom_env);
+        assert!(
+            res.is_err(),
+            "explicit per-command PATH must not fall back to Registry PATH, got: {:?}",
+            res
+        );
+
+        let _ = std::fs::remove_dir_all(&isolated_dir);
     }
 }
