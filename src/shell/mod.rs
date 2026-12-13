@@ -5755,6 +5755,26 @@ mod tests {
             preprocess_command(r#"rg $(cat $(printf C:\p.txt))"s:\d+" > C:\out.txt"#),
             r#"rg $(cat $(printf C:/p.txt))"s:\d+" > C:/out.txt"#
         );
+        assert_eq!(
+            preprocess_command(r#"rg 2>/dev/null "s:\d+" C:\dir\f.txt"#),
+            r#"rg 2>NUL "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed 2>C:\err.txt "s/k:\d+/x/" C:\dir\f.txt"#),
+            r#"sed 2>C:/err.txt "s/k:\d+/x/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk 2>/dev/null "/s:\d+/" C:\dir\f.txt"#),
+            r#"awk 2>NUL "/s:\d+/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --color never "s:\d+" C:\dir\f.txt"#),
+            r#"rg --color never "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"RG.EXE "s:\d+" C:\dir\f.txt"#),
+            r#"RG.EXE "s:\d+" C:/dir/f.txt"#
+        );
     }
 
     #[tokio::test]

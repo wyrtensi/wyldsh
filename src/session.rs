@@ -465,6 +465,7 @@ enum ConsumerAcquire {
     Closing(CloseReason),
 }
 
+#[derive(Debug)]
 enum WaitOutcome {
     Done {
         text: String,
@@ -587,7 +588,7 @@ fn write_session_input(
             Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
             Err(TryLockError::WouldBlock) => None,
         };
-        let mut state = lock_unpoisoned(&shared.0);
+        let state = lock_unpoisoned(&shared.0);
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
@@ -607,11 +608,13 @@ fn write_session_input(
                 .as_ref()
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
             let cursor = state.end_offset();
-            if !input.is_empty() {
-                state.wait_history_since = cursor;
-            }
             drop(state);
             runner_win::write_all_handle(handle, input.as_bytes())?;
+            drop(writer);
+            if !input.is_empty() {
+                let mut state = lock_unpoisoned(&shared.0);
+                state.wait_history_since = state.wait_history_since.max(cursor);
+            }
             return Ok(cursor);
         }
         drop(state);
@@ -1050,25 +1053,26 @@ impl SessionManager {
 
         // Start the initial wait budget AFTER registration so spawn/validation/probe latency
         // never eats into `timeout_ms` (keep `t0` for the total elapsed footer).
+        // Hold `initial_consumer` across cancellation kills so no queued writer wakes before
+        // `CloseReason::Killed` is recorded.
         let wait_t0 = Instant::now();
-        let wait_outcome = {
-            let _consumer = initial_consumer;
-            if let Some(spec) = wait_spec.as_ref() {
-                let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
-                let deadline = wait_t0 + Duration::from_millis(cap_ms);
-                wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel, true)
-            } else {
-                let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
-                let deadline = wait_t0 + Duration::from_millis(cap_ms);
-                wait_until_output_or_exit_deadline(&shared, deadline, cap_ms > 0, cancel, true)
-            }
+        let wait_outcome = if let Some(spec) = wait_spec.as_ref() {
+            let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
+            let deadline = wait_t0 + Duration::from_millis(cap_ms);
+            wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel, true)
+        } else {
+            let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
+            let deadline = wait_t0 + Duration::from_millis(cap_ms);
+            wait_until_output_or_exit_deadline(&shared, deadline, cap_ms > 0, cancel, true)
         };
         let (initial_output, exited, exit_code, matched) = match wait_outcome {
             WaitOutcome::Cancelled => {
                 let _ = self.kill(&id);
+                drop(initial_consumer);
                 return Err("session request cancelled".to_string());
             }
             WaitOutcome::Closed(reason) => {
+                drop(initial_consumer);
                 return Err(reason.error_message(&id));
             }
             WaitOutcome::Done {
@@ -1079,8 +1083,10 @@ impl SessionManager {
             } => {
                 if is_cancelled(cancel) {
                     let _ = self.kill(&id);
+                    drop(initial_consumer);
                     return Err("session request cancelled".to_string());
                 }
+                drop(initial_consumer);
                 (text, exited, exit_code, matched)
             }
         };
@@ -2113,54 +2119,83 @@ fn wait_for_session_condition_inner(
                 if last_gen != Some(current_gen) {
                     let (raw, window_start_offset, prev_byte, end_offset, snap_gen) =
                         guard.snapshot_window_raw_from(scan_cursor, floor_offset, multiline);
+                    // For non-draining `peek(wait_for)`, a concurrent draining consumer may have
+                    // emptied `buf` (advancing `base_offset` past `scan_cursor`) before we woke;
+                    // also snapshot `recent_history` so we never miss a concurrently drained marker.
+                    let peek_history = if !drain
+                        && start_cursor.is_none()
+                        && (raw.is_empty() || guard.base_offset > scan_cursor)
+                    {
+                        Some(guard.wait_history_window())
+                    } else {
+                        None
+                    };
                     last_gen = Some(snap_gen);
-                    if !raw.is_empty() {
+                    let has_peek_history = peek_history.as_ref().is_some_and(|(h, _)| !h.is_empty());
+                    if !raw.is_empty() || has_peek_history {
                         drop(guard);
                         if let Some(hook) = after_snapshot_hook {
                             hook();
                         }
-                        let raw_split = start_cursor.map(|fixed_start| {
-                            if fixed_start <= window_start_offset {
-                                0
+                        let mut is_hit = false;
+                        if !raw.is_empty() {
+                            let raw_split = start_cursor.map(|fixed_start| {
+                                if fixed_start <= window_start_offset {
+                                    0
+                                } else {
+                                    (fixed_start - window_start_offset).min(raw.len() as u64)
+                                        as usize
+                                }
+                            });
+                            let pref = crate::encoding::fallback_preference_from_env_map(None);
+                            let (decoded, decoded_split) =
+                                decode_window_with_boundary(raw, raw_split, pref);
+                            let (cleaned, cleaned_split) = match decoded_split {
+                                Some(split) => {
+                                    let (c, s) =
+                                        output::strip_ansi_only_with_offset(&decoded, split);
+                                    (c, Some(s))
+                                }
+                                None => (output::strip_ansi_only(&decoded), None),
+                            };
+                            let mut first = true;
+                            let can_probe = || {
+                                !is_cancelled(cancel)
+                                    && (std::mem::take(&mut first) || Instant::now() < deadline)
+                            };
+                            is_hit = if prev_byte == b'\n' {
+                                regex_matches_with_min_pos(
+                                    matcher,
+                                    cleaned.as_bytes(),
+                                    0,
+                                    cleaned_split,
+                                    can_probe,
+                                )
                             } else {
-                                (fixed_start - window_start_offset).min(raw.len() as u64) as usize
+                                let mut guarded = Vec::with_capacity(cleaned.len() + 1);
+                                guarded.push(prev_byte);
+                                guarded.extend_from_slice(cleaned.as_bytes());
+                                regex_matches_with_min_pos(
+                                    matcher,
+                                    &guarded,
+                                    1,
+                                    cleaned_split.map(|s| s + 1),
+                                    can_probe,
+                                )
+                            };
+                        }
+                        if !is_hit {
+                            if let Some((hist, hist_prev_byte)) = peek_history {
+                                if !hist.is_empty() {
+                                    let cleaned_hist = output::strip_ansi_only(&hist);
+                                    is_hit = matches_with_prev_byte(
+                                        matcher,
+                                        &cleaned_hist,
+                                        hist_prev_byte,
+                                    );
+                                }
                             }
-                        });
-                        let pref = crate::encoding::fallback_preference_from_env_map(None);
-                        let (decoded, decoded_split) =
-                            decode_window_with_boundary(raw, raw_split, pref);
-                        let (cleaned, cleaned_split) = match decoded_split {
-                            Some(split) => {
-                                let (c, s) = output::strip_ansi_only_with_offset(&decoded, split);
-                                (c, Some(s))
-                            }
-                            None => (output::strip_ansi_only(&decoded), None),
-                        };
-                        let mut first = true;
-                        let can_probe = || {
-                            !is_cancelled(cancel)
-                                && (std::mem::take(&mut first) || Instant::now() < deadline)
-                        };
-                        let is_hit = if prev_byte == b'\n' {
-                            regex_matches_with_min_pos(
-                                matcher,
-                                cleaned.as_bytes(),
-                                0,
-                                cleaned_split,
-                                can_probe,
-                            )
-                        } else {
-                            let mut guarded = Vec::with_capacity(cleaned.len() + 1);
-                            guarded.push(prev_byte);
-                            guarded.extend_from_slice(cleaned.as_bytes());
-                            regex_matches_with_min_pos(
-                                matcher,
-                                &guarded,
-                                1,
-                                cleaned_split.map(|s| s + 1),
-                                can_probe,
-                            )
-                        };
+                        }
                         if is_hit {
                             guard = lock_unpoisoned(lock);
                             if guard.is_closing() {
@@ -3645,5 +3680,172 @@ mod tests {
         assert!(stale_reply.contains("wait_for timed out"), "got: {stale_reply}");
 
         let _ = mgr.kill(&id);
+    }
+
+    #[test]
+    fn session_peek_wait_for_rescues_marker_after_concurrent_drain() {
+        let sh = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        let sh_peek = sh.clone();
+        let peeker = thread::spawn(move || {
+            let spec = parse_wait_for("CONCURRENT_DRAIN_HIT").unwrap();
+            wait_for_session_condition_ex(&sh_peek, &spec, 2_000, None, None, false)
+        });
+        thread::sleep(Duration::from_millis(40));
+        {
+            let mut st = lock_unpoisoned(&sh.0);
+            st.push_bytes(b"CONCURRENT_DRAIN_HIT\n");
+            let drained = st.drain_string();
+            assert!(drained.contains("CONCURRENT_DRAIN_HIT"));
+            assert!(st.buf.is_empty());
+            sh.1.notify_all();
+        }
+        let (out, _, _, matched) = peeker.join().unwrap();
+        assert!(matched, "peek(wait_for) must rescue marker even after concurrent drain");
+        assert!(out.contains("CONCURRENT_DRAIN_HIT"), "got: {out:?}");
+    }
+
+    #[test]
+    fn session_fifo_strict_order_and_close_reason_wakeups() {
+        // 1. Strict FIFO ordering across two queued consumers behind a holder.
+        let sh = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        let ConsumerAcquire::Acquired(holder) =
+            acquire_consumer_turn(&sh, Instant::now() + Duration::from_secs(2), None)
+        else {
+            panic!("holder must acquire initial turn");
+        };
+        let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+
+        let spawn_waiter = |label: &'static str,
+                            sh: Arc<(Mutex<SessionOutputState>, Condvar)>,
+                            order: Arc<Mutex<Vec<&'static str>>>| {
+            thread::spawn(move || {
+                let ConsumerAcquire::Acquired(guard) =
+                    acquire_consumer_turn(&sh, Instant::now() + Duration::from_secs(2), None)
+                else {
+                    panic!("queued waiter {label} must acquire turn");
+                };
+                lock_unpoisoned(&order).push(label);
+                drop(guard);
+            })
+        };
+        let wait_queue_len = |want: usize| {
+            let dl = Instant::now() + Duration::from_secs(2);
+            while lock_unpoisoned(&sh.0).consumer_queue.len() < want {
+                assert!(Instant::now() < dl, "timed out waiting for queue len {want}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        let t_a = spawn_waiter("A", sh.clone(), order.clone());
+        wait_queue_len(2);
+        let t_b = spawn_waiter("B", sh.clone(), order.clone());
+        wait_queue_len(3);
+        drop(holder);
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        assert_eq!(*lock_unpoisoned(&order), vec!["A", "B"]);
+
+        // 2. CloseReason::Killed and CloseReason::Reaped wake queued consumers with expected messages.
+        for (reason, expected_substr) in [
+            (CloseReason::Killed, "was killed"),
+            (CloseReason::Reaped, "exited and was reaped"),
+        ] {
+            let sh_c = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+            let ConsumerAcquire::Acquired(_hold) =
+                acquire_consumer_turn(&sh_c, Instant::now() + Duration::from_secs(2), None)
+            else {
+                panic!("holder must acquire turn");
+            };
+            let sh_w = sh_c.clone();
+            let waiter = thread::spawn(move || {
+                match acquire_consumer_turn(&sh_w, Instant::now() + Duration::from_secs(2), None) {
+                    ConsumerAcquire::Closing(r) => r.error_message("s9"),
+                    ConsumerAcquire::Acquired(_) => panic!("expected Closing, got Acquired"),
+                    ConsumerAcquire::TimedOut { .. } => panic!("expected Closing, got TimedOut"),
+                    ConsumerAcquire::Cancelled => panic!("expected Closing, got Cancelled"),
+                }
+            });
+            let dl = Instant::now() + Duration::from_secs(2);
+            while lock_unpoisoned(&sh_c.0).consumer_queue.len() < 2 {
+                assert!(Instant::now() < dl);
+                thread::sleep(Duration::from_millis(5));
+            }
+            {
+                let mut st = lock_unpoisoned(&sh_c.0);
+                st.close_reason = reason;
+                sh_c.1.notify_all();
+            }
+            let err = waiter.join().unwrap();
+            assert!(
+                err.contains(expected_substr),
+                "expected `{expected_substr}` in `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn wait_for_post_deadline_streaming_guard_terminates() {
+        let sh = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        lock_unpoisoned(&sh.0).push_bytes(b"NOISE_0\n");
+        let sh_hook = sh.clone();
+        let hook = move || {
+            thread::sleep(Duration::from_millis(40));
+            let mut st = lock_unpoisoned(&sh_hook.0);
+            st.push_bytes(b"MORE_NOISE\n");
+            sh_hook.1.notify_all();
+        };
+        let spec = parse_wait_for("NEVER_ARRIVES").unwrap();
+        let t0 = Instant::now();
+        let outcome = wait_for_session_condition_inner(
+            &sh,
+            &spec,
+            t0 + Duration::from_millis(25),
+            None,
+            None,
+            true,
+            Some(&hook),
+        );
+        match outcome {
+            WaitOutcome::Done { matched, .. } => assert!(!matched),
+            other => panic!("expected WaitOutcome::Done(matched=false), got {other:?}"),
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "post-deadline streaming guard must exit promptly instead of looping"
+        );
+    }
+
+    #[test]
+    fn decode_window_with_boundary_utf16_le_and_be() {
+        use crate::encoding::FallbackPreference::Explicit;
+        let encode_u16 = |s: &str, le: bool, bom: bool| -> Vec<u8> {
+            let mut out = Vec::new();
+            if bom {
+                out.extend_from_slice(if le { &[0xFF, 0xFE] } else { &[0xFE, 0xFF] });
+            }
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            out
+        };
+        let WaitForSpec::Regex(stale_re) = parse_wait_for("STALE").unwrap() else {
+            unreachable!()
+        };
+        let WaitForSpec::Regex(fresh_re) = parse_wait_for("FRESH").unwrap() else {
+            unreachable!()
+        };
+        for (le, bom, enc) in [
+            (true, true, encoding_rs::UTF_16LE),
+            (true, false, encoding_rs::UTF_16LE),
+            (false, true, encoding_rs::UTF_16BE),
+        ] {
+            let mut raw = encode_u16("éSTALE\n", le, bom);
+            let split = raw.len();
+            raw.extend_from_slice(&encode_u16("FRESH\n", le, false));
+            let (text, boundary) = decode_window_with_boundary(raw, Some(split), Explicit(enc));
+            assert_eq!(boundary, Some("éSTALE\n".len()), "text={text:?}");
+            assert!(!regex_matches_with_min_pos(&stale_re, text.as_bytes(), 0, boundary, || true));
+            assert!(regex_matches_with_min_pos(&fresh_re, text.as_bytes(), 0, boundary, || true));
+        }
     }
 }

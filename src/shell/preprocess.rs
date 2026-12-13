@@ -165,7 +165,8 @@ fn unquote_simple_word(token: &str) -> String {
 }
 
 fn is_grep_value_short_flag(is_rg: bool, ch: char) -> bool {
-    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') || (is_rg && ch == 'E')
+    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd')
+        || (is_rg && matches!(ch, 'E' | 'r' | 'j' | 'M'))
 }
 
 fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewritePolicy {
@@ -309,18 +310,17 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             if *env_wrapper && (word == "-i" || word == "--ignore-environment" || word == "-") {
                 return;
             }
-            let base = word
+            let base_raw = word
                 .rsplit(['/', '\\'])
                 .next()
                 .unwrap_or(&word)
-                .strip_suffix(".exe")
-                .unwrap_or(word.rsplit(['/', '\\']).next().unwrap_or(&word))
                 .to_ascii_lowercase();
+            let base = base_raw.strip_suffix(".exe").unwrap_or(&base_raw);
             if base == "env" {
                 *env_wrapper = true;
                 return;
             }
-            state.role = match base.as_str() {
+            state.role = match base {
                 "sed" => CmdRole::Sed {
                     need_script: true,
                     next_arg: SedNextArg::None,
@@ -498,8 +498,9 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_pat = false;
                 } else if matches!(
                     word.as_str(),
-                    "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
-                        | "--before-context" | "--context" | "--max-count" | "--max-depth"
+                    "--glob" | "--iglob" | "--type" | "--type-not" | "--encoding" | "--enc"
+                        | "--after-context" | "--before-context" | "--context" | "--max-count"
+                        | "--max-depth" | "--color" | "--replace" | "--threads" | "--max-columns"
                 ) {
                     *next_arg = GrepNextArg::OtherArg;
                 }
@@ -700,7 +701,13 @@ pub fn preprocess_command(cmd: &str) -> String {
         // Inside a word token: check if a shell operator ends the word
         if is_shell_op_byte(b) {
             if let Some(ws) = word_start.take() {
-                advance_lex_state(&mut state, &cmd[ws..i]);
+                let token = &cmd[ws..i];
+                let is_io_number = matches!(b, b'>' | b'<')
+                    && !token.is_empty()
+                    && token.bytes().all(|ch| ch.is_ascii_digit());
+                if !is_io_number {
+                    advance_lex_state(&mut state, token);
+                }
             }
             path_policy = PathRewritePolicy::Normal;
             continue;
