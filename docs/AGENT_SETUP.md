@@ -23,7 +23,7 @@ Restart your client (or reload MCP servers), then run `wyldsh doctor`.
 
 - **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on` in `%USERPROFILE%\.gemini\config\rules\wyldsh.md` + `/wyldsh` skill in `%USERPROFILE%\.gemini\config\skills\wyldsh\SKILL.md`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, and Strata (`data/agent/home/AGENTS.md`), plus `PreToolUse` hooks/guards calling `wyldsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `wyldsh` MCP is detected and configured for that host, and hooks fail open (`ask` / `{}`) if `wyldsh` MCP is unconfigured, on missing binary, daemons, `WYLDSH_DISABLE_HOOK=1` (or legacy `FASTSH_DISABLE_HOOK=1`), or commands containing `# allow-shell`.
 - **Explicit self-update:** Run `wyldsh update --check` to check for a newer GitHub release or `wyldsh update` to download, verify against `SHA256SUMS.txt`, and swap in place (never runs automatically; refuses dev/Scoop/winget-managed paths).
-- **Clean uninstall:** Removes `wyldsh` MCP entries, installed rules, `wyldsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\wyldsh.lnk`):
+- **Clean uninstall:** Removes `wyldsh` MCP entries, installed rules and skills (including legacy `%USERPROFILE%\.gemini\antigravity\global_workflows\wyldsh.md`), `wyldsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\wyldsh.lnk`):
   ```powershell
   wyldsh uninstall
   Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\wyldsh"
@@ -40,10 +40,10 @@ Paste into rules/instructions for Antigravity, Cursor, Windsurf, Codex CLI, Clau
 
 - Default to `wyldsh` MCP (`run`, `run_batch`, `session`) over raw terminal spawns for searches, file counts, log/JSON inspection, multi-step checks, warm PowerShell cmdlets, and web docs.
 - Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"], reserve_output_bytes: 1200}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
-- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
+- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq` (`--jsonc`, `--schema`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`.
 - PowerShell cmdlets (`Get-*`, `Invoke-*`, `$env:`, or explicit `ps:`) run through the warm PowerShell 5.1 worker pool (~20-30 ms warm).
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read` (`peek`, `tail_lines`, `max_output_bytes`), `write`, `list`, `kill`.
+- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read` (`peek`, `tail_lines`, `max_output_bytes`, `match`, `exclude`), `write` (FIFO consumer queue; `write(wait_for)` excludes complete pre-write markers), `restart`, `list`, `kill`.
 - Subset POSIX parser (no `if`/`for`/`while`/`case` loops or shell functions; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. If `wyldsh` returns `shell parse error` or `unsupported flag`, fall back to the native shell or bypass a specific built-in with `WYLDSH_NO_BUILTIN=<tool>`.
 ```
 
@@ -223,7 +223,7 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `WYLDSH_LOCALES_DIR` | Override custom `wyldsh ui` JSON locale pack directory (default `%LOCALAPPDATA%\wyldsh\locales`) | `C:\path\to\locales` |
 | `WYLDSH_NO_DOUBLE_CLICK_UI` | Disable 0-arg Explorer double-click `wyldsh ui` launch (`1`/`true`/`yes`/`on`) | `1` |
 | `WYLDSH_DISABLE_HOOK` | Bypass `wyldsh hook` / guard enforcement (any value except `0`/`false`/`no`/`off`; or use `# allow-shell`) | `1` |
-| `WYLDSH_SSRF_ALLOW_CIDRS` | Comma-separated IPv4/IPv6 CIDRs explicitly permitted on direct `fetch` (never bypasses `Strict` cross-origin redirects or `websearch --fetch`) | `10.20.0.0/16` |
+| `WYLDSH_SSRF_ALLOW_CIDRS` | Comma-separated IPv4/IPv6 CIDRs explicitly permitted on direct `fetch`/`http`/`tls` (never bypasses `Strict` cross-origin redirects or `websearch --fetch`) | `10.20.0.0/16` |
 | `WYLDSH_PS_EXE` | Override the PowerShell executable used by the warm PowerShell worker pool | `C:\Program Files\PowerShell\7\pwsh.exe` |
 | `WYLDSH_REDACT_SECRETS` | Enable pre-spill/pre-cache secret redaction (`1`/`true`/`yes`) for tokens, JWTs, API keys, and URI credentials | `1` |
 | `WYLDSH_SAFE_RM` | Enable soft-delete trash mode for built-in `rm` (`1`/`true`/`yes`; bypass with `rm --permanent`) | `1` |

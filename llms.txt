@@ -27,7 +27,7 @@
 
 - `run(cmd, cwd?, timeout_ms?, compact?, max_output_bytes?)`: Single command (`compact: auto` for build logs; `8,800 B` Antigravity / `16,384 B` Claude/Codex/Cursor; spills to `%TEMP%\wyldsh-out-*.txt`)
 - `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
-- `session(action: start|read|write|restart|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?, peek?, tail_lines?, max_output_bytes?, match?, exclude?)`: Persistent servers/REPLs with 64 KB ring history
+- `session(action: start|read|write|restart|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?, peek?, tail_lines?, max_output_bytes?, match?, exclude?)`: Persistent servers/REPLs with FIFO consumer queue, `write(wait_for)` pre-write marker exclusion, and 64 KB ring history
 
 ## Built-Ins & Env Vars
 
@@ -42,7 +42,9 @@
 - `build.rs` + `assets/wyldsh.ico`: Win32 `.res` icon, manifest, and version-info embedding
 - `src/main.rs`: CLI, dual `WYLDSH_*`/`FASTSH_*` env helpers, `rmcp` server (`_meta.anthropic/alwaysLoad`, `2026-07-28` `clientInfo`)
 - `src/ps_worker.rs`: Warm PowerShell 5.1 pool, cmdlet routing, env isolation, `CancelHandle` abort, `16 MiB` capture cap
-- `src/shell/`, `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs`: POSIX runtime, `--root` fence, headless `ssh` guard, built-ins, `iconv`/`sed -i` transcoding, native Windows CNG hashes
-- `src/runner_win.rs`, `src/workspace_cache.rs`, `src/session.rs`: Isolated `CreateProcessW`, 150 ms pipe close, direct `.cmd` shims, live Registry `PATH` refresh & propagation, 64 MB cache, 64 KB session ring history, `doctor`
+- `src/shell/`, `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs`: POSIX runtime, `--root` fence, regex/script path-rewrite suppression, headless `ssh`/`git`/`gh`/`pip`/`uv` guards, safe `rm --trash`, built-ins, `iconv`/`sed -i` transcoding, native Windows CNG hashes
+- `src/net_ops.rs`, `src/sys_ops.rs`: `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, and `@mem:<name>` slots/redirects
+- `src/data_ops.rs`, `src/doc_ops.rs`, `src/sqlite_ops.rs`, `src/ops_extra.rs`: Pure-Rust `yq`/`tomlq`/`jsoncq`/`csv`/`--schema`, `arc`, `doc2md`, read-only `sqlite` (+ `-wal`), `memo`, `jsonl`, `with-lock`
+- `src/runner_win.rs`, `src/workspace_cache.rs`, `src/session.rs`: Isolated `CreateProcessW`, 150 ms pipe close, direct `.cmd` shims, live Registry `PATH` refresh & propagation, 64 MB cache, FIFO session consumers + 64 KB ring history + pre-write `wait_for` exclusion, `doctor`
 - `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs`: HTTPS `fetch` (proxy/WinINET + SSRF guard + `strict_verified` sidecars), `websearch`, `smart_digest`, `\r` collapse + `[middle diagnostics]`, SHA-256-verified self-updater
 - `src/atomic_fs.rs`, `src/agents.rs`, `src/install.rs`, `src/metrics.rs`, `src/ui.rs`, `src/ui.html`: Atomic file writes, 22-agent registry, span-preserving JSONC installer/hooks/shortcut, metrics ledger, loopback UI

@@ -942,7 +942,7 @@ not-json-line
             OsString::from(&cache_dir),
         );
         let ctx = ExecCtx {
-            root: Some(tmp.clone()),
+            root: Some(crate::shell::canonicalize_clean(&tmp).unwrap()),
             stats: Arc::new(ExecStats::default()),
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
