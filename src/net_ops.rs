@@ -465,7 +465,10 @@ fn open_tcp_via_optional_proxy(
         HopRoute::Proxy(proxy_uri) => {
             let pu = reqwest::Url::parse(proxy_uri)
                 .map_err(|e| format!("invalid proxy URI '{proxy_uri}': {e}"))?;
-            let phost = pu.host_str().ok_or("proxy URI missing host")?;
+            let phost = pu
+                .host_str()
+                .ok_or("proxy URI missing host")?
+                .trim_matches(['[', ']']);
             let pport = pu.port_or_known_default().ok_or("proxy URI missing port")?;
             let addr: SocketAddr = (phost, pport)
                 .to_socket_addrs()
@@ -885,5 +888,32 @@ mod tests {
             out.contains("127.0.0.1") || out.contains("::1"),
             "unexpected dns output: {out}"
         );
+    }
+
+    #[tokio::test]
+    async fn tls_validate_and_route_url_pins_direct_ipv4_and_ipv6_literals() {
+        let mut env = HashMap::new();
+        env.insert(OsString::from("NO_PROXY"), OsString::from("127.0.0.1,::1,localhost"));
+        let (r4, addrs4) = web::validate_and_route_url(
+            "https://127.0.0.1:8443/",
+            SsrfPolicy::LoopbackOnly,
+            Some(&env),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r4, HopRoute::Direct));
+        assert_eq!(addrs4.len(), 1);
+        assert_eq!(addrs4[0].to_string(), "127.0.0.1:8443");
+
+        let (r6, addrs6) = web::validate_and_route_url(
+            "https://[::1]:8443/",
+            SsrfPolicy::LoopbackOnly,
+            Some(&env),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(r6, HopRoute::Direct));
+        assert_eq!(addrs6.len(), 1);
+        assert_eq!(addrs6[0].to_string(), "[::1]:8443");
     }
 }

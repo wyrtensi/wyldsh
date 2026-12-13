@@ -4769,9 +4769,21 @@ pub(super) enum RewriteEntry {
 #[derive(Clone, Default)]
 pub(super) struct RewriteTable {
     entries: std::sync::Arc<parking_lot::Mutex<Vec<RewriteEntry>>>,
+    allowed_redirects: std::sync::Arc<Vec<PathBuf>>,
 }
 
 impl RewriteTable {
+    pub(super) fn with_allowed_redirects(paths: Vec<PathBuf>) -> Self {
+        Self {
+            entries: std::sync::Arc::new(parking_lot::Mutex::new(Vec::new())),
+            allowed_redirects: std::sync::Arc::new(paths),
+        }
+    }
+
+    pub(super) fn allowed_redirects(&self) -> &[PathBuf] {
+        &self.allowed_redirects
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.entries.lock().is_empty()
     }

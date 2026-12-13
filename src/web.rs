@@ -1640,11 +1640,22 @@ pub(crate) async fn validate_and_route_url(
 ) -> Result<(HopRoute, Vec<std::net::SocketAddr>), String> {
     let proxy_cfg = resolve_proxy_config(env);
     let (parsed, route_opt) = validate_hop_sync(url_str, policy, &proxy_cfg)?;
-    if let Some(route) = route_opt {
-        return Ok((route, Vec::new()));
-    }
     let host_str = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(443);
+    if let Some(route) = route_opt {
+        let pinned = match &route {
+            HopRoute::Proxy(_) => Vec::new(),
+            HopRoute::Direct => {
+                let raw_ip = host_str.trim_matches(['[', ']']);
+                if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
+                    vec![std::net::SocketAddr::new(ip, port)]
+                } else {
+                    Vec::new()
+                }
+            }
+        };
+        return Ok((route, pinned));
+    }
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
         .await
         .map_err(|e| format!("[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]"))?

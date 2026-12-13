@@ -1316,4 +1316,32 @@ mod tests {
         assert!(mem_rm(&slot));
         assert!(mem_get(&slot).is_none());
     }
+
+    #[tokio::test]
+    async fn mem_multi_redirects_work_under_root_fence() {
+        let root = std::env::temp_dir().join(format!("wyldsh_mem_root_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let in_slot = format!("in_{}", std::process::id());
+        let out_slot = format!("out_{}", std::process::id());
+        mem_set(&in_slot, b"multi-redir-ok\n".to_vec()).unwrap();
+
+        let cmd = format!("cat < @mem:{in_slot} > @mem:{out_slot}");
+        let res = crate::shell::run_command_with_root(
+            &cmd,
+            Some(root.to_str().unwrap()),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr: {}", res.stderr);
+        assert_eq!(
+            String::from_utf8_lossy(&mem_get(&out_slot).unwrap()),
+            "multi-redir-ok\n"
+        );
+        let _ = mem_rm(&in_slot);
+        let _ = mem_rm(&out_slot);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

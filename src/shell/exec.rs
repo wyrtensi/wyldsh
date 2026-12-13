@@ -2609,11 +2609,17 @@ async fn open_input_redirect_async(
     cwd: PathBuf,
     raw_path: String,
     root: Option<PathBuf>,
+    allowed_redirects: Vec<PathBuf>,
 ) -> Result<ShellPipeReader, String> {
     tokio::task::spawn_blocking(move || {
         let resolved = resolve_arg_path(&cwd, &raw_path);
-        if let Some(ref r) = root {
-            check_path_within_root_access(r, &resolved, PathAccess::Read)?;
+        let is_allowed = allowed_redirects
+            .iter()
+            .any(|allowed| crate::shell::paths_equal_ci(&resolved, allowed));
+        if !is_allowed {
+            if let Some(ref r) = root {
+                check_path_within_root_access(r, &resolved, PathAccess::Read)?;
+            }
         }
         File::open(&resolved).map(ShellPipeReader::from_std).map_err(|err| {
             format!("error opening file for redirect ({}). {err:#}", resolved.display())
@@ -2628,6 +2634,7 @@ async fn open_output_redirect_async(
     raw_path: String,
     is_append: bool,
     root: Option<PathBuf>,
+    allowed_redirects: Vec<PathBuf>,
 ) -> Result<(ShellPipeWriter, Option<PathBuf>), String> {
     if raw_path == "/dev/null" || raw_path.eq_ignore_ascii_case("NUL") {
         return Ok((ShellPipeWriter::null(), None));
@@ -2646,8 +2653,13 @@ async fn open_output_redirect_async(
         };
         validate_safe_write_path_components(&resolved, false)
             .map_err(|e| format!("redirect: {raw_path}: {e}"))?;
-        if let Some(ref r) = root {
-            check_path_within_root_access(r, &resolved, PathAccess::Write)?;
+        let is_allowed = allowed_redirects
+            .iter()
+            .any(|allowed| crate::shell::paths_equal_ci(&resolved, allowed));
+        if !is_allowed {
+            if let Some(ref r) = root {
+                check_path_within_root_access(r, &resolved, PathAccess::Write)?;
+            }
         }
         workspace_cache::global().invalidate_file_mutation(&resolved, true);
         let f = std::fs::OpenOptions::new()
@@ -2844,6 +2856,7 @@ async fn apply_redirect_specs_async(
                             eval_state.cwd().clone(),
                             raw_path,
                             ctx.root.clone(),
+                            table.allowed_redirects().to_vec(),
                         )
                         .await?;
                     }
@@ -2853,6 +2866,7 @@ async fn apply_redirect_specs_async(
                             raw_path,
                             append,
                             ctx.root.clone(),
+                            table.allowed_redirects().to_vec(),
                         )
                         .await?;
                         if let Some(p) = path_opt {
@@ -5960,7 +5974,7 @@ async fn run_command_with_root_env_and_files_cancel_core(
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command(cmd);
-    let rewrite_table = RewriteTable::default();
+    let rewrite_table = RewriteTable::with_allowed_redirects(allowed_redirects.clone());
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
     let param_cmd =

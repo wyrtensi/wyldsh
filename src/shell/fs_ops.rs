@@ -2252,6 +2252,9 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 
     if trash_list {
         let trash_dir = safe_rm_trash_dir(ctx.root.as_deref());
+        if let Err(msg) = verify_safe_trash_dir(&trash_dir, ctx.root.as_deref()) {
+            return (1, String::new(), format!("rm --trash-list: {msg}\n"));
+        }
         let entries = load_trash_manifest(&trash_dir);
         if entries.is_empty() {
             return (0, "trash is empty\n".to_string(), String::new());
