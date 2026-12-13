@@ -1282,10 +1282,20 @@ mod tests {
         );
     }
 
+    static PS_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+    async fn lock_ps_tests() -> tokio::sync::MutexGuard<'static, ()> {
+        PS_TEST_LOCK
+            .get_or_init(|| tokio::sync::Mutex::new(()))
+            .lock()
+            .await
+    }
+
     #[tokio::test]
     async fn warm_powershell_pool_executes_and_reuses_worker() {
+        let _guard = lock_ps_tests().await;
         let cwd = std::env::current_dir().unwrap();
-        let out1 = run_powershell("Write-Output 'hello-ps'", &cwd, None, Some(15_000), Instant::now())
+        let out1 = run_powershell("Write-Output 'hello-ps'", &cwd, None, Some(30_000), Instant::now())
             .await
             .unwrap();
         assert_eq!(out1.exit_code, 0);
@@ -1308,11 +1318,12 @@ mod tests {
 
     #[tokio::test]
     async fn warm_powershell_captures_errors_exit_codes_and_env() {
+        let _guard = lock_ps_tests().await;
         let cwd = std::env::current_dir().unwrap();
 
         let mut env = HashMap::new();
         env.insert(OsString::from("WYLDSH_TEST_VAR"), OsString::from("value_42"));
-        let out_env = run_powershell("$env:WYLDSH_TEST_VAR", &cwd, Some(&env), Some(15_000), Instant::now())
+        let out_env = run_powershell("$env:WYLDSH_TEST_VAR", &cwd, Some(&env), Some(30_000), Instant::now())
             .await
             .unwrap();
         assert_eq!(out_env.exit_code, 0);
@@ -1341,6 +1352,7 @@ mod tests {
 
     #[tokio::test]
     async fn warm_powershell_enforces_timeout_and_recovers() {
+        let _guard = lock_ps_tests().await;
         let cwd = std::env::current_dir().unwrap();
         let out_to = run_powershell("Start-Sleep -Seconds 10", &cwd, None, Some(400), Instant::now())
             .await
@@ -1349,7 +1361,7 @@ mod tests {
         assert_eq!(out_to.exit_code, 124);
 
         // Pool recovers cleanly after a timed-out worker is killed.
-        let out_ok = run_powershell("Write-Output 'recovered'", &cwd, None, Some(15_000), Instant::now())
+        let out_ok = run_powershell("Write-Output 'recovered'", &cwd, None, Some(30_000), Instant::now())
             .await
             .unwrap();
         assert_eq!(out_ok.exit_code, 0);
@@ -1358,6 +1370,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_run_and_batch_mix_posix_and_powershell() {
+        let _guard = lock_ps_tests().await;
         let cwd = std::env::current_dir().unwrap();
         let cwd_str = cwd.to_string_lossy().into_owned();
 
@@ -1365,7 +1378,7 @@ mod tests {
         let missing = crate::shell::run_command(
             "Get-Item 'definitely_nonexistent_wyldsh_test_file_xyz'",
             Some(&cwd_str),
-            Some(15_000),
+            Some(30_000),
         )
         .await
         .unwrap();
@@ -1416,11 +1429,12 @@ mod tests {
 
     #[tokio::test]
     async fn warm_powershell_releases_cwd_lock_isolates_script_env_and_preserves_long_lines() {
+        let _guard = lock_ps_tests().await;
         // 1. Directory lock must be released after command completes.
         let temp_dir = std::env::temp_dir().join(format!("wyldsh_ps_cwd_lock_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         std::fs::create_dir_all(&temp_dir).unwrap();
-        let out_dir = run_powershell("Get-Location | Select-Object -ExpandProperty Path", &temp_dir, None, Some(15_000), Instant::now())
+        let out_dir = run_powershell("Get-Location | Select-Object -ExpandProperty Path", &temp_dir, None, Some(30_000), Instant::now())
             .await
             .unwrap();
         assert_eq!(out_dir.exit_code, 0);
@@ -1469,11 +1483,12 @@ mod tests {
 
     #[tokio::test]
     async fn warm_powershell_streams_before_timeout_cleans_globals_and_reaps_orphans() {
+        let _guard = lock_ps_tests().await;
         let cwd = std::env::current_dir().unwrap();
 
         // Warm up the pool first so heavy parallel test CPU contention does not
         // consume the 1.5s timeout budget on cold PowerShell startup.
-        let _ = run_powershell("Write-Output 'warmup'", &cwd, None, Some(15_000), Instant::now())
+        let _ = run_powershell("Write-Output 'warmup'", &cwd, None, Some(30_000), Instant::now())
             .await
             .unwrap();
 
@@ -1579,6 +1594,7 @@ mod tests {
 
     #[tokio::test]
     async fn powershell_cancel_handle_aborts_inflight_command() {
+        let _guard = lock_ps_tests().await;
         let cancel = crate::shell::CancelHandle::new();
         let cancel_bg = cancel.clone();
         tokio::spawn(async move {
@@ -1603,14 +1619,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ps_worker_caps_captured_stdout_to_pipe_limit_and_stays_alive() {
+    #[tokio::test]
+    async fn ps_worker_caps_captured_stdout_to_pipe_limit_and_stays_alive() {
+        let _guard = lock_ps_tests().await;
         let mut worker = PsWorker::spawn().expect("spawn ps worker");
         let cwd = std::env::temp_dir();
         // Emit ~18 MiB (> runner_win::MAX_PIPE_CAPTURE_BYTES = 16 MiB) quickly via Console::Out.
         let big_script = "$s = 'x' * 65536; for ($i = 0; $i -lt 288; $i++) { [Console]::Out.WriteLine($s) }";
         let (code, stdout, stderr, timed_out, _) = worker
-            .run(big_script, &cwd, None, Some(20_000), None)
+            .run(big_script, &cwd, None, Some(30_000), None)
             .expect("big ps run");
         assert_eq!(code, 0, "expected exit 0, stderr={stderr}");
         assert!(!timed_out, "big ps run timed out");
