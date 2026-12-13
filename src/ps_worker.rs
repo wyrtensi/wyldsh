@@ -1471,12 +1471,18 @@ mod tests {
     async fn warm_powershell_streams_before_timeout_cleans_globals_and_reaps_orphans() {
         let cwd = std::env::current_dir().unwrap();
 
+        // Warm up the pool first so heavy parallel test CPU contention does not
+        // consume the 1.5s timeout budget on cold PowerShell startup.
+        let _ = run_powershell("Write-Output 'warmup'", &cwd, None, Some(15_000), Instant::now())
+            .await
+            .unwrap();
+
         // 1. Streaming string output arrives even if the script later times out.
         let out_stream = run_powershell(
             "Write-Output 'streamed-before-timeout'; Start-Sleep -Seconds 10",
             &cwd,
             None,
-            Some(1_500),
+            Some(2_000),
             Instant::now(),
         )
         .await

@@ -207,6 +207,9 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `WYLDSH_DISABLE_HOOK` | Bypass `wyldsh hook` / guard enforcement (any value except `0`/`false`/`no`/`off`; or use `# allow-shell`) | `1` |
 | `WYLDSH_SSRF_ALLOW_CIDRS` | Comma-separated IPv4/IPv6 CIDRs explicitly permitted on direct `fetch` (never bypasses `Strict` cross-origin redirects or `websearch --fetch`) | `10.20.0.0/16` |
 | `WYLDSH_PS_EXE` | Override the PowerShell executable used by the warm PowerShell worker pool | `C:\Program Files\PowerShell\7\pwsh.exe` |
+| `WYLDSH_REDACT_SECRETS` | Enable pre-spill/pre-cache secret redaction (`1`/`true`/`yes`) for tokens, JWTs, API keys, and URI credentials | `1` |
+| `WYLDSH_SAFE_RM` | Enable soft-delete trash mode for built-in `rm` (`1`/`true`/`yes`; bypass with `rm --permanent`) | `1` |
+| `WYLDSH_MEMO_DIR` | Override `memo` command cache directory (default `%LOCALAPPDATA%\wyldsh\cache\memo`) | `C:\temp\memo` |
 | `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `OPENCLAW_*`, `MINIMAX_*`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `CODEBUDDY_CONFIG_DIR`, `QODER_CONFIG_DIR`, `STRATA_HOME` | Override per-client config directories (supports `~`) | `~/.codex` |
 | `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` / `KEENABLE_API_KEY` | Enable `websearch` (first configured wins, in that order; Keenable is last) | `your-api-key` |
 | `KEENABLE_KEYLESS` | Explicit opt-in (`1`/`true`) for Keenable's keyless `/v1/search/public` when no key above is set | `1` |
