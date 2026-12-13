@@ -16,6 +16,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 deno_task_shell = "0.33"
 encoding_rs = "0.8"
+flate2 = "1.1"
 futures = "0.3"
 glob = "0.3"
 grep-matcher = "0.1"
@@ -24,6 +25,7 @@ grep-searcher = "0.1"
 htmd = "0.7"
 ignore = "0.4"
 memchr = "2.8"
+native-tls = "0.2"
 parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "gzip", "brotli", "deflate", "json", "query", "stream", "system-proxy"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io"] }
@@ -34,11 +36,17 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 which = "8"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_NetworkManagement_Dns",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Memory",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_Threading",

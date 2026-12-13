@@ -896,19 +896,41 @@ fn write_cli_run_output(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> std::io::Result<()> {
+    let redact = output::redaction_enabled();
     if !stdout_is_tty {
         if let Some(ref raw) = out.raw_stdout_bytes {
-            stdout.write_all(raw)?;
+            let is_binary = raw.iter().take(8192).any(|&b| b == 0);
+            if redact && !is_binary {
+                if let Ok(s) = std::str::from_utf8(raw) {
+                    stdout.write_all(output::redact_secrets(s).as_bytes())?;
+                } else {
+                    stdout.write_all(raw)?;
+                }
+            } else {
+                stdout.write_all(raw)?;
+            }
         } else if !out.stdout.is_empty() {
-            stdout.write_all(out.stdout.as_bytes())?;
+            if redact {
+                stdout.write_all(output::redact_secrets(&out.stdout).as_bytes())?;
+            } else {
+                stdout.write_all(out.stdout.as_bytes())?;
+            }
         }
     } else if !out.stdout.is_empty() {
-        stdout.write_all(out.stdout.as_bytes())?;
+        if redact {
+            stdout.write_all(output::redact_secrets(&out.stdout).as_bytes())?;
+        } else {
+            stdout.write_all(out.stdout.as_bytes())?;
+        }
     }
     stdout.flush()?;
 
     if !out.stderr.is_empty() {
-        stderr.write_all(out.stderr.as_bytes())?;
+        if redact {
+            stderr.write_all(output::redact_secrets(&out.stderr).as_bytes())?;
+        } else {
+            stderr.write_all(out.stderr.as_bytes())?;
+        }
     }
     if !suppress_footer && stdout_is_tty && stderr_is_tty {
         if !out.stderr.is_empty() && !out.stderr.ends_with('\n') {

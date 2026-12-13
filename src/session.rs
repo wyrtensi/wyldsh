@@ -1056,6 +1056,11 @@ fn tail_last_lines(text: &str, max_lines: usize) -> String {
 }
 
 fn cap_session_body(text: String, max_output_bytes: Option<usize>, overhead: usize) -> String {
+    let text = if output::redaction_enabled() {
+        output::redact_secrets(&text)
+    } else {
+        text
+    };
     let max_bytes = max_output_bytes
         .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES));
     if max_bytes == 0 {

@@ -4335,6 +4335,43 @@ pub(super) fn maybe_inject_ssh_batch_mode(
     Some(out)
 }
 
+pub(super) fn maybe_inject_headless_env(
+    exe: &Path,
+    env: &HashMap<OsString, OsString>,
+    has_stdin: bool,
+) -> Option<HashMap<OsString, OsString>> {
+    if has_stdin {
+        return None;
+    }
+    let stem = exe.file_stem()?.to_str()?.to_ascii_lowercase();
+    let defaults: &[(&str, &str)] = match stem.as_str() {
+        "git" => &[
+            ("GIT_TERMINAL_PROMPT", "0"),
+            ("GCM_INTERACTIVE", "never"),
+            ("GIT_PAGER", "cat"),
+            ("PAGER", "cat"),
+        ],
+        "gh" => &[("GH_PROMPT_DISABLED", "1"), ("PAGER", "cat")],
+        "pip" | "pip3" | "uv" => &[("PIP_NO_INPUT", "1")],
+        _ => return None,
+    };
+    let mut missing: Vec<(&str, &str)> = Vec::new();
+    for &(k, v) in defaults {
+        let exists = env.keys().any(|ek| ek.to_string_lossy().eq_ignore_ascii_case(k));
+        if !exists {
+            missing.push((k, v));
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let mut patched = env.clone();
+    for (k, v) in missing {
+        patched.insert(OsString::from(k), OsString::from(v));
+    }
+    Some(patched)
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4390,11 +4427,13 @@ impl ShellCommand for ExternalWinCommand {
                 }
                 let injected_args = maybe_inject_ssh_batch_mode(&exe, &args, has_stdin);
                 let run_args = injected_args.as_deref().unwrap_or(&args);
+                let injected_env = maybe_inject_headless_env(&exe, &env, has_stdin);
+                let run_env = injected_env.as_ref().unwrap_or(&env);
                 let res = runner_win::run_external(
                     &exe,
                     run_args,
                     &cwd,
-                    &env,
+                    run_env,
                     stdin_opt,
                     deadline,
                     &stats_for_ext.abort_flag,
@@ -4729,11 +4768,13 @@ async fn try_direct_external(
         };
         let injected_args = maybe_inject_ssh_batch_mode(&exe, &os_args, false);
         let run_args = injected_args.as_deref().unwrap_or(&os_args);
+        let injected_env = maybe_inject_headless_env(&exe, proc_env, false);
+        let run_env = injected_env.as_ref().unwrap_or(proc_env);
         let res = runner_win::run_external::<std::io::Empty>(
             &exe,
             run_args,
             &cwd_owned,
-            proc_env,
+            run_env,
             None,
             deadline,
             &stats_for_ext.abort_flag,
@@ -5924,12 +5965,14 @@ pub(crate) fn dispatch_subcommand(
     let has_stdin = stdin_opt.is_some();
     let injected_args = maybe_inject_ssh_batch_mode(&exe, &os_args, has_stdin);
     let run_args = injected_args.as_deref().unwrap_or(&os_args);
+    let injected_env = maybe_inject_headless_env(&exe, env, has_stdin);
+    let run_env = injected_env.as_ref().unwrap_or(env);
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
     let res = runner_win::run_external(
         &exe,
         run_args,
         cwd,
-        env,
+        run_env,
         ext_stdin,
         None,
         &ctx.stats.abort_flag,
@@ -6005,5 +6048,30 @@ mod tests {
 
         let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
         assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
+    }
+
+    #[test]
+    fn maybe_inject_headless_env_sets_defaults_only_when_unset_and_no_stdin() {
+        let mut base = HashMap::new();
+        base.insert(OsString::from("GIT_PAGER"), OsString::from("custom-pager"));
+
+        // With stdin connected -> never injects.
+        assert!(maybe_inject_headless_env(Path::new("git.exe"), &base, true).is_none());
+
+        // Without stdin -> injects missing defaults while preserving explicit GIT_PAGER.
+        let patched = maybe_inject_headless_env(Path::new(r"C:\Program Files\Git\cmd\git.exe"), &base, false)
+            .expect("git headless env");
+        assert_eq!(patched.get(OsStr::new("GIT_TERMINAL_PROMPT")), Some(&OsString::from("0")));
+        assert_eq!(patched.get(OsStr::new("GCM_INTERACTIVE")), Some(&OsString::from("never")));
+        assert_eq!(patched.get(OsStr::new("PAGER")), Some(&OsString::from("cat")));
+        assert_eq!(patched.get(OsStr::new("GIT_PAGER")), Some(&OsString::from("custom-pager")));
+
+        let gh = maybe_inject_headless_env(Path::new("gh.exe"), &HashMap::new(), false)
+            .expect("gh headless env");
+        assert_eq!(gh.get(OsStr::new("GH_PROMPT_DISABLED")), Some(&OsString::from("1")));
+
+        let pip = maybe_inject_headless_env(Path::new("uv.exe"), &HashMap::new(), false)
+            .expect("uv headless env");
+        assert_eq!(pip.get(OsStr::new("PIP_NO_INPUT")), Some(&OsString::from("1")));
     }
 }

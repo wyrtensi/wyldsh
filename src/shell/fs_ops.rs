@@ -1962,7 +1962,204 @@ const RM_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("force", Some('f'), Some("force")),
     FlagSpec::flag("dir", Some('d'), Some("dir")),
+    FlagSpec::flag("trash", None, Some("trash")),
+    FlagSpec::flag("permanent", None, Some("permanent")),
+    FlagSpec::flag("permanent", None, Some("no-trash")),
+    FlagSpec::flag("trash_list", None, Some("trash-list")),
+    FlagSpec::flag("trash_purge", None, Some("trash-purge")),
+    FlagSpec::flag("restore", None, Some("restore")),
 ];
+
+const SAFE_RM_MAX_ITEM_BYTES: u64 = 64 * 1024 * 1024;
+const SAFE_RM_MAX_ENTRIES: usize = 50;
+const SAFE_RM_MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TrashEntry {
+    id: String,
+    original_path: String,
+    trashed_name: String,
+    timestamp_ms: u64,
+    bytes: u64,
+}
+
+fn safe_rm_trash_dir(root: Option<&Path>) -> PathBuf {
+    if let Some(r) = root {
+        return r.join(".wyldsh-trash");
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        if !local.trim().is_empty() {
+            return PathBuf::from(local).join("wyldsh").join("trash");
+        }
+    }
+    std::env::temp_dir().join("wyldsh-trash")
+}
+
+fn load_trash_manifest(trash_dir: &Path) -> Vec<TrashEntry> {
+    let manifest_path = trash_dir.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<TrashEntry>>(&raw).unwrap_or_default()
+}
+
+fn save_trash_manifest(trash_dir: &Path, entries: &[TrashEntry]) -> io::Result<()> {
+    fs::create_dir_all(trash_dir)?;
+    let manifest_path = trash_dir.join("manifest.json");
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| io::Error::other(format!("trash manifest serialize error: {e}")))?;
+    crate::atomic_fs::write_atomic_durable(&manifest_path, json.as_bytes(), None, false)
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
+fn measure_tree_bytes_no_follow(path: &Path, cap: u64) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse_or_symlink(&meta) {
+        return Ok(0);
+    }
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    let mut total: u64 = 0;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let p = entry.path();
+            let m = fs::symlink_metadata(&p)?;
+            if is_reparse_or_symlink(&m) {
+                continue;
+            }
+            if m.is_dir() {
+                stack.push(p);
+            } else {
+                total = total.saturating_add(m.len());
+                if total > cap {
+                    return Ok(total);
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn copy_tree_no_follow(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    if is_reparse_or_symlink(&meta) {
+        return Err(io::Error::other(
+            "cannot copy symlink/junction across volumes; pass --permanent to remove link directly",
+        ));
+    }
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let child_src = entry.path();
+            let child_dst = dst.join(entry.file_name());
+            copy_tree_no_follow(&child_src, &child_dst)?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(src, dst)?;
+        Ok(())
+    }
+}
+
+fn remove_path_no_follow(path: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if is_reparse_or_symlink(&meta) {
+        fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+    } else if meta.is_dir() {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    }
+}
+
+fn evict_old_trash_entries(trash_dir: &Path, entries: &mut Vec<TrashEntry>) {
+    let mut total_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+    while entries.len() > SAFE_RM_MAX_ENTRIES
+        || (entries.len() > 1 && total_bytes > SAFE_RM_MAX_TOTAL_BYTES)
+    {
+        let oldest = entries.remove(0);
+        total_bytes = total_bytes.saturating_sub(oldest.bytes);
+        let p = trash_dir.join(&oldest.trashed_name);
+        let _ = remove_path_no_follow(&p);
+    }
+}
+
+fn move_to_trash(clean: &Path, is_link: bool, root: Option<&Path>) -> Result<TrashEntry, String> {
+    let trash_dir = safe_rm_trash_dir(root);
+    fs::create_dir_all(&trash_dir).map_err(|e| format!("failed to create trash dir: {e}"))?;
+    let bytes = if is_link {
+        0
+    } else {
+        measure_tree_bytes_no_follow(clean, SAFE_RM_MAX_ITEM_BYTES)
+            .map_err(|e| format!("failed to measure size: {e}"))?
+    };
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    static TRASH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TRASH_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("{ts_ms}-{}-{seq}", std::process::id());
+    let leaf = clean
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "item".to_string());
+    let safe_leaf: String = leaf
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .collect();
+    let trashed_name = format!("{id}__{safe_leaf}");
+    let dest = trash_dir.join(&trashed_name);
+
+    match fs::rename(clean, &dest) {
+        Ok(()) => {}
+        Err(e) if e.raw_os_error() == Some(17) => {
+            if is_link {
+                return Err(
+                    "cannot move symlink/junction across volumes to trash; pass --permanent to remove link directly"
+                        .to_string(),
+                );
+            }
+            if bytes > SAFE_RM_MAX_ITEM_BYTES {
+                return Err(format!(
+                    "item exceeds 64 MiB cross-volume trash limit ({} bytes); pass --permanent to delete directly",
+                    bytes
+                ));
+            }
+            if let Err(copy_err) = copy_tree_no_follow(clean, &dest) {
+                let _ = remove_path_no_follow(&dest);
+                return Err(format!("cross-volume trash copy failed: {copy_err}"));
+            }
+            if let Err(rm_err) = remove_path_no_follow(clean) {
+                let _ = remove_path_no_follow(&dest);
+                return Err(format!("cross-volume trash remove failed: {rm_err}"));
+            }
+        }
+        Err(e) => return Err(format!("trash move failed: {e}")),
+    }
+
+    let entry = TrashEntry {
+        id,
+        original_path: clean.to_string_lossy().into_owned(),
+        trashed_name,
+        timestamp_ms: ts_ms,
+        bytes,
+    };
+    let mut manifest = load_trash_manifest(&trash_dir);
+    manifest.push(entry.clone());
+    evict_old_trash_entries(&trash_dir, &mut manifest);
+    save_trash_manifest(&trash_dir, &manifest)
+        .map_err(|e| format!("trash manifest write failed: {e}"))?;
+    Ok(entry)
+}
 
 pub(super) struct GuardedRmCommand {
     pub ctx: ExecCtx,
@@ -1980,11 +2177,119 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let recursive = parsed.has("recursive");
     let force = parsed.has("force");
     let remove_empty_dirs = parsed.has("dir");
+    let use_trash = (parsed.has("trash")
+        || crate::env_flag_compat("WYLDSH_SAFE_RM", "FASTSH_SAFE_RM"))
+        && !parsed.has("permanent");
+    let trash_list = parsed.has("trash_list");
+    let trash_purge = parsed.has("trash_purge");
+    let restore = parsed.has("restore");
     let paths = parsed.into_positionals();
+
+    if trash_list {
+        let trash_dir = safe_rm_trash_dir(ctx.root.as_deref());
+        let entries = load_trash_manifest(&trash_dir);
+        if entries.is_empty() {
+            return (0, "trash is empty\n".to_string(), String::new());
+        }
+        let mut out = String::new();
+        for e in entries.iter().rev() {
+            out.push_str(&format!("{} | {}B | {}\n", e.id, e.bytes, e.original_path));
+        }
+        return (0, out, String::new());
+    }
+
+    if trash_purge {
+        let trash_dir = safe_rm_trash_dir(ctx.root.as_deref());
+        let entries = load_trash_manifest(&trash_dir);
+        let count = entries.len();
+        for e in &entries {
+            let _ = remove_path_no_follow(&trash_dir.join(&e.trashed_name));
+        }
+        let _ = save_trash_manifest(&trash_dir, &[]);
+        workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
+        return (0, format!("purged {count} trash item(s)\n"), String::new());
+    }
+
+    if restore {
+        let trash_dir = safe_rm_trash_dir(ctx.root.as_deref());
+        let mut entries = load_trash_manifest(&trash_dir);
+        let target_id = paths.first().map(String::as_str).unwrap_or("last");
+        let idx = if target_id == "last" {
+            entries.len().checked_sub(1)
+        } else {
+            entries.iter().position(|e| e.id == target_id)
+        };
+        let Some(pos) = idx else {
+            return (
+                1,
+                String::new(),
+                format!("rm --restore: trash entry '{target_id}' not found\n"),
+            );
+        };
+        let entry = entries[pos].clone();
+        let src = trash_dir.join(&entry.trashed_name);
+        if fs::symlink_metadata(&src).is_err() {
+            return (
+                1,
+                String::new(),
+                format!("rm --restore: trashed payload missing for '{}'\n", entry.id),
+            );
+        }
+        let orig = PathBuf::from(&entry.original_path);
+        if let Some(ref root_dir) = ctx.root {
+            if let Err(msg) =
+                crate::shell::check_path_within_root_access(root_dir, &orig, PathAccess::Write)
+            {
+                return (1, String::new(), format!("{msg}\n"));
+            }
+        }
+        if fs::symlink_metadata(&orig).is_ok() {
+            if !force {
+                return (
+                    1,
+                    String::new(),
+                    format!(
+                        "rm --restore: destination '{}' already exists (pass -f to overwrite)\n",
+                        orig.display()
+                    ),
+                );
+            }
+            if let Err(e) = remove_path_no_follow(&orig) {
+                return (
+                    1,
+                    String::new(),
+                    format!("rm --restore: failed to remove existing destination: {e}\n"),
+                );
+            }
+        }
+        if let Some(parent) = orig.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let move_res = match fs::rename(&src, &orig) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(17) => {
+                copy_tree_no_follow(&src, &orig).and_then(|()| remove_path_no_follow(&src))
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = move_res {
+            return (1, String::new(), format!("rm --restore: {e}\n"));
+        }
+        entries.remove(pos);
+        let _ = save_trash_manifest(&trash_dir, &entries);
+        workspace_cache::global().invalidate_file_mutation(&orig, true);
+        return (
+            0,
+            format!("restored {} -> {}\n", entry.id, orig.display()),
+            String::new(),
+        );
+    }
+
     if paths.is_empty() && !force {
         return (1, String::new(), "rm: missing operand\n".to_string());
     }
     let mut code = 0;
+    let mut out = String::new();
     let mut err = String::new();
     for raw in paths {
         if raw.is_empty() {
@@ -2058,21 +2363,46 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_clean);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
-        let res = if is_link {
+        let res: Result<(), String> = if use_trash {
+            if meta.is_dir() && !is_link && !recursive && !remove_empty_dirs {
+                err.push_str(&format!("rm: {raw}: is a directory\n"));
+                code = 1;
+                continue;
+            }
+            if meta.is_dir() && !is_link && remove_empty_dirs && !recursive {
+                let is_empty = fs::read_dir(&clean)
+                    .map(|mut rd| rd.next().is_none())
+                    .unwrap_or(false);
+                if !is_empty {
+                    err.push_str(&format!("rm: {raw}: Directory not empty\n"));
+                    code = 1;
+                    continue;
+                }
+            }
+            match move_to_trash(&clean, is_link, ctx.root.as_deref()) {
+                Ok(entry) => {
+                    out.push_str(&format!("trashed {} ({})\n", raw, entry.id));
+                    Ok(())
+                }
+                Err(msg) => Err(msg),
+            }
+        } else if is_link {
             // Never recurse through a symlink/junction target; remove only the link itself.
-            fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
+            fs::remove_file(&clean)
+                .or_else(|_| fs::remove_dir(&clean))
+                .map_err(|e| e.to_string())
         } else if meta.is_dir() {
             if recursive {
-                fs::remove_dir_all(&clean)
+                fs::remove_dir_all(&clean).map_err(|e| e.to_string())
             } else if remove_empty_dirs {
-                fs::remove_dir(&clean)
+                fs::remove_dir(&clean).map_err(|e| e.to_string())
             } else {
                 err.push_str(&format!("rm: {raw}: is a directory\n"));
                 code = 1;
                 continue;
             }
         } else {
-            fs::remove_file(&clean)
+            fs::remove_file(&clean).map_err(|e| e.to_string())
         };
         if let Err(e) = res {
             if recursive {
@@ -2084,7 +2414,7 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
         }
     }
-    (code, String::new(), err)
+    (code, out, err)
 }
 
 impl ShellCommand for GuardedRmCommand {
@@ -2571,5 +2901,52 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 impl ShellCommand for GuardedMvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
+    }
+}
+
+#[cfg(test)]
+mod safe_rm_tests {
+    use super::*;
+
+    #[test]
+    fn safe_rm_trash_list_restore_and_purge_within_root() {
+        let base = std::env::temp_dir().join(format!("wyldsh_safe_rm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("note.txt");
+        fs::write(&file, "precious data").unwrap();
+
+        let ctx = ExecCtx {
+            root: Some(canonicalize_clean(&base).unwrap()),
+            stats: Arc::new(ExecStats::default()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        let (c1, out1, err1) = run_rm_sync(&["--trash".into(), "note.txt".into()], &base, &ctx);
+        assert_eq!(c1, 0, "trash failed: {err1}");
+        assert!(out1.contains("trashed note.txt"), "{out1}");
+        assert!(!file.exists(), "file should be moved out of original path");
+        assert!(base.join(".wyldsh-trash").join("manifest.json").is_file());
+
+        let (c2, list_out, _) = run_rm_sync(&["--trash-list".into()], &base, &ctx);
+        assert_eq!(c2, 0);
+        assert!(list_out.contains("note.txt"), "{list_out}");
+
+        let (c3, rest_out, err3) = run_rm_sync(&["--restore".into(), "last".into()], &base, &ctx);
+        assert_eq!(c3, 0, "restore failed: {err3}");
+        assert!(rest_out.contains("restored "), "{rest_out}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "precious data");
+
+        // Trash again then purge
+        let (c4, _, _) = run_rm_sync(&["--trash".into(), "note.txt".into()], &base, &ctx);
+        assert_eq!(c4, 0);
+        let (c5, purge_out, _) = run_rm_sync(&["--trash-purge".into()], &base, &ctx);
+        assert_eq!(c5, 0);
+        assert!(purge_out.contains("purged 1"), "{purge_out}");
+        let (_, empty_list, _) = run_rm_sync(&["--trash-list".into()], &base, &ctx);
+        assert!(empty_list.contains("trash is empty"), "{empty_list}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

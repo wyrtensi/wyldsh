@@ -20,6 +20,325 @@ const MAX_CSI_SEQ_BYTES: usize = 256;
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub fn redaction_enabled() -> bool {
+    crate::env_flag_compat("WYLDSH_REDACT_SECRETS", "FASTSH_REDACT_SECRETS")
+}
+
+fn is_secret_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
+}
+
+fn is_jwt_part_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')
+}
+
+fn looks_like_placeholder(val: &str) -> bool {
+    let low = val.trim().trim_matches(['"', '\'']).to_ascii_lowercase();
+    low.is_empty()
+        || matches!(
+            low.as_str(),
+            "true" | "false" | "0" | "1" | "none" | "null" | "unset" | "changeme" | "example"
+        )
+        || low.starts_with("***redacted")
+        || low.starts_with("<your")
+        || low.starts_with("your_")
+        || low.starts_with("your-")
+        || low.starts_with("${")
+        || low.starts_with('$')
+        || low.chars().all(|c| c == '*' || c == 'x' || c == 'X')
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let up = key.trim().to_ascii_uppercase();
+    if up.is_empty() || !up.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    const SUFFIXES: &[&str] = &[
+        "API_KEY",
+        "APIKEY",
+        "SECRET",
+        "SECRET_KEY",
+        "ACCESS_TOKEN",
+        "REFRESH_TOKEN",
+        "AUTH_TOKEN",
+        "PRIVATE_KEY",
+        "PASSWORD",
+        "PASSWD",
+        "CLIENT_SECRET",
+        "WEBHOOK_SECRET",
+    ];
+    SUFFIXES.iter().any(|s| up == *s || up.ends_with(&format!("_{s}")))
+        || (up.ends_with("_TOKEN") && !up.ends_with("CSRF_TOKEN") && !up.starts_with("X_WYLDSH"))
+}
+
+fn redact_line_inline(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < b.len() {
+        // 1. URI credentials: scheme://user:pass@host
+        if i + 3 < b.len() && &b[i..i + 3] == b"://" && i > 0 {
+            let after_scheme = i + 3;
+            let mut end = after_scheme;
+            while end < b.len() && !b[end].is_ascii_whitespace() && !matches!(b[end], b'"' | b'\'' | b'>' | b')') {
+                end += 1;
+            }
+            let authority_and_rest = &line[after_scheme..end];
+            let authority_end = authority_and_rest
+                .find(['/', '?', '#'])
+                .unwrap_or(authority_and_rest.len());
+            let authority = &authority_and_rest[..authority_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                let userinfo = &authority[..at_pos];
+                if let Some(colon_pos) = userinfo.find(':') {
+                    let user = &userinfo[..colon_pos];
+                    let pass = &userinfo[colon_pos + 1..];
+                    if !pass.is_empty() && !looks_like_placeholder(pass) {
+                        out.push_str("://");
+                        out.push_str(user);
+                        out.push_str(":***REDACTED:uri_pass***@");
+                        out.push_str(&authority[at_pos + 1..]);
+                        i = after_scheme + authority_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 2. Bearer <token>
+        if i + 7 < b.len()
+            && line[i..].get(..7).is_some_and(|p| p.eq_ignore_ascii_case("Bearer "))
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+        {
+            let tok_start = i + 7;
+            let mut tok_end = tok_start;
+            while tok_end < b.len() && (is_secret_token_char(b[tok_end]) || b[tok_end] == b'=') {
+                tok_end += 1;
+            }
+            let tok = &line[tok_start..tok_end];
+            if tok.len() >= 16 && !looks_like_placeholder(tok) {
+                out.push_str(&line[i..tok_start]);
+                out.push_str("***REDACTED:bearer***");
+                i = tok_end;
+                continue;
+            }
+        }
+
+        // 3. GitHub tokens (ghp_, gho_, ghu_, ghs_, github_pat_)
+        if i == 0 || !is_secret_token_char(b[i - 1]) {
+            let gh_prefix = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_"]
+                .iter()
+                .find(|p| line[i..].starts_with(*p));
+            if let Some(pref) = gh_prefix {
+                let mut end = i + pref.len();
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || b[end] == b'_') {
+                    end += 1;
+                }
+                if end - (i + pref.len()) >= 16 {
+                    out.push_str("***REDACTED:github***");
+                    i = end;
+                    continue;
+                }
+            }
+
+            // 4. AWS access key ID (AKIA + 16 uppercase alnum)
+            if line[i..].starts_with("AKIA") && i + 20 <= b.len() {
+                let tail = &b[i + 4..i + 20];
+                let boundary_ok = i + 20 == b.len() || !b[i + 20].is_ascii_alphanumeric();
+                if boundary_ok && tail.iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+                    out.push_str("***REDACTED:aws***");
+                    i += 20;
+                    continue;
+                }
+            }
+
+            // 5. OpenAI / Anthropic / Stripe sk- keys (>= 20 chars total)
+            if line[i..].starts_with("sk-") {
+                let mut end = i + 3;
+                while end < b.len() && (b[end].is_ascii_alphanumeric() || matches!(b[end], b'_' | b'-')) {
+                    end += 1;
+                }
+                if end - i >= 20 {
+                    out.push_str("***REDACTED:sk***");
+                    i = end;
+                    continue;
+                }
+            }
+
+            // 6. JWT (eyJ... . eyJ... . sig)
+            if line[i..].starts_with("eyJ") {
+                let mut p1 = i;
+                while p1 < b.len() && is_jwt_part_char(b[p1]) {
+                    p1 += 1;
+                }
+                if p1 - i >= 8 && p1 < b.len() && b[p1] == b'.' && line[p1 + 1..].starts_with("eyJ") {
+                    let mut p2 = p1 + 1;
+                    while p2 < b.len() && is_jwt_part_char(b[p2]) {
+                        p2 += 1;
+                    }
+                    if p2 - (p1 + 1) >= 8 && p2 < b.len() && b[p2] == b'.' {
+                        let mut p3 = p2 + 1;
+                        while p3 < b.len() && is_jwt_part_char(b[p3]) {
+                            p3 += 1;
+                        }
+                        if p3 - (p2 + 1) >= 8 {
+                            out.push_str("***REDACTED:jwt***");
+                            i = p3;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Redacts high-confidence tokens, JWTs, URI passwords, Bearer headers, and sensitive
+/// `KEY=VALUE` assignments while keeping structure and diagnostic prefixes visible.
+pub fn redact_secrets(input: &str) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len());
+    for chunk in input.split_inclusive('\n') {
+        let (body, nl) = match chunk.strip_suffix('\n') {
+            Some(stripped) => (stripped, "\n"),
+            None => (chunk, ""),
+        };
+        let (body_no_cr, cr) = match body.strip_suffix('\r') {
+            Some(stripped) => (stripped, "\r"),
+            None => (body, ""),
+        };
+        let trimmed_start = body_no_cr.trim_start();
+        let leading_ws = &body_no_cr[..body_no_cr.len() - trimmed_start.len()];
+        let after_export = trimmed_start.strip_prefix("export ").unwrap_or(trimmed_start);
+        let export_prefix = &trimmed_start[..trimmed_start.len() - after_export.len()];
+
+        if let Some((k, v)) = after_export.split_once('=') {
+            if is_sensitive_env_key(k) && !looks_like_placeholder(v) {
+                out.push_str(leading_ws);
+                out.push_str(export_prefix);
+                out.push_str(k);
+                out.push_str("=***REDACTED:env***");
+                out.push_str(cr);
+                out.push_str(nl);
+                continue;
+            }
+        }
+        out.push_str(&redact_line_inline(body_no_cr));
+        out.push_str(cr);
+        out.push_str(nl);
+    }
+    out
+}
+
+fn is_noisy_diff_path(path: &str) -> bool {
+    let trimmed = path.trim().trim_matches('"');
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let low = leaf.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "bun.lock"
+            | "poetry.lock"
+            | "uv.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "pipfile.lock"
+    ) || low.ends_with(".min.js")
+        || low.ends_with(".min.css")
+        || low.ends_with(".map")
+        || low.ends_with(".svg")
+}
+
+/// Folds noisy lockfile and generated-asset `diff --git` blocks into a one-line insertion/deletion
+/// summary while leaving all normal source diff hunks byte-for-byte intact.
+pub fn fold_noisy_git_diff(input: &str) -> String {
+    if !input.contains("diff --git ") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut lines = input.split_inclusive('\n').peekable();
+    while let Some(line) = lines.next() {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let header_trimmed = line.trim_end_matches(['\r', '\n']);
+            let target_path = rest
+                .trim_end_matches(['\r', '\n'])
+                .rsplit(" b/")
+                .next()
+                .unwrap_or(rest.trim());
+            let mut block: Vec<&str> = Vec::new();
+            while let Some(&next_line) = lines.peek() {
+                if next_line.starts_with("diff --git ") {
+                    break;
+                }
+                block.push(lines.next().unwrap());
+            }
+            if is_noisy_diff_path(target_path) {
+                let mut ins = 0usize;
+                let mut del = 0usize;
+                for bl in &block {
+                    if bl.starts_with('+') && !bl.starts_with("+++ ") {
+                        ins += 1;
+                    } else if bl.starts_with('-') && !bl.starts_with("--- ") {
+                        del += 1;
+                    }
+                }
+                out.push_str(&format!(
+                    "{header_trimmed} [folded lock/generated file: +{ins}/-{del} lines]\n"
+                ));
+            } else {
+                out.push_str(line);
+                for bl in block {
+                    out.push_str(bl);
+                }
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn is_dependency_stack_frame(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    let looks_like_frame = low.starts_with("at ")
+        || low.starts_with("file \"")
+        || (trimmed
+            .split_once(':')
+            .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())));
+    if !looks_like_frame {
+        return false;
+    }
+    low.contains("node_modules/")
+        || low.contains("node_modules\\")
+        || low.contains(".cargo/registry/")
+        || low.contains(".cargo\\registry\\")
+        || low.contains("site-packages/")
+        || low.contains("site-packages\\")
+        || low.contains("/rustc/")
+        || low.contains("\\rustc\\")
+        || low.starts_with("at std::")
+        || low.starts_with("at core::")
+        || low.contains("node:internal/")
+}
+
+fn is_dedupable_compiler_diag(trimmed: &str) -> bool {
+    trimmed.starts_with("error[E")
+        || trimmed.starts_with("error TS")
+        || trimmed.contains(": error TS")
+        || trimmed.contains(": error[E")
+}
+
 pub fn env_max_output_bytes() -> Option<usize> {
     crate::env_var_compat("WYLDSH_MAX_OUTPUT_BYTES", "FASTSH_MAX_OUTPUT_BYTES")
         .ok()
@@ -796,6 +1115,20 @@ pub fn fold_compact(input: &str) -> String {
             continue;
         }
 
+        if is_dependency_stack_frame(trimmed) {
+            let start = i;
+            while i < raw_lines.len() && is_dependency_stack_frame(raw_lines[i].trim()) {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 2 {
+                out.push(format!("[folded {count} dependency/runtime stack frames]"));
+            } else {
+                out.push(raw_lines[start].to_string());
+            }
+            continue;
+        }
+
         let line = raw_lines[i];
         let mut rep = 1usize;
         while i + rep < raw_lines.len() && raw_lines[i + rep] == line {
@@ -810,7 +1143,25 @@ pub fn fold_compact(input: &str) -> String {
         i += rep;
     }
 
-    let mut joined = out.join("\n");
+    // Deduplicate non-consecutive identical compiler/lint error lines (`error[E...]`, `error TS...`).
+    let mut seen_diags: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut deduped_count = 0usize;
+    let mut final_lines: Vec<String> = Vec::with_capacity(out.len());
+    for line in out {
+        let t = line.trim();
+        if is_dedupable_compiler_diag(t) && !seen_diags.insert(t.to_string()) {
+            deduped_count += 1;
+            continue;
+        }
+        final_lines.push(line);
+    }
+    if deduped_count > 0 {
+        final_lines.push(format!(
+            "[deduplicated {deduped_count} repeated compiler/lint diagnostics]"
+        ));
+    }
+
+    let mut joined = final_lines.join("\n");
     if input.ends_with('\n') && !joined.is_empty() {
         joined.push('\n');
     }
@@ -1818,11 +2169,71 @@ pub(crate) struct StreamBody {
     pub stderr: String,
 }
 
+fn should_fold_git_diff_locks(cmd: Option<&str>, compact_opt: Option<bool>, codec: &OutputCodec) -> bool {
+    if !matches!(
+        codec,
+        OutputCodec::ExactRead {
+            kind: ExactReadKind::Diff,
+            ..
+        }
+    ) {
+        return false;
+    }
+    if compact_opt == Some(false) {
+        return false;
+    }
+    let Some(raw_cmd) = cmd else {
+        return compact_opt == Some(true);
+    };
+    let mut tokens = raw_cmd.split_whitespace();
+    let first = tokens.next().unwrap_or("");
+    let verb = first
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(first)
+        .trim_end_matches(".exe")
+        .to_ascii_lowercase();
+    if verb != "git" {
+        return compact_opt == Some(true);
+    }
+    // Skip global git flags (`-C <dir>`, `-c k=v`, `--no-pager`, etc.) to find the subcommand.
+    let mut sub = None;
+    while let Some(tok) = tokens.next() {
+        if matches!(tok, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            let _ = tokens.next();
+            continue;
+        }
+        if tok.starts_with('-') {
+            continue;
+        }
+        sub = Some(tok);
+        break;
+    }
+    match sub {
+        Some("diff") => true,
+        Some("show") => compact_opt == Some(true),
+        _ => compact_opt == Some(true),
+    }
+}
+
 impl StreamBody {
+    #[cfg(test)]
     pub(crate) fn from_run_for_codec(out: &RunOutput, compact: bool, codec: &OutputCodec) -> Self {
+        Self::from_run_for_codec_ex(out, Some(compact), None, codec)
+    }
+
+    pub(crate) fn from_run_for_codec_ex(
+        out: &RunOutput,
+        compact_opt: Option<bool>,
+        cmd: Option<&str>,
+        codec: &OutputCodec,
+    ) -> Self {
+        let compact = resolve_compact_for_codec(compact_opt, codec);
         let is_exact = codec.is_exact();
         let fold_stdout = compact && !is_exact;
-        let clean_stream = |raw: &str, do_fold: bool, preserve_cr: bool| -> String {
+        let fold_diff_locks = should_fold_git_diff_locks(cmd, compact_opt, codec);
+        let redact = redaction_enabled();
+        let clean_stream = |raw: &str, do_fold: bool, preserve_cr: bool, fold_locks: bool| -> String {
             if raw.is_empty() {
                 return String::new();
             }
@@ -1831,15 +2242,22 @@ impl StreamBody {
             } else {
                 strip_ansi(raw)
             };
-            if do_fold {
+            let folded = if do_fold {
                 fold_compact(&cleaned)
+            } else if fold_locks {
+                fold_noisy_git_diff(&cleaned)
             } else {
                 cleaned
+            };
+            if redact {
+                redact_secrets(&folded)
+            } else {
+                folded
             }
         };
         Self {
-            stdout: clean_stream(&out.stdout, fold_stdout, is_exact),
-            stderr: clean_stream(&out.stderr, compact, false),
+            stdout: clean_stream(&out.stdout, fold_stdout, is_exact, fold_diff_locks),
+            stderr: clean_stream(&out.stderr, compact, false, false),
         }
     }
 
@@ -1992,8 +2410,7 @@ pub fn format_capped_run_measured_for_cmd_opt(
     compact: Option<bool>,
 ) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let compact = resolve_compact_for_codec(compact, &codec);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    let streams = StreamBody::from_run_for_codec_ex(out, compact, cmd, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -3245,8 +3662,8 @@ pub fn format_budgeted_batch_measured_opt(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                let job_compact = resolve_compact_for_codec(compact, codec);
-                streams_list.push(StreamBody::from_run_for_codec(run, job_compact, codec));
+                let job_cmd = jobs.get(idx).map(|j| j.cmd.as_str());
+                streams_list.push(StreamBody::from_run_for_codec_ex(run, compact, job_cmd, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -5379,5 +5796,82 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             ft.closing_fence().is_none(),
             "middle diagnostic opening fence must be balanced:\n{capped}"
         );
+    }
+
+    #[test]
+    fn redact_secrets_masks_tokens_jwts_uri_passwords_and_env_keys() {
+        let raw = "\
+GITHUB_TOKEN=ghp_1234567890abcdef1234567890abcdef
+OPENAI_API_KEY=sk-proj1234567890abcdefghijklmnop
+Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890
+AWS=AKIAIOSFODNN7EXAMPLE
+DATABASE_URL=postgres://admin:supersecret99@db.internal:5432/app
+NORMAL_VAR=hello_world
+API_KEY=<your_api_key>
+";
+        let out = redact_secrets(raw);
+        assert!(!out.contains("ghp_1234567890"), "{out}");
+        assert!(!out.contains("sk-proj1234567890"), "{out}");
+        assert!(!out.contains("eyJhbGciOiJIUzI1NiJ9"), "{out}");
+        assert!(!out.contains("AKIAIOSFODNN7EXAMPLE"), "{out}");
+        assert!(!out.contains("supersecret99"), "{out}");
+        assert!(out.contains("NORMAL_VAR=hello_world"), "{out}");
+        assert!(out.contains("API_KEY=<your_api_key>"), "{out}");
+        assert!(out.contains("postgres://admin:***REDACTED:uri_pass***@db.internal:5432/app"), "{out}");
+    }
+
+    #[test]
+    fn git_diff_lockfile_folding_preserves_code_and_respects_compact_false() {
+        let diff = "\
+diff --git a/Cargo.lock b/Cargo.lock
+index 111..222 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1,2 +1,3 @@
+-old_line
++new_line_1
++new_line_2
+diff --git a/src/lib.rs b/src/lib.rs
+index 333..444 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1 +1 @@
+-fn a() {}
++fn b() {}
+";
+        let out = mk_run(diff);
+        let codec = classify_command_codec("git diff HEAD~1");
+        let auto_body = StreamBody::from_run_for_codec_ex(&out, None, Some("git diff HEAD~1"), &codec);
+        assert!(
+            auto_body.stdout.contains("diff --git a/Cargo.lock b/Cargo.lock [folded lock/generated file: +2/-1 lines]"),
+            "{}",
+            auto_body.stdout
+        );
+        assert!(auto_body.stdout.contains("+fn b() {}"), "{}", auto_body.stdout);
+        assert!(!auto_body.stdout.contains("+new_line_1"), "{}", auto_body.stdout);
+
+        let raw_body = StreamBody::from_run_for_codec_ex(&out, Some(false), Some("git diff HEAD~1"), &codec);
+        assert!(raw_body.stdout.contains("+new_line_1"), "compact: false must disable lock folding");
+    }
+
+    #[test]
+    fn fold_compact_collapses_dependency_stack_frames_and_dedups_compiler_errors() {
+        let log = "\
+error[E0425]: cannot find value `x`
+    at myApp (src/app.ts:12:5)
+    at run (node_modules/vitest/dist/chunk.js:10:1)
+    at invoke (node_modules/tinypool/dist/worker.js:22:3)
+    at processTicks (node:internal/process/task_queues:95:5)
+other line
+error[E0425]: cannot find value `x`
+";
+        let folded = fold_compact(log);
+        assert!(folded.contains("at myApp (src/app.ts:12:5)"), "{folded}");
+        assert!(
+            folded.contains("[folded 3 dependency/runtime stack frames]"),
+            "{folded}"
+        );
+        assert_eq!(folded.matches("error[E0425]: cannot find value `x`").count(), 1, "{folded}");
+        assert!(folded.contains("[deduplicated 1 repeated compiler/lint diagnostics]"), "{folded}");
     }
 }
