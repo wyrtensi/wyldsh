@@ -408,10 +408,7 @@ pub(crate) fn run_ports_sync(args: &[String]) -> (i32, String, String) {
                 return false;
             }
         }
-        if listen_only && r.state != "LISTEN" && r.state != "BOUND" {
-            return false;
-        }
-        true
+        !listen_only || r.state == "LISTEN" || r.state == "BOUND"
     });
     rows.sort_by(|a, b| a.port.cmp(&b.port).then_with(|| a.proto.cmp(b.proto)).then_with(|| a.pid.cmp(&b.pid)));
 
