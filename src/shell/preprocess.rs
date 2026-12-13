@@ -498,10 +498,15 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_pat = false;
                 } else if matches!(
                     word.as_str(),
-                    "--glob" | "--iglob" | "--type" | "--type-not" | "--encoding" | "--enc"
+                    "--glob" | "--type" | "--type-not" | "--encoding" | "--enc"
                         | "--after-context" | "--before-context" | "--context" | "--max-count"
-                        | "--max-depth" | "--color" | "--replace" | "--threads" | "--max-columns"
-                ) {
+                        | "--max-depth"
+                ) || (*is_rg
+                    && matches!(
+                        word.as_str(),
+                        "--iglob" | "--color" | "--replace" | "--threads" | "--max-columns"
+                    ))
+                {
                     *next_arg = GrepNextArg::OtherArg;
                 }
                 return;

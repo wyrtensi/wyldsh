@@ -5772,6 +5772,10 @@ mod tests {
             r#"rg --color never "s:\d+" C:/dir/f.txt"#
         );
         assert_eq!(
+            preprocess_command(r#"grep --color "s:\d+" C:\dir\f.txt"#),
+            r#"grep --color "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
             preprocess_command(r#"RG.EXE "s:\d+" C:\dir\f.txt"#),
             r#"RG.EXE "s:\d+" C:/dir/f.txt"#
         );

@@ -2120,11 +2120,21 @@ fn wait_for_session_condition_inner(
                     let (raw, window_start_offset, prev_byte, end_offset, snap_gen) =
                         guard.snapshot_window_raw_from(scan_cursor, floor_offset, multiline);
                     // For non-draining `peek(wait_for)`, a concurrent draining consumer may have
-                    // emptied `buf` (advancing `base_offset` past `scan_cursor`) before we woke;
-                    // also snapshot `recent_history` so we never miss a concurrently drained marker.
+                    // emptied `buf` (including between chunks of a split marker, leaving
+                    // `base_offset == scan_cursor` with no pre-drain overlap left in `buf`);
+                    // also snapshot `recent_history` whenever `base_offset` moved past the
+                    // desired lookback floor.
+                    let overlap = if multiline {
+                        REGEX_SCAN_MULTILINE_OVERLAP_BYTES
+                    } else {
+                        REGEX_SCAN_OVERLAP_BYTES
+                    };
+                    let desired_floor = scan_cursor
+                        .saturating_sub(overlap as u64)
+                        .max(guard.wait_history_since);
                     let peek_history = if !drain
                         && start_cursor.is_none()
-                        && (raw.is_empty() || guard.base_offset > scan_cursor)
+                        && (raw.is_empty() || guard.base_offset > desired_floor)
                     {
                         Some(guard.wait_history_window())
                     } else {
@@ -3684,6 +3694,7 @@ mod tests {
 
     #[test]
     fn session_peek_wait_for_rescues_marker_after_concurrent_drain() {
+        // 1. Whole marker pushed and drained concurrently before peek wakes.
         let sh = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
         let sh_peek = sh.clone();
         let peeker = thread::spawn(move || {
@@ -3702,6 +3713,33 @@ mod tests {
         let (out, _, _, matched) = peeker.join().unwrap();
         assert!(matched, "peek(wait_for) must rescue marker even after concurrent drain");
         assert!(out.contains("CONCURRENT_DRAIN_HIT"), "got: {out:?}");
+
+        // 2. Marker split across two chunks with a concurrent drain in between (`base_offset == scan_cursor`).
+        let sh2 = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        let sh2_peek = sh2.clone();
+        let peeker2 = thread::spawn(move || {
+            let spec = parse_wait_for("SPLIT_DRAIN_HIT").unwrap();
+            wait_for_session_condition_ex(&sh2_peek, &spec, 2_000, None, None, false)
+        });
+        thread::sleep(Duration::from_millis(40));
+        {
+            let mut st = lock_unpoisoned(&sh2.0);
+            st.push_bytes(b"SPLIT_");
+            sh2.1.notify_all();
+        }
+        thread::sleep(Duration::from_millis(40));
+        {
+            let mut st = lock_unpoisoned(&sh2.0);
+            let _ = st.drain_string();
+            st.push_bytes(b"DRAIN_HIT\n");
+            sh2.1.notify_all();
+        }
+        let (out2, _, _, matched2) = peeker2.join().unwrap();
+        assert!(
+            matched2,
+            "peek(wait_for) must rescue split marker when concurrent drain occurs between chunks"
+        );
+        assert!(out2.contains("SPLIT_DRAIN_HIT"), "got: {out2:?}");
     }
 
     #[test]
