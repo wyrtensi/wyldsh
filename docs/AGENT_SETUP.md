@@ -21,7 +21,7 @@
 
 Restart your client (or reload MCP servers), then run `wyldsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, and Strata (`data/agent/home/AGENTS.md`), plus `PreToolUse` hooks/guards calling `wyldsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `wyldsh` MCP is detected and configured for that host, and hooks fail open (`ask` / `{}`) if `wyldsh` MCP is unconfigured, on missing binary, daemons, `WYLDSH_DISABLE_HOOK=1` (or legacy `FASTSH_DISABLE_HOOK=1`), or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on` in `%USERPROFILE%\.gemini\config\rules\wyldsh.md` + `/wyldsh` skill in `%USERPROFILE%\.gemini\config\skills\wyldsh\SKILL.md`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, and Strata (`data/agent/home/AGENTS.md`), plus `PreToolUse` hooks/guards calling `wyldsh hook <antigravity|claude-code|zcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `wyldsh` MCP is detected and configured for that host, and hooks fail open (`ask` / `{}`) if `wyldsh` MCP is unconfigured, on missing binary, daemons, `WYLDSH_DISABLE_HOOK=1` (or legacy `FASTSH_DISABLE_HOOK=1`), or commands containing `# allow-shell`.
 - **Explicit self-update:** Run `wyldsh update --check` to check for a newer GitHub release or `wyldsh update` to download, verify against `SHA256SUMS.txt`, and swap in place (never runs automatically; refuses dev/Scoop/winget-managed paths).
 - **Clean uninstall:** Removes `wyldsh` MCP entries, installed rules, `wyldsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\wyldsh.lnk`):
   ```powershell
@@ -55,7 +55,7 @@ Print `<WYLDSH_EXE>` first (`$env:LOCALAPPDATA\wyldsh\wyldsh.exe` — clients do
 
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` / `.gemini\antigravity\mcp_config.json` | `%USERPROFILE%\.gemini\config\rules\wyldsh.md` *(plus `antigravity\global_workflows\wyldsh.md` when IDE dir exists)* |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary for Antigravity App `.gemini\antigravity`, `agy` CLI `.gemini\antigravity-cli`, and Antigravity IDE `.gemini\antigravity-ide`; existing legacy `.gemini\antigravity\mcp_config.json` preserved/updated)* | `%USERPROFILE%\.gemini\config\rules\wyldsh.md` (`always_on`) + `%USERPROFILE%\.gemini\config\skills\wyldsh\SKILL.md` (`/wyldsh`; `uninstall` also removes legacy `.gemini\antigravity\global_workflows\wyldsh.md`) |
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add wyldsh -- "<WYLDSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\wyldsh.md` or `CLAUDE.md` (`CLAUDE_CONFIG_DIR` moves all of these) |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/wyldsh.mdc` or `AGENTS.md` |
@@ -78,12 +78,30 @@ Print `<WYLDSH_EXE>` first (`$env:LOCALAPPDATA\wyldsh\wyldsh.exe` — clients do
 | **Qoder CLI** | `%QODER_CONFIG_DIR%\settings.json` *(default `%USERPROFILE%\.qoder\settings.json`)* | `%QODER_CONFIG_DIR%\AGENTS.md` |
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 
-Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
+Standard JSON clients (`Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
 ```json
 {
   "mcpServers": {
     "wyldsh": { "command": "<WYLDSH_EXE>", "args": ["mcp"] }
+  }
+}
+```
+
+Antigravity 2.0 (`%USERPROFILE%\.gemini\config\mcp_config.json`; `"tools"` sets `"eager": true` on `run`, `run_batch`, and `session` so `mcp_wyldsh_*` tools load directly instead of lazy-loading via `call_mcp_tool`):
+
+```json
+{
+  "mcpServers": {
+    "wyldsh": {
+      "command": "<WYLDSH_EXE>",
+      "args": ["mcp"],
+      "tools": {
+        "run": { "eager": true },
+        "run_batch": { "eager": true },
+        "session": { "eager": true }
+      }
+    }
   }
 }
 ```

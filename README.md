@@ -32,7 +32,7 @@ AI coding agents feel sluggish on Windows for three structural reasons:
 
 ### Core Engine (Built on [`fastsh`](https://github.com/QwinkleTee/fastsh))
 - **59 zero-spawn POSIX built-ins:** `rg`, `grep` (POSIX BRE default, `-E`, `-F`), `fd`, `find`, `ls`, `cat`, `head`, `tail`, `outline` (`--match` across Rust/TS/JS/Python/Go/C/C++/C#/Java/Kotlin/Lua/Markdown), `slice`, `awk`, `jq`, `sed`, `diff`, `wc`, `sort`, `uniq`, `cut`, `tr`, `xargs`, `iconv`, Windows CNG `md5sum`/`sha*sum`, `fetch`, `websearch`, and more — backed by a 64 MB `ReadDirectoryChangesW`-invalidated RAM cache.
-- **Strictly 3 MCP tools (`run`, `run_batch`, `session`):** Zero `anyOf`/`oneOf` schema bloat across 22 AI clients, with `_meta: {"anthropic/alwaysLoad": true}` so tools stay eagerly loaded.
+- **Strictly 3 MCP tools (`run`, `run_batch`, `session`):** Zero `anyOf`/`oneOf` schema bloat across 22 AI clients, with `_meta: {"anthropic/alwaysLoad": true}` for Claude Code and `"tools": {"run": {"eager": true}, "run_batch": {"eager": true}, "session": {"eager": true}}` in Antigravity 2.0 `mcp_config.json` (plus `~/.gemini/config/skills/wyldsh/SKILL.md`).
 - **Parallel & DAG batching (`run_batch`):** Run independent commands concurrently or wire dependencies via `id`/`after`/`after_any` + `$OUT_<id>` / `$FILE_<id>`, with optional per-job `reserve_output_bytes` max-min water-filling.
 - **Zero-hang Windows Job Objects:** Isolated `CreateProcessW` + `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` + `KILL_ON_JOB_CLOSE`, closing orphaned child pipes in `150 ms`.
 - **Smart web distillation (`fetch` + `smart_digest`):** SChannel HTTPS with 1-hour local cache, `.display.txt`/`.struct.json` warm sidecars, `ETag` `304`, and millisecond `--query` / `--section` / `--find` / `--lines A-B` follow-ups.
