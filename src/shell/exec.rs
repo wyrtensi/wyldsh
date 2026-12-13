@@ -1043,6 +1043,66 @@ fn d_mem(
     crate::sys_ops::run_mem_sync(args, &bytes)
 }
 
+fn d_dataq(
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let mut bytes = Vec::new();
+    if let Some(s) = stdin {
+        let _ = s.pipe_to(&mut bytes);
+    }
+    let fmt = match name {
+        "yq" => crate::data_ops::DataFormat::Yaml,
+        "tomlq" => crate::data_ops::DataFormat::Toml,
+        "jsoncq" => crate::data_ops::DataFormat::Jsonc,
+        _ => crate::data_ops::DataFormat::Csv,
+    };
+    crate::data_ops::run_dataq_sync(name, fmt, args, cwd, ctx, &bytes)
+}
+
+fn d_arc(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(ctx, stdin, |_st, out, err| {
+        crate::doc_ops::run_arc_sync(args, cwd, ctx, out, err)
+    })
+}
+
+fn d_doc2md(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(ctx, stdin, |_st, out, err| {
+        crate::doc_ops::run_doc2md_sync(args, cwd, ctx, out, err)
+    })
+}
+
+fn d_sqlite(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(ctx, stdin, |_st, out, err| {
+        crate::sqlite_ops::run_sqlite_sync(args, cwd, ctx, out, err)
+    })
+}
+
 fn d_websearch(
     _n: &str,
     args: &[String],
@@ -1136,6 +1196,13 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("winlog", Some(|c, _, _| Some(Rc::new(WinlogCommand { stats: c.stats.clone() }))), d_winlog, DirectTier::Fast, false, false),
     BuiltinSpec::full("imginfo", Some(|c, _, _| Some(Rc::new(ImginfoCommand { ctx: c.clone() }))), d_imginfo, DirectTier::Fast, false, false),
     BuiltinSpec::full("mem", Some(|c, _, _| Some(Rc::new(MemCommand { stats: c.stats.clone() }))), d_mem, DirectTier::Fast, false, false),
+    BuiltinSpec::full("yq", Some(|c, _, _| Some(Rc::new(DataqCommand { name: "yq", format: crate::data_ops::DataFormat::Yaml, ctx: c.clone() }))), d_dataq, DirectTier::Fast, false, false),
+    BuiltinSpec::full("tomlq", Some(|c, _, _| Some(Rc::new(DataqCommand { name: "tomlq", format: crate::data_ops::DataFormat::Toml, ctx: c.clone() }))), d_dataq, DirectTier::Fast, false, false),
+    BuiltinSpec::full("jsoncq", Some(|c, _, _| Some(Rc::new(DataqCommand { name: "jsoncq", format: crate::data_ops::DataFormat::Jsonc, ctx: c.clone() }))), d_dataq, DirectTier::Fast, false, false),
+    BuiltinSpec::full("csv", Some(|c, _, _| Some(Rc::new(DataqCommand { name: "csv", format: crate::data_ops::DataFormat::Csv, ctx: c.clone() }))), d_dataq, DirectTier::Fast, false, false),
+    BuiltinSpec::full("arc", Some(|c, _, _| Some(Rc::new(ArcCommand { ctx: c.clone() }))), d_arc, DirectTier::Fast, false, false),
+    BuiltinSpec::full("doc2md", Some(|c, _, _| Some(Rc::new(Doc2mdCommand { ctx: c.clone() }))), d_doc2md, DirectTier::Fast, false, false),
+    BuiltinSpec::full("sqlite", Some(|c, _, _| Some(Rc::new(SqliteCommand { ctx: c.clone() }))), d_sqlite, DirectTier::Fast, false, false),
     BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
     BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
     BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
@@ -4251,6 +4318,109 @@ impl ShellCommand for MemCommand {
             .await
             .unwrap_or_else(|e| (1, String::new(), format!("mem: {e}\n")));
             write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct DataqCommand {
+    name: &'static str,
+    format: crate::data_ops::DataFormat,
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for DataqCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let name = self.name;
+        let format = self.format;
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let stdin = context.stdin;
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                // Read stdin if no explicit file positional (or '-') is clearly given
+                let _ = stdin.pipe_to(&mut bytes);
+                crate::data_ops::run_dataq_sync(name, format, &args, &cwd, &ctx, &bytes)
+            })
+            .await
+            .unwrap_or_else(|e| (1, String::new(), format!("{name}: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct ArcCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for ArcCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                crate::doc_ops::run_arc_sync(&args, &cwd, &ctx, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct Doc2mdCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for Doc2mdCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                crate::doc_ops::run_doc2md_sync(&args, &cwd, &ctx, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct SqliteCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for SqliteCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                crate::sqlite_ops::run_sqlite_sync(&args, &cwd, &ctx, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
             ExecuteResult::from_exit_code(code)
         }
         .boxed_local()

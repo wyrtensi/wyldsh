@@ -353,6 +353,8 @@ pub(crate) const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("sort_keys", Some('S'), Some("sort-keys")),
     FlagSpec::pair("arg", None, Some("arg")),
     FlagSpec::pair("argjson", None, Some("argjson")),
+    FlagSpec::flag("jsonc", None, Some("jsonc")),
+    FlagSpec::flag("schema", None, Some("schema")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
@@ -591,6 +593,8 @@ pub(crate) fn run_jq_sync(
     let slurp = parsed.has("slurp");
     let exit_status = parsed.has("exit_status");
     let sort_keys = parsed.has("sort_keys");
+    let jsonc = parsed.has("jsonc");
+    let schema_mode = parsed.has("schema");
     let _monochrome = parsed.has("monochrome");
 
     // jq 1.7 semantics: the first binding of a name wins (later duplicates are still
@@ -626,8 +630,17 @@ pub(crate) fn run_jq_sync(
     vars.insert("ARGS".to_string(), Value::Object(Box::new(args_obj)));
 
     let pos = parsed.into_positionals();
-    let expr_str = pos.first().cloned().unwrap_or_else(|| ".".to_string());
-    let files = if pos.len() > 1 { pos[1..].to_vec() } else { Vec::new() };
+    let (expr_str, files) = if schema_mode
+        && pos.len() == 1
+        && parse_jq_expr(&pos[0]).is_err()
+        && ctx.resolve_path(cwd, &pos[0], PathAccess::Read).is_ok_and(|p| p.is_file())
+    {
+        (".".to_string(), vec![pos[0].clone()])
+    } else {
+        let e = pos.first().cloned().unwrap_or_else(|| ".".to_string());
+        let f = if pos.len() > 1 { pos[1..].to_vec() } else { Vec::new() };
+        (e, f)
+    };
     let ast = match parse_jq_expr(&expr_str) {
         Ok(a) => a,
         Err(e) => {
@@ -692,7 +705,14 @@ pub(crate) fn run_jq_sync(
                     }
                 }
             } else {
-                let de = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+                let stripped;
+                let parse_src = if jsonc {
+                    stripped = crate::data_ops::strip_jsonc(text);
+                    stripped.as_str()
+                } else {
+                    text
+                };
+                let de = serde_json::Deserializer::from_str(parse_src).into_iter::<Value>();
                 for item in de {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         return 124;
@@ -743,6 +763,15 @@ pub(crate) fn run_jq_sync(
             v.sort_keys_recursive();
         }
         last_truthy = !matches!(v, Value::Null | Value::Bool(false));
+        if schema_mode {
+            if let Ok(sv) = serde_json::to_value(&*v) {
+                out.push_str(&crate::data_ops::render_schema_summary(&sv));
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            continue;
+        }
         if raw_out {
             if let Value::String(s) = v {
                 out.push_str(s);

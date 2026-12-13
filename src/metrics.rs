@@ -1303,18 +1303,21 @@ fn is_env_assignment_tok(tok: &str) -> bool {
 fn is_in_process_builtin_op(verb: &str) -> bool {
     matches!(
         verb,
-        ":" | "awk"
+        ":" | "arc"
+            | "awk"
             | "basename"
             | "cat"
             | "cd"
             | "clip"
             | "compact"
             | "cp"
+            | "csv"
             | "cut"
             | "date"
             | "diff"
             | "dirname"
             | "dns"
+            | "doc2md"
             | "du"
             | "echo"
             | "env"
@@ -1332,6 +1335,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "iconv"
             | "imginfo"
             | "jq"
+            | "jsoncq"
             | "ls"
             | "md5sum"
             | "mem"
@@ -1357,12 +1361,14 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "sleep"
             | "slice"
             | "sort"
+            | "sqlite"
             | "stat"
             | "tail"
             | "tee"
             | "test"
             | "time"
             | "tls"
+            | "tomlq"
             | "touch"
             | "tr"
             | "true"
@@ -1374,6 +1380,7 @@ fn is_in_process_builtin_op(verb: &str) -> bool {
             | "whoami"
             | "winlog"
             | "xargs"
+            | "yq"
     )
 }
 
