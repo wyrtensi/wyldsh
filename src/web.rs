@@ -70,7 +70,7 @@ impl MemCacheEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum SsrfPolicy {
+pub(crate) enum SsrfPolicy {
     Strict,
     LoopbackOnly,
 }
@@ -449,7 +449,7 @@ impl ProxyConfig {
 }
 
 #[derive(Clone)]
-enum HopRoute {
+pub(crate) enum HopRoute {
     Direct,
     Proxy(String),
 }
@@ -1352,7 +1352,7 @@ fn gc_web_cache_with_limits(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FetchOptions {
     pub url: String,
     pub raw: bool,
@@ -1365,6 +1365,8 @@ pub struct FetchOptions {
     pub query: Option<String>,
     pub timeout_ms: Option<u64>,
     pub out_file: Option<PathBuf>,
+    pub llms: bool,
+    pub no_rewrite: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1616,11 +1618,159 @@ pub(crate) async fn client_for_strict_url(
     url_str: &str,
     env: Option<&HashMap<OsString, OsString>>,
 ) -> Result<(Url, Client), String> {
+    client_for_url_with_policy(url_str, SsrfPolicy::Strict, env).await
+}
+
+pub(crate) async fn client_for_url_with_policy(
+    url_str: &str,
+    policy: SsrfPolicy,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> Result<(Url, Client), String> {
     let rt = web_runtime()?;
     let proxy_cfg = resolve_proxy_config(env);
-    let (url, route) = validate_hop_and_route(url_str, SsrfPolicy::Strict, &proxy_cfg).await?;
-    let client = client_for_hop(rt, SsrfPolicy::Strict, &route, &proxy_cfg)?;
+    let (url, route) = validate_hop_and_route(url_str, policy, &proxy_cfg).await?;
+    let client = client_for_hop(rt, policy, &route, &proxy_cfg)?;
     Ok((url, client))
+}
+
+pub(crate) async fn validate_and_route_url(
+    url_str: &str,
+    policy: SsrfPolicy,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> Result<HopRoute, String> {
+    let proxy_cfg = resolve_proxy_config(env);
+    let (_, route) = validate_hop_and_route(url_str, policy, &proxy_cfg).await?;
+    Ok(route)
+}
+
+/// Rewrites GitHub HTML blob URLs (`https://github.com/owner/repo/blob/ref/path`)
+/// directly to `https://raw.githubusercontent.com/owner/repo/ref/path`.
+pub(crate) fn rewrite_github_blob_url(raw_url: &str) -> Option<String> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.collect();
+    if segs.len() < 5 || segs[2] != "blob" {
+        return None;
+    }
+    let owner = segs[0];
+    let repo = segs[1];
+    let rest = segs[3..].join("/");
+    if owner.is_empty() || repo.is_empty() || rest.is_empty() {
+        return None;
+    }
+    Some(format!("https://raw.githubusercontent.com/{owner}/{repo}/{rest}"))
+}
+
+/// Parses GitHub issue or pull-request URLs (`https://github.com/owner/repo/(issues|pull)/N`).
+pub(crate) fn parse_github_issue_or_pr_url(raw_url: &str) -> Option<(String, String, &'static str, u64)> {
+    let parsed = Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let segs: Vec<&str> = parsed.path_segments()?.collect();
+    if segs.len() != 4 {
+        return None;
+    }
+    let kind = match segs[2] {
+        "issues" => "issue",
+        "pull" => "pull",
+        _ => return None,
+    };
+    let num: u64 = segs[3].parse().ok()?;
+    if segs[0].is_empty() || segs[1].is_empty() || num == 0 {
+        return None;
+    }
+    Some((segs[0].to_string(), segs[1].to_string(), kind, num))
+}
+
+async fn try_fetch_github_issue_markdown(
+    owner: &str,
+    repo: &str,
+    kind: &str,
+    number: u64,
+    env: Option<&HashMap<OsString, OsString>>,
+    timeout: Duration,
+) -> Option<String> {
+    let issue_url = format!("https://api.github.com/repos/{owner}/{repo}/issues/{number}");
+    let (url, client) = client_for_url_with_policy(&issue_url, SsrfPolicy::Strict, env)
+        .await
+        .ok()?;
+    let token = env
+        .and_then(|m| {
+            env_lookup_ci(Some(m), &["GITHUB_TOKEN", "GH_TOKEN"])
+        })
+        .or_else(|| std::env::var("GITHUB_TOKEN").ok().or_else(|| std::env::var("GH_TOKEN").ok()));
+
+    let mut req = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .timeout(timeout);
+    if let Some(ref tok) = token {
+        if !tok.trim().is_empty() {
+            req = req.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", tok.trim()));
+        }
+    }
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let issue: Value = resp.json().await.ok()?;
+    let title = issue["title"].as_str().unwrap_or("(untitled)");
+    let state = issue["state"].as_str().unwrap_or("unknown");
+    let author = issue["user"]["login"].as_str().unwrap_or("unknown");
+    let labels: Vec<&str> = issue["labels"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|l| l["name"].as_str()).collect())
+        .unwrap_or_default();
+    let body = issue["body"].as_str().unwrap_or("").trim();
+
+    let mut md = String::new();
+    md.push_str(&format!("# [{kind} #{number}] {title}\n\n"));
+    md.push_str(&format!("- **Repo:** `{owner}/{repo}`\n- **State:** `{state}`\n- **Author:** `@{author}`\n"));
+    if !labels.is_empty() {
+        md.push_str(&format!("- **Labels:** {}\n", labels.join(", ")));
+    }
+    md.push('\n');
+    if !body.is_empty() {
+        md.push_str(body);
+        md.push('\n');
+    }
+
+    // Fetch up to 15 comments if comments > 0.
+    let comment_count = issue["comments"].as_u64().unwrap_or(0);
+    if comment_count > 0 {
+        let comments_url = format!("{issue_url}/comments?per_page=15");
+        if let Ok((cu, cclient)) = client_for_url_with_policy(&comments_url, SsrfPolicy::Strict, env).await {
+            let mut creq = cclient
+                .get(cu)
+                .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+                .timeout(timeout);
+            if let Some(ref tok) = token {
+                if !tok.trim().is_empty() {
+                    creq = creq.header(reqwest::header::AUTHORIZATION, format!("Bearer {}", tok.trim()));
+                }
+            }
+            if let Ok(cresp) = creq.send().await {
+                if cresp.status().is_success() {
+                    if let Ok(Value::Array(comments)) = cresp.json::<Value>().await {
+                        if !comments.is_empty() {
+                            md.push_str(&format!("\n## Comments ({} shown of {comment_count})\n", comments.len()));
+                            for c in comments {
+                                let cauthor = c["user"]["login"].as_str().unwrap_or("unknown");
+                                let cbody = c["body"].as_str().unwrap_or("").trim();
+                                md.push_str(&format!("\n### @{cauthor}\n{cbody}\n"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some(md)
 }
 
 #[cfg(test)]
@@ -1739,7 +1889,7 @@ pub async fn fetch_url_with_root_env(
 }
 
 async fn fetch_url_internal(
-    opts: FetchOptions,
+    mut opts: FetchOptions,
     allow_local_initial: bool,
     allow_long_url_in_hints: bool,
     root: Option<&Path>,
@@ -1764,6 +1914,72 @@ async fn fetch_url_internal(
             2,
             "web · invalid url",
         );
+    }
+
+    // 1. Optional `--llms` discovery: probe `<origin>/llms.txt` first; fall back to original URL.
+    if opts.llms && opts.out_file.is_none() {
+        if let Ok(parsed) = Url::parse(&opts.url) {
+            if let Some(host) = parsed.host_str() {
+                let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+                let llms_url = format!("{}://{host}{port_part}/llms.txt", parsed.scheme());
+                if llms_url != opts.url {
+                    let mut llms_opts = opts.clone();
+                    llms_opts.url = llms_url;
+                    llms_opts.llms = false;
+                    let probe = Box::pin(fetch_url_internal(
+                        llms_opts,
+                        allow_local_initial,
+                        allow_long_url_in_hints,
+                        root,
+                        env,
+                    ))
+                    .await;
+                    if probe.exit_code == 0 && !probe.stdout.trim().is_empty() {
+                        return probe;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Auto-rewrite GitHub blob URLs directly to raw.githubusercontent.com unless --raw / --no-rewrite.
+    if !opts.raw && !opts.no_rewrite && opts.out_file.is_none() {
+        if let Some(raw_gh) = rewrite_github_blob_url(&opts.url) {
+            opts.url = raw_gh;
+        }
+    }
+
+    // 3. Compact GitHub Issue / PR API rendering unless --raw / --no-rewrite.
+    if !opts.raw && !opts.no_rewrite && opts.out_file.is_none() {
+        if let Some((owner, repo, kind, number)) = parse_github_issue_or_pr_url(&opts.url) {
+            let api_timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(10_000).min(30_000));
+            if let Some(md) =
+                try_fetch_github_issue_markdown(&owner, &repo, kind, number, env, api_timeout).await
+            {
+                let orig_b = md.len();
+                let formatted = match format_fetched_body_checked(
+                    Cow::Owned(md),
+                    &opts,
+                    true,
+                    &opts.url,
+                    false,
+                    allow_long_url_in_hints,
+                ) {
+                    Ok(s) => s,
+                    Err((c, msg)) => return fail_fetch(start, msg, c, "web · error"),
+                };
+                return FetchResult {
+                    stdout: formatted,
+                    stderr: String::new(),
+                    exit_code: 0,
+                    web_tag: "web · github-api".to_string(),
+                    elapsed_ms: start.elapsed().as_millis(),
+                    source_ref: None,
+                    original_bytes: orig_b,
+                    from_cache: false,
+                };
+            }
+        }
     }
 
     let proxy_cfg = resolve_proxy_config(env);
@@ -2576,6 +2792,29 @@ impl ElementHandler for SkipHiddenAndChromeHandler {
                 "navigation" | "banner" | "contentinfo" | "complementary" | "dialog" | "alertdialog"
             ) {
                 return None;
+            }
+        }
+        // Prune common documentation framework sidebars, TOC chrome, breadcrumbs, and pagers
+        // (Docusaurus, VitePress, Mintlify, MkDocs, ReadTheDocs / Sphinx).
+        for attr_name in ["class", "id"] {
+            if let Some(val) = element.node.attr(attr_name) {
+                let low = val.to_ascii_lowercase();
+                if low.contains("theme-doc-sidebar")
+                    || low.contains("table-of-contents")
+                    || low.contains("vp-sidebar")
+                    || low.contains("vpsidebar")
+                    || low.contains("vp-doc-aside")
+                    || low.contains("md-sidebar")
+                    || low.contains("wy-nav-side")
+                    || low.contains("wy-side-scroll")
+                    || low.contains("rst-versions")
+                    || low.contains("mintlify-sidebar")
+                    || low.contains("docs-sidebar")
+                    || low.contains("toc-sidebar")
+                    || low.contains("pagination-nav")
+                {
+                    return None;
+                }
             }
         }
         handlers.fallback(element)
@@ -3893,6 +4132,8 @@ pub async fn run_websearch_with_env(
                 query: Some(opts.query.clone()),
                 timeout_ms: opts.timeout_ms,
                 out_file: None,
+            llms: false,
+            no_rewrite: false,
             },
             false,
             false,
@@ -4236,6 +4477,8 @@ mod tests {
             query: None,
             timeout_ms: None,
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         };
         let stripped = strip_relative_doc_links(sample);
         assert!(stripped.contains("Uses Mutex and [Rust](https://www.rust-lang.org)."));
@@ -4663,6 +4906,8 @@ mod tests {
             query: None,
             timeout_ms: Some(5_000),
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         })
         .await;
         assert_eq!(res_304.exit_code, 0, "stderr: {}", res_304.stderr);
@@ -4688,6 +4933,8 @@ mod tests {
             query: None,
             timeout_ms: Some(5_000),
             out_file: Some(bin_out.clone()),
+            llms: false,
+            no_rewrite: false,
         })
         .await;
         assert_ne!(res_bin.exit_code, 0);
@@ -4761,6 +5008,8 @@ mod tests {
             query: None,
             timeout_ms: Some(1_000),
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         })
         .await;
         assert_eq!(imds_res.exit_code, 2);
@@ -4836,6 +5085,8 @@ mod tests {
             query: None,
             timeout_ms: Some(3_000),
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         };
 
         let r_imds = fetch_url(mk_opts(format!("http://{addr}/redir-imds"))).await;
@@ -4973,6 +5224,8 @@ mod tests {
             query: None,
             timeout_ms: Some(3_000),
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         })
         .await;
         assert_eq!(res.exit_code, 0, "{res:?}");
@@ -5056,6 +5309,8 @@ mod tests {
                     query: Some("gizmo".to_string()),
                     timeout_ms: Some(3_000),
                     out_file: None,
+            llms: false,
+            no_rewrite: false,
                 };
                 let out = format_fetched_body_checked_extras(
                     Cow::Borrowed(rec.body.as_str()),
@@ -5158,6 +5413,8 @@ mod tests {
                     query: None,
                     timeout_ms: Some(1_000),
                     out_file: Some(bad.clone()),
+                    llms: false,
+                    no_rewrite: false,
                 },
                 Some(&root_dir),
             )
@@ -5251,6 +5508,8 @@ mod tests {
                 query: None,
                 timeout_ms: Some(10_000),
                 out_file: Some(html_out.clone()),
+                llms: false,
+                no_rewrite: false,
             },
             Some(&root_dir),
         )
@@ -5276,6 +5535,8 @@ mod tests {
                 query: None,
                 timeout_ms: Some(15_000),
                 out_file: Some(cap_out.clone()),
+                llms: false,
+                no_rewrite: false,
             },
             Some(&root_dir),
         )
@@ -5312,6 +5573,8 @@ mod tests {
             query: None,
             timeout_ms: None,
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         };
         let sliced = format_fetched_body("L1\nL2\nL3\nL4\n".into(), &opts);
         assert!(!sliced.contains("--lines 0"), "contradictory --lines 0 hint:\n{sliced}");
@@ -5513,6 +5776,8 @@ mod tests {
             query: None,
             timeout_ms: Some(3_000),
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         };
 
         for (path, code_str, expected_fragment) in [
@@ -5739,6 +6004,8 @@ mod tests {
             query: None,
             timeout_ms: Some(1500),
             out_file: None,
+            llms: false,
+            no_rewrite: false,
         };
         // Strict caller (e.g. websearch) MUST NOT serve an unverified cache entry without DNS check
         // (both from mem-cache and after clearing mem-cache from disk-cache).
@@ -5800,5 +6067,28 @@ mod tests {
         for ext in [".txt", ".meta.json", ".display.txt", ".struct.json"] {
             let _ = fs::remove_file(rt.cache_dir.join(format!("{key}{ext}")));
         }
+    }
+
+    #[test]
+    fn smart_fetch_github_rewrites_and_docs_sidebar_pruning() {
+        assert_eq!(
+            rewrite_github_blob_url("https://github.com/wyrtensi/wyldsh/blob/main/src/main.rs").as_deref(),
+            Some("https://raw.githubusercontent.com/wyrtensi/wyldsh/main/src/main.rs")
+        );
+        assert!(rewrite_github_blob_url("https://github.com/wyrtensi/wyldsh/tree/main/src").is_none());
+        assert_eq!(
+            parse_github_issue_or_pr_url("https://github.com/wyrtensi/wyldsh/issues/42"),
+            Some(("wyrtensi".into(), "wyldsh".into(), "issue", 42))
+        );
+        assert_eq!(
+            parse_github_issue_or_pr_url("https://github.com/wyrtensi/wyldsh/pull/7"),
+            Some(("wyrtensi".into(), "wyldsh".into(), "pull", 7))
+        );
+
+        let html = r#"<html><body><div class="theme-doc-sidebar-container">SIDEBAR_NOISE</div><main><h1>Real Title</h1><p>Useful docs text.</p></main></body></html>"#;
+        let conv = html_to_markdown_converter();
+        let md = conv.convert(html).unwrap();
+        assert!(md.contains("Real Title") && md.contains("Useful docs text"), "{md}");
+        assert!(!md.contains("SIDEBAR_NOISE"), "docs sidebar should be pruned: {md}");
     }
 }

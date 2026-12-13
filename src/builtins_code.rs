@@ -2044,6 +2044,37 @@ fn eval_jq(expr: &JqExpr, input: &Value, abort: &AtomicBool) -> Result<Vec<Value
     eval_jq_with_vars(expr, input, &HashMap::new(), abort)
 }
 
+pub(crate) fn eval_jq_json_str(
+    filter: &str,
+    json_str: &str,
+    raw_output: bool,
+    compact_output: bool,
+) -> Result<String, String> {
+    let expr = parse_jq_expr(filter)?;
+    let input: Value =
+        serde_json::from_str(json_str).map_err(|e| format!("JSON parse error: {e}"))?;
+    let abort = AtomicBool::new(false);
+    let vals = eval_jq_with_vars(&expr, &input, &HashMap::new(), &abort)?;
+    let mut out = String::new();
+    for v in &vals {
+        if raw_output {
+            if let Value::String(s) = v {
+                out.push_str(s);
+                out.push('\n');
+                continue;
+            }
+        }
+        let s = if compact_output {
+            serde_json::to_string(v).unwrap_or_default()
+        } else {
+            serde_json::to_string_pretty(v).unwrap_or_default()
+        };
+        out.push_str(&s);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 fn eval_jq_with_vars(
     expr: &JqExpr,
     input: &Value,

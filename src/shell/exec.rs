@@ -914,6 +914,61 @@ fn d_fetch(
     (res.exit_code, res.stdout, res.stderr)
 }
 
+fn d_http(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let args_owned = args.to_vec();
+    let cwd_owned = cwd.to_path_buf();
+    let env_owned = env.clone();
+    let ctx_owned = ctx.clone();
+    let res = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::net_ops::run_http_async(
+            &args_owned,
+            &cwd_owned,
+            &ctx_owned,
+            &env_owned,
+        ))
+    });
+    ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
+    res
+}
+
+fn d_tls(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let args_owned = args.to_vec();
+    let env_owned = env.clone();
+    let res = tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(crate::net_ops::run_tls_async(
+            &args_owned,
+            &env_owned,
+        ))
+    });
+    ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
+    res
+}
+
+fn d_dns(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::net_ops::run_dns_sync(args)
+}
+
 fn d_websearch(
     _n: &str,
     args: &[String],
@@ -998,6 +1053,9 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
     ),
     BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false, false),
+    BuiltinSpec::full("http", Some(|c, _, _| Some(Rc::new(HttpCommand { ctx: c.clone() }))), d_http, DirectTier::None, false, false),
+    BuiltinSpec::full("tls", Some(|c, _, _| Some(Rc::new(TlsCommand { stats: c.stats.clone() }))), d_tls, DirectTier::None, false, false),
+    BuiltinSpec::full("dns", Some(|c, _, _| Some(Rc::new(DnsCommand { stats: c.stats.clone() }))), d_dns, DirectTier::Fast, false, false),
     BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
     BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
     BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
@@ -3763,6 +3821,8 @@ const FETCH_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("raw", None, Some("raw")),
     FlagSpec::flag("fresh", None, Some("fresh")),
     FlagSpec::flag("links", None, Some("links")),
+    FlagSpec::flag("llms", None, Some("llms")),
+    FlagSpec::flag("no_rewrite", None, Some("no-rewrite")),
     FlagSpec::usize_range("max_chars", None, Some("max-chars"), 0, usize::MAX),
     FlagSpec::str("lines", Some('n'), Some("lines")),
     FlagSpec::str("find", None, Some("find")),
@@ -3921,7 +3981,69 @@ fn parse_fetch_args(
         query: parsed.last_str("query").map(str::to_string),
         timeout_ms: parsed.last_u64("timeout"),
         out_file,
+        llms: parsed.has("llms"),
+        no_rewrite: parsed.has("no_rewrite"),
     }))
+}
+
+struct HttpCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for HttpCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
+            let (code, out, err) = crate::net_ops::run_http_async(&args, &cwd, &ctx, &env).await;
+            ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct TlsCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for TlsCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let stats = self.stats.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let env = context.state.env_vars().clone();
+            let (code, out, err) = crate::net_ops::run_tls_async(&args, &env).await;
+            stats.web_hits.fetch_add(1, Ordering::Relaxed);
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct DnsCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for DnsCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let (code, out, err) = tokio::task::spawn_blocking(move || crate::net_ops::run_dns_sync(&args))
+                .await
+                .unwrap_or_else(|e| (1, String::new(), format!("dns: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
 }
 
 const WEBSEARCH_USAGE: &str = "\
