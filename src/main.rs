@@ -12,6 +12,7 @@ mod hash_ops;
 mod install;
 mod metrics;
 mod net_ops;
+mod ops_extra;
 mod output;
 mod ps_worker;
 mod runner_win;

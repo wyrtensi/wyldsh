@@ -1103,6 +1103,41 @@ fn d_sqlite(
     })
 }
 
+fn d_memo(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::ops_extra::run_memo_sync(args, cwd, env, ctx, stdin)
+}
+
+fn d_jsonl(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(ctx, stdin, |st, out, err| {
+        crate::ops_extra::run_jsonl_sync(args, cwd, ctx, st, out, err)
+    })
+}
+
+fn d_with_lock(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::ops_extra::run_with_lock_sync(args, cwd, env, ctx, stdin)
+}
+
 fn d_websearch(
     _n: &str,
     args: &[String],
@@ -1203,6 +1238,9 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("arc", Some(|c, _, _| Some(Rc::new(ArcCommand { ctx: c.clone() }))), d_arc, DirectTier::Fast, false, false),
     BuiltinSpec::full("doc2md", Some(|c, _, _| Some(Rc::new(Doc2mdCommand { ctx: c.clone() }))), d_doc2md, DirectTier::Fast, false, false),
     BuiltinSpec::full("sqlite", Some(|c, _, _| Some(Rc::new(SqliteCommand { ctx: c.clone() }))), d_sqlite, DirectTier::Fast, false, false),
+    BuiltinSpec::full("memo", Some(|c, _, _| Some(Rc::new(MemoCommand { ctx: c.clone() }))), d_memo, DirectTier::None, false, false).with_env(),
+    BuiltinSpec::full("jsonl", Some(|c, _, _| Some(Rc::new(JsonlCommand { ctx: c.clone() }))), d_jsonl, DirectTier::Fast, false, false),
+    BuiltinSpec::full("with-lock", Some(|c, _, _| Some(Rc::new(WithLockCommand { ctx: c.clone() }))), d_with_lock, DirectTier::None, false, false).with_env(),
     BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
     BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
     BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
@@ -4421,6 +4459,89 @@ impl ShellCommand for SqliteCommand {
             })
             .await
             .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct MemoCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for MemoCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                crate::ops_extra::run_memo_sync(&args, &cwd, &env_map, &ctx, stdin_opt)
+            })
+            .await
+            .unwrap_or_else(|e| (1, String::new(), format!("memo: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct JsonlCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for JsonlCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let stdin = context.stdin;
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                crate::ops_extra::run_jsonl_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct WithLockCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for WithLockCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                crate::ops_extra::run_with_lock_sync(&args, &cwd, &env_map, &ctx, stdin_opt)
+            })
+            .await
+            .unwrap_or_else(|e| (1, String::new(), format!("with-lock: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
             ExecuteResult::from_exit_code(code)
         }
         .boxed_local()
