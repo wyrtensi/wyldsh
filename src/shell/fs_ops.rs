@@ -747,6 +747,16 @@ pub(super) fn run_cat_sync(
                     let _ = stderr.write_line(&format!("cat: {e}"));
                     exit_code = 1;
                 }
+            } else if let Some(slot_name) = path_str.strip_prefix("@mem:") {
+                match crate::sys_ops::mem_get(slot_name) {
+                    Some(bytes) => {
+                        let _ = stdout.write_all(&bytes);
+                    }
+                    None => {
+                        let _ = stderr.write_line(&format!("cat: @mem:{slot_name}: slot not found"));
+                        exit_code = 1;
+                    }
+                }
             } else {
                 let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
                     Ok(p) => p,

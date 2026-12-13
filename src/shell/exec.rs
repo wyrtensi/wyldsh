@@ -969,6 +969,80 @@ fn d_dns(
     crate::net_ops::run_dns_sync(args)
 }
 
+fn d_ports(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::sys_ops::run_ports_sync(args)
+}
+
+fn d_clip(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let mut bytes = Vec::new();
+    if let Some(s) = stdin {
+        let _ = s.pipe_to(&mut bytes);
+    }
+    crate::sys_ops::run_clip_sync(args, &bytes)
+}
+
+fn d_paste(
+    _n: &str,
+    _args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::sys_ops::run_paste_sync()
+}
+
+fn d_winlog(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::sys_ops::run_winlog_sync(args)
+}
+
+fn d_imginfo(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    crate::sys_ops::run_imginfo_sync(args, cwd, ctx)
+}
+
+fn d_mem(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let mut bytes = Vec::new();
+    if let Some(s) = stdin {
+        let _ = s.pipe_to(&mut bytes);
+    }
+    crate::sys_ops::run_mem_sync(args, &bytes)
+}
+
 fn d_websearch(
     _n: &str,
     args: &[String],
@@ -1056,6 +1130,12 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("http", Some(|c, _, _| Some(Rc::new(HttpCommand { ctx: c.clone() }))), d_http, DirectTier::None, false, false),
     BuiltinSpec::full("tls", Some(|c, _, _| Some(Rc::new(TlsCommand { stats: c.stats.clone() }))), d_tls, DirectTier::None, false, false),
     BuiltinSpec::full("dns", Some(|c, _, _| Some(Rc::new(DnsCommand { stats: c.stats.clone() }))), d_dns, DirectTier::Fast, false, false),
+    BuiltinSpec::full("ports", Some(|c, _, _| Some(Rc::new(PortsCommand { stats: c.stats.clone() }))), d_ports, DirectTier::Fast, false, false),
+    BuiltinSpec::full("clip", Some(|c, _, _| Some(Rc::new(ClipCommand { stats: c.stats.clone() }))), d_clip, DirectTier::Fast, false, false),
+    BuiltinSpec::full("paste", Some(|c, _, _| Some(Rc::new(PasteCommand { stats: c.stats.clone() }))), d_paste, DirectTier::Fast, false, false),
+    BuiltinSpec::full("winlog", Some(|c, _, _| Some(Rc::new(WinlogCommand { stats: c.stats.clone() }))), d_winlog, DirectTier::Fast, false, false),
+    BuiltinSpec::full("imginfo", Some(|c, _, _| Some(Rc::new(ImginfoCommand { ctx: c.clone() }))), d_imginfo, DirectTier::Fast, false, false),
+    BuiltinSpec::full("mem", Some(|c, _, _| Some(Rc::new(MemCommand { stats: c.stats.clone() }))), d_mem, DirectTier::Fast, false, false),
     BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
     BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
     BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
@@ -4046,6 +4126,137 @@ impl ShellCommand for DnsCommand {
     }
 }
 
+struct PortsCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for PortsCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let (code, out, err) = tokio::task::spawn_blocking(move || crate::sys_ops::run_ports_sync(&args))
+                .await
+                .unwrap_or_else(|e| (1, String::new(), format!("ports: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct ClipCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for ClipCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let stdin = context.stdin;
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                if args.is_empty() {
+                    let _ = stdin.pipe_to(&mut bytes);
+                }
+                crate::sys_ops::run_clip_sync(&args, &bytes)
+            })
+            .await
+            .unwrap_or_else(|e| (1, String::new(), format!("clip: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct PasteCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for PasteCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let (code, out, err) = tokio::task::spawn_blocking(crate::sys_ops::run_paste_sync)
+                .await
+                .unwrap_or_else(|e| (1, String::new(), format!("paste: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct WinlogCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for WinlogCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let (code, out, err) = tokio::task::spawn_blocking(move || crate::sys_ops::run_winlog_sync(&args))
+                .await
+                .unwrap_or_else(|e| (1, String::new(), format!("winlog: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct ImginfoCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for ImginfoCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                crate::sys_ops::run_imginfo_sync(&args, &cwd, &ctx)
+            })
+            .await
+            .unwrap_or_else(|e| (1, String::new(), format!("imginfo: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+struct MemCommand {
+    stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for MemCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let stdin = context.stdin;
+            let (code, out, err) = tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                if matches!(args.first().map(String::as_str), Some("set" | "append")) && args.len() <= 2 {
+                    let _ = stdin.pipe_to(&mut bytes);
+                }
+                crate::sys_ops::run_mem_sync(&args, &bytes)
+            })
+            .await
+            .unwrap_or_else(|e| (1, String::new(), format!("mem: {e}\n")));
+            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
 const WEBSEARCH_USAGE: &str = "\
 Usage: websearch <query>... [OPTIONS]
 Options:
@@ -5351,6 +5562,50 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     timeout_ms: Option<u64>,
     root: Option<&Path>,
     extra_env: Option<&HashMap<OsString, OsString>>,
+    mut allowed_read_files: Vec<PathBuf>,
+    cancel: Option<CancelHandle>,
+    ephemeral_direct: bool,
+) -> anyhow::Result<RunOutput> {
+    let mem_plan = match crate::sys_ops::prepare_mem_redirects(cmd) {
+        Ok(p) => p,
+        Err(msg) => return Ok(quick_error_output(Instant::now(), &msg, 1)),
+    };
+    let effective_cmd: &str = if let Some(ref plan) = mem_plan {
+        allowed_read_files.extend(plan.allowed_read_files.iter().cloned());
+        &plan.rewritten_cmd
+    } else {
+        cmd
+    };
+    let res = run_command_with_root_env_and_files_cancel_core(
+        effective_cmd,
+        cwd,
+        timeout_ms,
+        root,
+        extra_env,
+        allowed_read_files,
+        cancel,
+        ephemeral_direct,
+    )
+    .await;
+    if let Some(ref plan) = mem_plan {
+        if let Err(e) = plan.commit_writes() {
+            if let Ok(mut out) = res {
+                out.stderr.push_str(&format!("{e}\n"));
+                out.exit_code = 1;
+                return Ok(out);
+            }
+        }
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_command_with_root_env_and_files_cancel_core(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
@@ -6195,5 +6450,25 @@ mod tests {
         let pip = maybe_inject_headless_env(Path::new("uv.exe"), &HashMap::new(), false)
             .expect("uv headless env");
         assert_eq!(pip.get(OsStr::new("PIP_NO_INPUT")), Some(&OsString::from("1")));
+    }
+
+    #[tokio::test]
+    async fn mem_redirect_and_cat_bridge_across_commands() {
+        let slot = format!("redir_slot_{}", std::process::id());
+        let r1 = super::super::run_command(&format!("echo hello_mem > @mem:{slot}"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        let r2 = super::super::run_command(&format!("cat @mem:{slot}"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert_eq!(r2.stdout.trim(), "hello_mem");
+        let r3 = super::super::run_command(&format!("wc -c < @mem:{slot}"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(r3.exit_code, 0, "stderr={}", r3.stderr);
+        assert!(r3.stdout.trim().parse::<usize>().unwrap_or(0) >= 9, "{}", r3.stdout);
+        crate::sys_ops::mem_rm(&slot);
     }
 }

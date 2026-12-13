@@ -15,6 +15,7 @@ mod ps_worker;
 mod runner_win;
 mod session;
 mod shell;
+mod sys_ops;
 mod ui;
 mod update;
 mod web;
@@ -229,17 +230,17 @@ struct RunBatchArgs {
 fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["start", "read", "write", "kill", "list"],
-        "description": "Session action: start, read, write, kill, or list"
+        "enum": ["start", "read", "write", "kill", "list", "restart"],
+        "description": "Session action: start, read, write, kill, list, or restart"
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", or "list"
+    /// Session action: "start", "read", "write", "kill", "list", or "restart"
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// Session ID returned by "start" (required for read, write, kill, restart)
     id: Option<String>,
     /// Command to launch (required for "start")
     cmd: Option<String>,
@@ -249,7 +250,7 @@ struct SessionArgs {
     input: Option<String>,
     /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 10000)
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write)
+    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write, restart)
     wait_for: Option<String>,
     /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
     timeout_ms: Option<u64>,
@@ -259,6 +260,11 @@ struct SessionArgs {
     tail_lines: Option<usize>,
     /// Optional response byte cap override (defaults to client cap; 0 disables truncation while still stripping ANSI/CR)
     max_output_bytes: Option<usize>,
+    /// Optional regex: keep only matching lines on "read" (applied before tail_lines)
+    #[serde(rename = "match")]
+    match_pattern: Option<String>,
+    /// Optional regex: drop matching lines on "read" (applied before tail_lines)
+    exclude: Option<String>,
 }
 
 #[derive(Clone)]
@@ -632,8 +638,23 @@ impl WyldshMcp {
                             peek: args.peek.unwrap_or(false),
                             tail_lines: args.tail_lines,
                             max_output_bytes: Some(session_cap),
+                            match_pattern: args.match_pattern.as_deref(),
+                            exclude_pattern: args.exclude.as_deref(),
                         },
                         cancel_ref,
+                    )
+                }
+                "restart" => {
+                    let id = args
+                        .id
+                        .as_deref()
+                        .ok_or_else(|| "session restart requires `id`".to_string())?;
+                    sessions.restart_with_opts_cancel_cap(
+                        id,
+                        args.wait_for.as_deref(),
+                        args.timeout_ms,
+                        cancel_ref,
+                        Some(session_cap),
                     )
                 }
                 "write" => {
@@ -664,7 +685,7 @@ impl WyldshMcp {
                 }
                 "list" => sessions.list(),
                 other => Err(format!(
-                    "unknown session action '{other}' (expected start, read, write, kill, or list)"
+                    "unknown session action '{other}' (expected start, read, write, kill, list, or restart)"
                 )),
             }
         })

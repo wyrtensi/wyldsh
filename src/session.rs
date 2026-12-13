@@ -368,6 +368,9 @@ struct Session {
     abort_flag: Arc<AtomicBool>,
     shutdown_event: Arc<OwnedHandle>,
     pump_thread: Option<JoinHandle<()>>,
+    orig_cmd: String,
+    orig_cwd: Option<String>,
+    orig_root: Option<PathBuf>,
 }
 
 type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
@@ -565,6 +568,65 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        self.start_with_id_root_opts_cancel_cap(
+            None,
+            cmd,
+            cwd,
+            root,
+            wait_for,
+            timeout_ms,
+            cancel,
+            max_output_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restart_with_opts_cancel_cap(
+        &self,
+        id: &str,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
+    ) -> Result<String, String> {
+        if is_cancelled(cancel) {
+            return Err("session request cancelled".to_string());
+        }
+        let old = {
+            let mut guard = lock_unpoisoned(&self.sessions);
+            guard
+                .remove(id)
+                .ok_or_else(|| format!("unknown session '{id}'"))?
+        };
+        let orig_cmd = old.orig_cmd.clone();
+        let orig_cwd = old.orig_cwd.clone();
+        let orig_root = old.orig_root.clone();
+        shutdown_session(old);
+
+        self.start_with_id_root_opts_cancel_cap(
+            Some(id.to_string()),
+            &orig_cmd,
+            orig_cwd.as_deref(),
+            orig_root.as_deref(),
+            wait_for,
+            timeout_ms,
+            cancel,
+            max_output_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_with_id_root_opts_cancel_cap(
+        &self,
+        reuse_id: Option<String>,
+        cmd: &str,
+        cwd: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
+    ) -> Result<String, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
@@ -703,7 +765,8 @@ impl SessionManager {
             cvar.notify_all();
         });
 
-        let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
+        let is_restart = reuse_id.is_some();
+        let id = reuse_id.unwrap_or_else(|| format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
         let session = Session {
             pid,
             job,
@@ -712,6 +775,9 @@ impl SessionManager {
             abort_flag,
             shutdown_event,
             pump_thread: Some(pump_thread),
+            orig_cmd: cmd.to_string(),
+            orig_cwd: cwd.map(str::to_string),
+            orig_root: root.map(Path::to_path_buf),
         };
 
         // Register session BEFORE `wait_for` so concurrent list/drop/capacity checks see it.
@@ -759,7 +825,8 @@ impl SessionManager {
             exit_code,
             wait_for.is_some() && !matched,
         );
-        let header = format!("session {id} started (pid {pid})\n");
+        let verb = if is_restart { "restarted" } else { "started" };
+        let header = format!("session {id} {verb} (pid {pid})\n");
         let footer = format!("[{ms}ms · session {id} · {status}]");
         let clean = cap_session_body(
             initial_output,
@@ -819,6 +886,8 @@ impl SessionManager {
                 peek: false,
                 tail_lines: None,
                 max_output_bytes,
+                match_pattern: None,
+                exclude_pattern: None,
             },
             cancel,
         )
@@ -834,6 +903,14 @@ impl SessionManager {
         let wait_spec = match opts.wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
+        };
+        let match_re = match opts.match_pattern {
+            Some(pat) if !pat.is_empty() => Some(build_regex_matcher(pat)?),
+            _ => None,
+        };
+        let exclude_re = match opts.exclude_pattern {
+            Some(pat) if !pat.is_empty() => Some(build_regex_matcher(pat)?),
+            _ => None,
         };
         let shared = {
             let guard = lock_unpoisoned(&self.sessions);
@@ -855,6 +932,11 @@ impl SessionManager {
             return Err("session request cancelled".to_string());
         }
 
+        let text = if match_re.is_some() || exclude_re.is_some() {
+            filter_session_lines(&output::strip_ansi(&text), match_re.as_ref(), exclude_re.as_ref())
+        } else {
+            text
+        };
         let text = if let Some(n) = opts.tail_lines {
             tail_last_lines(&output::strip_ansi(&text), n)
         } else {
@@ -1037,6 +1119,44 @@ pub struct SessionReadOpts<'a> {
     pub peek: bool,
     pub tail_lines: Option<usize>,
     pub max_output_bytes: Option<usize>,
+    pub match_pattern: Option<&'a str>,
+    pub exclude_pattern: Option<&'a str>,
+}
+
+fn filter_session_lines(
+    text: &str,
+    match_re: Option<&RegexMatcher>,
+    exclude_re: Option<&RegexMatcher>,
+) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let had_trailing_nl = text.ends_with('\n');
+    let kept: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            let b = line.as_bytes();
+            if let Some(m) = match_re {
+                if !m.is_match(b).unwrap_or(false) {
+                    return false;
+                }
+            }
+            if let Some(ex) = exclude_re {
+                if ex.is_match(b).unwrap_or(false) {
+                    return false;
+                }
+            }
+            true
+        })
+        .collect();
+    if kept.is_empty() {
+        return String::new();
+    }
+    let mut out = kept.join("\n");
+    if had_trailing_nl {
+        out.push('\n');
+    }
+    out
 }
 
 fn tail_last_lines(text: &str, max_lines: usize) -> String {
@@ -2724,5 +2844,34 @@ mod tests {
             snap.starts_with("ривет"),
             "expected window to start on next valid char boundary 'ривет', got: {snap:?}"
         );
+    }
+
+    #[test]
+    fn session_filter_lines_and_restart_preserve_id() {
+        let m = build_regex_matcher("ERROR|WARN").unwrap();
+        let ex = build_regex_matcher("/health").unwrap();
+        let raw = "INFO GET /health 200\nWARN slow /health\nERROR db timeout\nWARN cache miss\n";
+        let filtered = filter_session_lines(raw, Some(&m), Some(&ex));
+        assert_eq!(filtered, "ERROR db timeout\nWARN cache miss\n");
+
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts_cancel_cap(
+                "cmd /c echo BOOT_OK",
+                None,
+                None,
+                Some("BOOT_OK"),
+                Some(5_000),
+                None,
+                None,
+            )
+            .expect("start session");
+        assert!(started.contains("session s1 started"), "{started}");
+        let restarted = mgr
+            .restart_with_opts_cancel_cap("s1", Some("BOOT_OK"), Some(5_000), None, None)
+            .expect("restart session");
+        assert!(restarted.contains("session s1 restarted"), "{restarted}");
+        assert!(restarted.contains("BOOT_OK"), "{restarted}");
+        let _ = mgr.kill("s1");
     }
 }
