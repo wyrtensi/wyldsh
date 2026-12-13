@@ -6,12 +6,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use deno_task_shell::ShellPipeReader;
 use serde_json::{Map, Number, Value};
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::builtins_code;
 use crate::shell::{ExecCtx, PathAccess};
 use crate::workspace_cache;
+
+const MAX_DATA_PARSE_DEPTH: usize = 64;
 
 // ---------------------------------------------------------------------------
 // 1. JSONC stripper (`//`, `/* ... */`, trailing commas)
@@ -57,14 +60,20 @@ pub(crate) fn strip_jsonc(input: &str) -> String {
         }
         if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
             i += 2;
-            while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < b.len() {
+                if b[i] == b'*' && b[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 if b[i] == b'\n' {
                     no_comments.push('\n');
                 }
                 i += 1;
             }
-            if i + 1 < b.len() {
-                i += 2;
+            if !closed {
+                break;
             }
             continue;
         }
@@ -366,6 +375,13 @@ fn split_top_level_commas(s: &str) -> Vec<String> {
 }
 
 fn parse_toml_value(raw: &str) -> Result<Value, String> {
+    parse_toml_value_depth(raw, 0)
+}
+
+fn parse_toml_value_depth(raw: &str, depth: usize) -> Result<Value, String> {
+    if depth > MAX_DATA_PARSE_DEPTH {
+        return Err("TOML nesting depth limit exceeded".to_string());
+    }
     let s = raw.trim();
     if s.is_empty() {
         return Ok(Value::String(String::new()));
@@ -398,7 +414,7 @@ fn parse_toml_value(raw: &str) -> Result<Value, String> {
         let inner = &s[1..s.len() - 1];
         let mut arr = Vec::new();
         for item in split_top_level_commas(inner) {
-            arr.push(parse_toml_value(&item)?);
+            arr.push(parse_toml_value_depth(&item, depth + 1)?);
         }
         return Ok(Value::Array(arr));
     }
@@ -408,7 +424,7 @@ fn parse_toml_value(raw: &str) -> Result<Value, String> {
         for item in split_top_level_commas(inner) {
             if let Some((k, v)) = item.split_once('=') {
                 let key = k.trim().trim_matches(['"', '\'']).to_string();
-                map.insert(key, parse_toml_value(v)?);
+                map.insert(key, parse_toml_value_depth(v, depth + 1)?);
             }
         }
         return Ok(Value::Object(map));
@@ -607,7 +623,7 @@ fn strip_yaml_comment(s: &str) -> &str {
     s
 }
 
-fn parse_yaml_scalar(raw: &str) -> Value {
+fn parse_yaml_scalar(raw: &str, depth: usize) -> Value {
     let s = strip_yaml_comment(raw).trim();
     if s.is_empty() || s == "null" || s == "~" {
         return Value::Null;
@@ -624,18 +640,18 @@ fn parse_yaml_scalar(raw: &str) -> Value {
     if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
         return Value::String(s[1..s.len() - 1].replace("''", "'"));
     }
-    if s.starts_with('[') && s.ends_with(']') {
+    if depth < MAX_DATA_PARSE_DEPTH && s.starts_with('[') && s.ends_with(']') {
         let items: Vec<Value> = split_top_level_commas(&s[1..s.len() - 1])
             .into_iter()
-            .map(|x| parse_yaml_scalar(&x))
+            .map(|x| parse_yaml_scalar(&x, depth + 1))
             .collect();
         return Value::Array(items);
     }
-    if s.starts_with('{') && s.ends_with('}') {
+    if depth < MAX_DATA_PARSE_DEPTH && s.starts_with('{') && s.ends_with('}') {
         let mut map = Map::new();
         for item in split_top_level_commas(&s[1..s.len() - 1]) {
             if let Some((k, v)) = split_yaml_kv(&item) {
-                map.insert(k, parse_yaml_scalar(v));
+                map.insert(k, parse_yaml_scalar(v, depth + 1));
             }
         }
         return Value::Object(map);
@@ -687,7 +703,10 @@ fn yaml_indent(line: &str) -> usize {
     line.bytes().take_while(|&b| b == b' ').count()
 }
 
-fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize) -> Value {
+fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize, depth: usize) -> Result<Value, String> {
+    if depth > MAX_DATA_PARSE_DEPTH {
+        return Err("YAML nesting depth limit exceeded".to_string());
+    }
     // Advance past blank/comment/document-marker lines.
     while *idx < lines.len() {
         let t = strip_yaml_comment(lines[*idx]).trim();
@@ -698,11 +717,11 @@ fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize) -> Value
         }
     }
     if *idx >= lines.len() {
-        return Value::Null;
+        return Ok(Value::Null);
     }
     let first_indent = yaml_indent(lines[*idx]);
     if first_indent < min_indent {
-        return Value::Null;
+        return Ok(Value::Null);
     }
     let first_trimmed = strip_yaml_comment(lines[*idx]).trim();
     if first_trimmed.starts_with("- ") || first_trimmed == "-" {
@@ -723,10 +742,10 @@ fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize) -> Value
             let rest = cur_trimmed.strip_prefix('-').unwrap().trim();
             *idx += 1;
             if rest.is_empty() {
-                arr.push(parse_yaml_block(lines, idx, first_indent + 1));
+                arr.push(parse_yaml_block(lines, idx, first_indent + 1, depth + 1)?);
             } else if let Some((k, v)) = split_yaml_kv(rest) {
                 let mut map = Map::new();
-                let item_val = parse_yaml_inline_or_child(v, lines, idx, first_indent + 2);
+                let item_val = parse_yaml_inline_or_child(v, lines, idx, first_indent + 2, depth + 1)?;
                 map.insert(k, item_val);
                 // Collect sibling keys at indent >= first_indent + 2
                 while *idx < lines.len() {
@@ -741,7 +760,7 @@ fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize) -> Value
                     }
                     if let Some((sk, sv)) = split_yaml_kv(st) {
                         *idx += 1;
-                        let sval = parse_yaml_inline_or_child(sv, lines, idx, sind + 1);
+                        let sval = parse_yaml_inline_or_child(sv, lines, idx, sind + 1, depth + 1)?;
                         map.insert(sk, sval);
                     } else {
                         break;
@@ -749,10 +768,10 @@ fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize) -> Value
                 }
                 arr.push(Value::Object(map));
             } else {
-                arr.push(parse_yaml_scalar(rest));
+                arr.push(parse_yaml_scalar(rest, depth + 1));
             }
         }
-        return Value::Array(arr);
+        return Ok(Value::Array(arr));
     }
 
     let mut map = Map::new();
@@ -771,21 +790,27 @@ fn parse_yaml_block(lines: &[&str], idx: &mut usize, min_indent: usize) -> Value
         }
         if let Some((k, v)) = split_yaml_kv(cur_trimmed) {
             *idx += 1;
-            let val = parse_yaml_inline_or_child(v, lines, idx, first_indent + 1);
+            let val = parse_yaml_inline_or_child(v, lines, idx, first_indent + 1, depth + 1)?;
             map.insert(k, val);
         } else {
             // Standalone scalar document
             *idx += 1;
             if map.is_empty() {
-                return parse_yaml_scalar(cur_trimmed);
+                return Ok(parse_yaml_scalar(cur_trimmed, depth + 1));
             }
             break;
         }
     }
-    Value::Object(map)
+    Ok(Value::Object(map))
 }
 
-fn parse_yaml_inline_or_child(v: &str, lines: &[&str], idx: &mut usize, child_min_indent: usize) -> Value {
+fn parse_yaml_inline_or_child(
+    v: &str,
+    lines: &[&str],
+    idx: &mut usize,
+    child_min_indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
     let trimmed = strip_yaml_comment(v).trim();
     if matches!(trimmed, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
         let folded = trimmed.starts_with('>');
@@ -803,7 +828,7 @@ fn parse_yaml_inline_or_child(v: &str, lines: &[&str], idx: &mut usize, child_mi
                 break;
             }
             let bi = *block_indent.get_or_insert(ind);
-            let slice = if line.len() >= bi { &line[bi..] } else { line.trim_start() };
+            let slice = if ind >= bi { &line[bi..] } else { line.trim_start() };
             block_lines.push(slice.to_string());
             *idx += 1;
         }
@@ -815,7 +840,7 @@ fn parse_yaml_inline_or_child(v: &str, lines: &[&str], idx: &mut usize, child_mi
         } else {
             block_lines.join("\n")
         };
-        return Value::String(joined);
+        return Ok(Value::String(joined));
     }
     if trimmed.is_empty() {
         // Peek next non-empty line to see if child sequence starts at same indent (YAML allows `-` at parent indent)
@@ -827,18 +852,18 @@ fn parse_yaml_inline_or_child(v: &str, lines: &[&str], idx: &mut usize, child_mi
             let pt = strip_yaml_comment(lines[peek]).trim();
             let pind = yaml_indent(lines[peek]);
             if (pt.starts_with("- ") || pt == "-") && pind + 1 == child_min_indent {
-                return parse_yaml_block(lines, idx, pind);
+                return parse_yaml_block(lines, idx, pind, depth + 1);
             }
         }
-        return parse_yaml_block(lines, idx, child_min_indent);
+        return parse_yaml_block(lines, idx, child_min_indent, depth + 1);
     }
-    parse_yaml_scalar(trimmed)
+    Ok(parse_yaml_scalar(trimmed, depth + 1))
 }
 
 pub(crate) fn parse_yaml_to_json(input: &str) -> Result<Value, String> {
     let lines: Vec<&str> = input.lines().collect();
     let mut idx = 0usize;
-    Ok(parse_yaml_block(&lines, &mut idx, 0))
+    parse_yaml_block(&lines, &mut idx, 0, 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -975,12 +1000,16 @@ fn load_data_input(
     file_opt: Option<&str>,
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin_bytes: &[u8],
+    stdin: Option<ShellPipeReader>,
 ) -> Result<String, String> {
     match file_opt {
         None | Some("-") => {
+            let mut stdin_bytes = Vec::new();
+            if let Some(s) = stdin {
+                s.pipe_to(&mut stdin_bytes).map_err(|e| format!("stdin read error: {e}"))?;
+            }
             let dec = crate::encoding::decode_vec_smart(
-                stdin_bytes.to_vec(),
+                stdin_bytes,
                 ctx.fallback_preference(),
                 true,
             );
@@ -1007,7 +1036,7 @@ pub(crate) fn run_dataq_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin_bytes: &[u8],
+    stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse(cmd_name, DATAQ_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1029,19 +1058,17 @@ pub(crate) fn run_dataq_sync(
     let no_header = parsed.has("no_header");
 
     let pos = parsed.into_positionals();
-    // Smart positional disambiguation: if 1 arg and `--schema` (or it looks like an existing file
-    // and doesn't start with `.`), treat it as the file path with default `.` filter!
+    // Smart positional disambiguation: if 1 arg doesn't look like a jq filter (or is an existing file),
+    // treat it as the file path with default `.` filter; otherwise treat it as the jq filter over stdin!
     let (filter, file_opt): (String, Option<String>) = match pos.len() {
         0 => (".".to_string(), None),
         1 => {
             let p0 = &pos[0];
-            let treat_as_file = schema_mode
-                || (!p0.starts_with('.')
-                    && !p0.starts_with('[')
-                    && !p0.starts_with('{')
-                    && ctx
-                        .resolve_path(cwd, p0, PathAccess::Read)
-                        .is_ok_and(|p| p.is_file()));
+            let looks_like_filter = p0.starts_with('.') || p0.starts_with('[') || p0.starts_with('{');
+            let treat_as_file = !looks_like_filter
+                && ctx
+                    .resolve_path(cwd, p0, PathAccess::Read)
+                    .is_ok_and(|p| p.is_file());
             if treat_as_file {
                 (".".to_string(), Some(p0.clone()))
             } else {
@@ -1051,7 +1078,7 @@ pub(crate) fn run_dataq_sync(
         _ => (pos[0].clone(), Some(pos[1].clone())),
     };
 
-    let text = match load_data_input(file_opt.as_deref(), cwd, ctx, stdin_bytes) {
+    let text = match load_data_input(file_opt.as_deref(), cwd, ctx, stdin) {
         Ok(t) => t,
         Err(e) => return (1, String::new(), format!("{cmd_name}: {e}\n")),
     };
@@ -1075,7 +1102,7 @@ pub(crate) fn run_dataq_sync(
         DataFormat::Csv => parse_csv_to_json(&text, delimiter, no_header),
     };
 
-    if schema_mode {
+    if schema_mode && filter == "." {
         return (0, render_schema_summary(&val), String::new());
     }
 
@@ -1083,8 +1110,26 @@ pub(crate) fn run_dataq_sync(
         Ok(s) => s,
         Err(e) => return (1, String::new(), format!("{cmd_name}: serialize error: {e}\n")),
     };
-    match builtins_code::eval_jq_json_str(&filter, &json_text, raw_output, compact) {
-        Ok(out) => (0, out, String::new()),
+    match builtins_code::eval_jq_json_str(
+        &filter,
+        &json_text,
+        raw_output && !schema_mode,
+        compact || schema_mode,
+        &ctx.stats.abort_flag,
+    ) {
+        Ok(out) => {
+            if schema_mode {
+                let mut summary = String::new();
+                for line in out.lines().filter(|l| !l.trim().is_empty()) {
+                    if let Ok(v) = serde_json::from_str::<Value>(line) {
+                        summary.push_str(&render_schema_summary(&v));
+                    }
+                }
+                (0, summary, String::new())
+            } else {
+                (0, out, String::new())
+            }
+        }
         Err(e) => (3, String::new(), format!("{cmd_name}: {e}\n")),
     }
 }
@@ -1141,5 +1186,18 @@ jobs:
         let schema = render_schema_summary(&cv);
         assert!(schema.contains("array[2] of object (3 columns)"), "{schema}");
         assert!(schema.contains("score: float") || schema.contains("score: int"), "{schema}");
+    }
+
+    #[test]
+    fn data_parsers_handle_utf8_edge_cases_and_deep_nesting_without_panic() {
+        let stripped = strip_jsonc("{\"a\": 1} /* привет");
+        assert_eq!(stripped.trim(), "{\"a\": 1}");
+
+        let yaml_utf8 = "text: |\n    hello\n  привет\n";
+        let y = parse_yaml_to_json(yaml_utf8).unwrap();
+        assert!(y["text"].as_str().unwrap().contains("привет"));
+
+        let deep_toml = format!("a = {}1{}", "[".repeat(120), "]".repeat(120));
+        assert!(parse_toml_to_json(&deep_toml).is_err());
     }
 }

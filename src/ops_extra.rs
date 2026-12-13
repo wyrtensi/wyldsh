@@ -50,27 +50,43 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn memo_cache_dir(env: &HashMap<OsString, OsString>) -> PathBuf {
+fn memo_cache_dir(
+    env: &HashMap<OsString, OsString>,
+    cwd: &Path,
+    ctx: &ExecCtx,
+) -> Result<PathBuf, String> {
     if let Some(custom) = crate::shell::lookup_env_ci(env, "WYLDSH_MEMO_DIR") {
-        let p = PathBuf::from(custom);
-        if !p.as_os_str().is_empty() {
-            return p;
+        let raw = custom.to_string_lossy();
+        if !raw.trim().is_empty() {
+            if ctx.root.is_some() {
+                let resolved = ctx.resolve_path(cwd, raw.trim(), PathAccess::Write)?;
+                if let Ok(meta) = std::fs::symlink_metadata(&resolved) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!(
+                            "memo: refusing symlink WYLDSH_MEMO_DIR '{}'",
+                            resolved.display()
+                        ));
+                    }
+                }
+                return Ok(resolved);
+            }
+            return Ok(PathBuf::from(custom));
         }
     }
     if let Ok(custom) = std::env::var("WYLDSH_MEMO_DIR") {
         if !custom.trim().is_empty() {
-            return PathBuf::from(custom);
+            return Ok(PathBuf::from(custom));
         }
     }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         if !local.is_empty() {
-            return PathBuf::from(local)
+            return Ok(PathBuf::from(local)
                 .join("wyldsh")
                 .join("cache")
-                .join("memo");
+                .join("memo"));
         }
     }
-    std::env::temp_dir().join("wyldsh-memo-cache")
+    Ok(std::env::temp_dir().join("wyldsh-memo-cache"))
 }
 
 fn collect_input_fingerprints(
@@ -254,7 +270,10 @@ pub(crate) fn run_memo_sync(
         Err(e) => return (1, String::new(), format!("memo: hashing failed: {e}\n")),
     };
 
-    let cache_dir = memo_cache_dir(env);
+    let cache_dir = match memo_cache_dir(env, cwd, ctx) {
+        Ok(d) => d,
+        Err(msg) => return (1, String::new(), format!("{msg}\n")),
+    };
     let cache_path = cache_dir.join(format!("{cache_key}.json"));
 
     if !refresh {
@@ -370,7 +389,11 @@ fn extract_jsonl_message(obj: &serde_json::Map<String, serde_json::Value>) -> St
     }
     let mut compact = serde_json::Value::Object(obj.clone()).to_string();
     if compact.len() > 140 {
-        compact.truncate(140);
+        let mut end = 140;
+        while !compact.is_char_boundary(end) {
+            end -= 1;
+        }
+        compact.truncate(end);
         compact.push_str("...");
     }
     compact
@@ -443,31 +466,37 @@ fn normalize_log_message(msg: &str) -> String {
         first = false;
         const PUNCT: [char; 6] = [',', ';', ')', '(', '[', ']'];
         let core = raw_tok.trim_matches(PUNCT);
-        let prefix_len = raw_tok.len() - raw_tok.trim_start_matches(PUNCT).len();
-        let suffix_len = raw_tok.len() - raw_tok.trim_end_matches(PUNCT).len();
-        let prefix = &raw_tok[..prefix_len];
-        let suffix = &raw_tok[raw_tok.len().saturating_sub(suffix_len)..];
-
-        let replaced = if is_uuid_token(core) {
-            "<uuid>"
-        } else if is_iso_ts_token(core) {
-            "<ts>"
-        } else if is_ipv4_token(core) {
-            "<ip>"
-        } else if (core.starts_with("0x") || core.starts_with("0X"))
-            && core.len() > 2
-            && core[2..].bytes().all(|b| b.is_ascii_hexdigit())
-            || (core.len() >= 12 && core.bytes().all(|b| b.is_ascii_hexdigit()) && core.bytes().any(|b| b.is_ascii_digit()))
-        {
-            "<hex>"
-        } else if !core.is_empty() && core.bytes().all(|b| b.is_ascii_digit()) {
-            "<n>"
+        if core.is_empty() {
+            out.push_str(raw_tok);
         } else {
-            core
-        };
-        out.push_str(prefix);
-        out.push_str(replaced);
-        out.push_str(suffix);
+            let prefix_len = raw_tok.len() - raw_tok.trim_start_matches(PUNCT).len();
+            let suffix_len = raw_tok.len() - raw_tok.trim_end_matches(PUNCT).len();
+            let prefix = &raw_tok[..prefix_len];
+            let suffix = &raw_tok[raw_tok.len().saturating_sub(suffix_len)..];
+
+            let replaced = if is_uuid_token(core) {
+                "<uuid>"
+            } else if is_iso_ts_token(core) {
+                "<ts>"
+            } else if is_ipv4_token(core) {
+                "<ip>"
+            } else if (core.starts_with("0x") || core.starts_with("0X"))
+                && core.len() > 2
+                && core[2..].bytes().all(|b| b.is_ascii_hexdigit())
+                || (core.len() >= 12
+                    && core.bytes().all(|b| b.is_ascii_hexdigit())
+                    && core.bytes().any(|b| b.is_ascii_digit()))
+            {
+                "<hex>"
+            } else if core.bytes().all(|b| b.is_ascii_digit()) {
+                "<n>"
+            } else {
+                core
+            };
+            out.push_str(prefix);
+            out.push_str(replaced);
+            out.push_str(suffix);
+        }
         if out.len() >= 160 {
             let mut end = 160;
             while !out.is_char_boundary(end) {
@@ -817,7 +846,10 @@ pub(crate) fn run_with_lock_sync(
         acquired: false,
     };
 
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let capped_timeout = timeout_ms.min(86_400_000);
+    let deadline = Instant::now()
+        .checked_add(Duration::from_millis(capped_timeout))
+        .unwrap_or_else(Instant::now);
     loop {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (
@@ -1005,5 +1037,35 @@ not-json-line
         let (code_ok, out_ok, err_ok) = run_with_lock_sync(&ok_args, &cwd, &env, &ctx, None);
         assert_eq!(code_ok, 0, "err: {err_ok}");
         assert_eq!(out_ok.trim(), "acquired");
+    }
+
+    #[test]
+    fn memo_blocks_out_of_root_memo_dir_and_jsonl_handles_utf8_and_punct() {
+        let root_dir = std::env::temp_dir().join(format!("wyldsh_memo_root_{}", std::process::id()));
+        let outside = std::env::temp_dir().join(format!("wyldsh_memo_outside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(OsString::from("WYLDSH_MEMO_DIR"), OsString::from(&outside));
+        let ctx = ExecCtx {
+            root: Some(crate::shell::canonicalize_clean(&root_dir).unwrap()),
+            stats: Arc::new(ExecStats::default()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let args = vec!["--".to_string(), "echo".to_string(), "hi".to_string()];
+        let (code, _, err) = run_memo_sync(&args, &root_dir, &env, &ctx, None);
+        assert_ne!(code, 0, "out-of-root WYLDSH_MEMO_DIR must be blocked");
+        assert!(err.contains("blocked by --root"), "got: {err}");
+        assert!(!outside.exists(), "outside dir must not be created");
+        let _ = std::fs::remove_dir_all(&root_dir);
+
+        // JSONL >140B UTF-8 object without message key + all-punct token `()`
+        let big_utf8 = format!("{{\"k\":\"{}\"}}", "Ж".repeat(90));
+        let summary = summarize_jsonl_text(&big_utf8, None, 5);
+        assert!(summary.contains("1 records"), "got: {summary}");
+        assert_eq!(normalize_log_message("call () done"), "call () done");
     }
 }

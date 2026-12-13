@@ -1637,10 +1637,32 @@ pub(crate) async fn validate_and_route_url(
     url_str: &str,
     policy: SsrfPolicy,
     env: Option<&HashMap<OsString, OsString>>,
-) -> Result<HopRoute, String> {
+) -> Result<(HopRoute, Vec<std::net::SocketAddr>), String> {
     let proxy_cfg = resolve_proxy_config(env);
-    let (_, route) = validate_hop_and_route(url_str, policy, &proxy_cfg).await?;
-    Ok(route)
+    let (parsed, route_opt) = validate_hop_sync(url_str, policy, &proxy_cfg)?;
+    if let Some(route) = route_opt {
+        return Ok((route, Vec::new()));
+    }
+    let host_str = parsed.host_str().unwrap_or_default();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
+        .await
+        .map_err(|e| format!("[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!(
+            "[blocked by SSRF guard: DNS returned no addresses for '{host_str}']"
+        ));
+    }
+    for addr in &addrs {
+        if !is_ip_allowed_with_allowlist(addr.ip(), policy, &proxy_cfg.allow_cidrs) {
+            return Err(format!(
+                "[blocked by SSRF guard: host '{host_str}' resolves to disallowed IP '{}']",
+                addr.ip()
+            ));
+        }
+    }
+    Ok((HopRoute::Direct, addrs))
 }
 
 /// Rewrites GitHub HTML blob URLs (`https://github.com/owner/repo/blob/ref/path`)
@@ -1687,6 +1709,17 @@ pub(crate) fn parse_github_issue_or_pr_url(raw_url: &str) -> Option<(String, Str
     Some((segs[0].to_string(), segs[1].to_string(), kind, num))
 }
 
+async fn read_json_bounded(mut resp: reqwest::Response, max_bytes: usize) -> Option<Value> {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice::<Value>(&buf).ok()
+}
+
 async fn try_fetch_github_issue_markdown(
     owner: &str,
     repo: &str,
@@ -1718,7 +1751,7 @@ async fn try_fetch_github_issue_markdown(
     if !resp.status().is_success() {
         return None;
     }
-    let issue: Value = resp.json().await.ok()?;
+    let issue: Value = read_json_bounded(resp, 2 * 1024 * 1024).await?;
     let title = issue["title"].as_str().unwrap_or("(untitled)");
     let state = issue["state"].as_str().unwrap_or("unknown");
     let author = issue["user"]["login"].as_str().unwrap_or("unknown");
@@ -1756,7 +1789,7 @@ async fn try_fetch_github_issue_markdown(
             }
             if let Ok(cresp) = creq.send().await {
                 if cresp.status().is_success() {
-                    if let Ok(Value::Array(comments)) = cresp.json::<Value>().await {
+                    if let Some(Value::Array(comments)) = read_json_bounded(cresp, 2 * 1024 * 1024).await {
                         if !comments.is_empty() {
                             md.push_str(&format!("\n## Comments ({} shown of {comment_count})\n", comments.len()));
                             for c in comments {
@@ -1934,7 +1967,10 @@ async fn fetch_url_internal(
                         env,
                     ))
                     .await;
-                    if probe.exit_code == 0 && !probe.stdout.trim().is_empty() {
+                    if probe.exit_code == 0
+                        && !probe.stdout.trim().is_empty()
+                        && !probe.web_tag.contains("html")
+                    {
                         return probe;
                     }
                 }

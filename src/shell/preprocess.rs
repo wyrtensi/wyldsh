@@ -3923,6 +3923,7 @@ pub(super) struct AstWalkInfo {
     pub extra_env_upper: HashSet<String>,
     pub output_redirects: Vec<PathBuf>,
     pub has_dynamic_output_redirect: bool,
+    pub allowed_redirect_paths: Vec<PathBuf>,
 }
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
@@ -3962,6 +3963,7 @@ fn check_redirect_within_root(
     redirect: &Option<parser::Redirect>,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
+    allowed_redirects: &[PathBuf],
 ) -> Result<(), String> {
     let Some(redir) = redirect.as_ref() else {
         return Ok(());
@@ -3996,7 +3998,7 @@ fn check_redirect_within_root(
     };
     match &redir.io_file {
         IoFile::Fd(_) => Ok(()),
-        IoFile::Word(w) => check_redirect_word_within_root(w, sim_cwd, Some(r)),
+        IoFile::Word(w) => check_redirect_word_within_root(w, sim_cwd, Some(r), allowed_redirects),
     }
 }
 
@@ -4004,6 +4006,7 @@ fn check_redirect_word_within_root(
     w: &parser::Word,
     sim_cwd: Option<&Path>,
     root: Option<&Path>,
+    allowed_redirects: &[PathBuf],
 ) -> Result<(), String> {
     let Some(r) = root else {
         return Ok(());
@@ -4042,6 +4045,12 @@ fn check_redirect_word_within_root(
                 .to_string(),
         );
     };
+    if allowed_redirects
+        .iter()
+        .any(|allowed| crate::shell::paths_equal_ci(&cand, allowed))
+    {
+        return Ok(());
+    }
     check_path_within_root_access(r, &cand, PathAccess::Write)?;
 
     let p_raw = Path::new(&raw);
@@ -4347,7 +4356,12 @@ fn collect_pipeline_inner(
 ) -> Result<(), String> {
     match inner {
         PipelineInner::Command(c) => {
-            check_redirect_within_root(&c.redirect, info.sim_cwd.as_deref(), root)?;
+            check_redirect_within_root(
+                &c.redirect,
+                info.sim_cwd.as_deref(),
+                root,
+                &info.allowed_redirect_paths,
+            )?;
             record_output_redirect(&c.redirect, info);
             if let CommandInner::Simple(s) = &c.inner {
                 let first_lower = s
@@ -4363,7 +4377,12 @@ fn collect_pipeline_inner(
         }
         PipelineInner::PipeSequence(ps) => {
             let saved_cwd = info.sim_cwd.clone();
-            check_redirect_within_root(&ps.current.redirect, saved_cwd.as_deref(), root)?;
+            check_redirect_within_root(
+                &ps.current.redirect,
+                saved_cwd.as_deref(),
+                root,
+                &info.allowed_redirect_paths,
+            )?;
             record_output_redirect(&ps.current.redirect, info);
             if let CommandInner::Simple(s) = &ps.current.inner {
                 let first_lower = s
@@ -4495,7 +4514,12 @@ fn collect_multiredir_inner(
     };
     for spec in &specs {
         if let Some(ref w) = spec.target {
-            check_redirect_word_within_root(w, info.sim_cwd.as_deref(), root)?;
+            check_redirect_word_within_root(
+                w,
+                info.sim_cwd.as_deref(),
+                root,
+                &info.allowed_redirect_paths,
+            )?;
             collect_word_subcommands(w, cwd, root, table, info)?;
             if matches!(spec.op, MultiRedirOp::Output { .. }) {
                 record_output_redirect_word(w, info);

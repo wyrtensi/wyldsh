@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use parking_lot::RwLock;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, ERROR_INSUFFICIENT_BUFFER, HANDLE};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCP6TABLE_OWNER_PID,
     MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID, MIB_UDP6TABLE_OWNER_PID,
@@ -123,22 +123,38 @@ fn query_tcp4_ports(rows: &mut Vec<PortRow>) {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut sz = buf.len() as u32;
-        if GetExtendedTcpTable(
+        let mut buf = vec![0u32; (size as usize + 1024).div_ceil(4)];
+        let mut sz = (buf.len() * 4) as u32;
+        let mut rc = GetExtendedTcpTable(
             buf.as_mut_ptr().cast(),
             &mut sz,
             0,
             AF_INET as u32,
             TCP_TABLE_OWNER_PID_ALL,
             0,
-        ) == 0
-        {
-            let table = &*(buf.as_ptr() as *const MIB_TCPTABLE_OWNER_PID);
-            let count = table.dwNumEntries as usize;
-            let base = table.table.as_ptr();
-            for i in 0..count {
-                let r: &MIB_TCPROW_OWNER_PID = &*base.add(i);
+        );
+        if rc == ERROR_INSUFFICIENT_BUFFER && sz > 0 && sz <= 16 * 1024 * 1024 {
+            buf.resize((sz as usize + 1024).div_ceil(4), 0);
+            sz = (buf.len() * 4) as u32;
+            rc = GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+                0,
+                AF_INET as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+        }
+        if rc == 0 {
+            let byte_len = buf.len() * 4;
+            let table_ptr = buf.as_ptr().cast::<MIB_TCPTABLE_OWNER_PID>();
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            let max_count = byte_len
+                .saturating_sub(std::mem::size_of::<u32>())
+                / std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+            let base = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCPROW_OWNER_PID>();
+            for i in 0..count.min(max_count) {
+                let r = base.add(i).read_unaligned();
                 let ip = Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes());
                 let port = u16::from_be((r.dwLocalPort & 0xFFFF) as u16);
                 rows.push(PortRow {
@@ -167,22 +183,38 @@ fn query_tcp6_ports(rows: &mut Vec<PortRow>) {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut sz = buf.len() as u32;
-        if GetExtendedTcpTable(
+        let mut buf = vec![0u32; (size as usize + 1024).div_ceil(4)];
+        let mut sz = (buf.len() * 4) as u32;
+        let mut rc = GetExtendedTcpTable(
             buf.as_mut_ptr().cast(),
             &mut sz,
             0,
             AF_INET6 as u32,
             TCP_TABLE_OWNER_PID_ALL,
             0,
-        ) == 0
-        {
-            let table = &*(buf.as_ptr() as *const MIB_TCP6TABLE_OWNER_PID);
-            let count = table.dwNumEntries as usize;
-            let base = table.table.as_ptr();
-            for i in 0..count {
-                let r: &MIB_TCP6ROW_OWNER_PID = &*base.add(i);
+        );
+        if rc == ERROR_INSUFFICIENT_BUFFER && sz > 0 && sz <= 16 * 1024 * 1024 {
+            buf.resize((sz as usize + 1024).div_ceil(4), 0);
+            sz = (buf.len() * 4) as u32;
+            rc = GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+                0,
+                AF_INET6 as u32,
+                TCP_TABLE_OWNER_PID_ALL,
+                0,
+            );
+        }
+        if rc == 0 {
+            let byte_len = buf.len() * 4;
+            let table_ptr = buf.as_ptr().cast::<MIB_TCP6TABLE_OWNER_PID>();
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            let max_count = byte_len
+                .saturating_sub(std::mem::size_of::<u32>())
+                / std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
+            let base = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_TCP6ROW_OWNER_PID>();
+            for i in 0..count.min(max_count) {
+                let r = base.add(i).read_unaligned();
                 let ip = Ipv6Addr::from(r.ucLocalAddr);
                 let port = u16::from_be((r.dwLocalPort & 0xFFFF) as u16);
                 rows.push(PortRow {
@@ -211,22 +243,38 @@ fn query_udp4_ports(rows: &mut Vec<PortRow>) {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut sz = buf.len() as u32;
-        if GetExtendedUdpTable(
+        let mut buf = vec![0u32; (size as usize + 1024).div_ceil(4)];
+        let mut sz = (buf.len() * 4) as u32;
+        let mut rc = GetExtendedUdpTable(
             buf.as_mut_ptr().cast(),
             &mut sz,
             0,
             AF_INET as u32,
             UDP_TABLE_OWNER_PID,
             0,
-        ) == 0
-        {
-            let table = &*(buf.as_ptr() as *const MIB_UDPTABLE_OWNER_PID);
-            let count = table.dwNumEntries as usize;
-            let base = table.table.as_ptr();
-            for i in 0..count {
-                let r: &MIB_UDPROW_OWNER_PID = &*base.add(i);
+        );
+        if rc == ERROR_INSUFFICIENT_BUFFER && sz > 0 && sz <= 16 * 1024 * 1024 {
+            buf.resize((sz as usize + 1024).div_ceil(4), 0);
+            sz = (buf.len() * 4) as u32;
+            rc = GetExtendedUdpTable(
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+                0,
+                AF_INET as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+        }
+        if rc == 0 {
+            let byte_len = buf.len() * 4;
+            let table_ptr = buf.as_ptr().cast::<MIB_UDPTABLE_OWNER_PID>();
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            let max_count = byte_len
+                .saturating_sub(std::mem::size_of::<u32>())
+                / std::mem::size_of::<MIB_UDPROW_OWNER_PID>();
+            let base = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_UDPROW_OWNER_PID>();
+            for i in 0..count.min(max_count) {
+                let r = base.add(i).read_unaligned();
                 let ip = Ipv4Addr::from(r.dwLocalAddr.to_ne_bytes());
                 let port = u16::from_be((r.dwLocalPort & 0xFFFF) as u16);
                 rows.push(PortRow {
@@ -255,22 +303,38 @@ fn query_udp6_ports(rows: &mut Vec<PortRow>) {
         if size == 0 {
             return;
         }
-        let mut buf = vec![0u8; size as usize + 1024];
-        let mut sz = buf.len() as u32;
-        if GetExtendedUdpTable(
+        let mut buf = vec![0u32; (size as usize + 1024).div_ceil(4)];
+        let mut sz = (buf.len() * 4) as u32;
+        let mut rc = GetExtendedUdpTable(
             buf.as_mut_ptr().cast(),
             &mut sz,
             0,
             AF_INET6 as u32,
             UDP_TABLE_OWNER_PID,
             0,
-        ) == 0
-        {
-            let table = &*(buf.as_ptr() as *const MIB_UDP6TABLE_OWNER_PID);
-            let count = table.dwNumEntries as usize;
-            let base = table.table.as_ptr();
-            for i in 0..count {
-                let r: &MIB_UDP6ROW_OWNER_PID = &*base.add(i);
+        );
+        if rc == ERROR_INSUFFICIENT_BUFFER && sz > 0 && sz <= 16 * 1024 * 1024 {
+            buf.resize((sz as usize + 1024).div_ceil(4), 0);
+            sz = (buf.len() * 4) as u32;
+            rc = GetExtendedUdpTable(
+                buf.as_mut_ptr().cast(),
+                &mut sz,
+                0,
+                AF_INET6 as u32,
+                UDP_TABLE_OWNER_PID,
+                0,
+            );
+        }
+        if rc == 0 {
+            let byte_len = buf.len() * 4;
+            let table_ptr = buf.as_ptr().cast::<MIB_UDP6TABLE_OWNER_PID>();
+            let count = std::ptr::addr_of!((*table_ptr).dwNumEntries).read() as usize;
+            let max_count = byte_len
+                .saturating_sub(std::mem::size_of::<u32>())
+                / std::mem::size_of::<MIB_UDP6ROW_OWNER_PID>();
+            let base = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_UDP6ROW_OWNER_PID>();
+            for i in 0..count.min(max_count) {
+                let r = base.add(i).read_unaligned();
                 let ip = Ipv6Addr::from(r.ucLocalAddr);
                 let port = u16::from_be((r.dwLocalPort & 0xFFFF) as u16);
                 rows.push(PortRow {
@@ -393,12 +457,14 @@ pub(crate) fn run_clip_sync(args: &[String], stdin_bytes: &[u8]) -> (i32, String
         }
         let dst = GlobalLock(hmem) as *mut u16;
         if dst.is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return (1, String::new(), "clip: GlobalLock failed\n".to_string());
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
         GlobalUnlock(hmem);
         if SetClipboardData(CF_UNICODETEXT_ID, hmem).is_null() {
+            let _ = GlobalFree(hmem);
             CloseClipboard();
             return (1, String::new(), "clip: SetClipboardData failed\n".to_string());
         }
@@ -497,7 +563,7 @@ pub(crate) fn run_winlog_sync(args: &[String]) -> (i32, String, String) {
 
     let mut out = String::from("TIME                 LEVEL  ID     SOURCE | MESSAGE\n");
     let mut collected = 0usize;
-    let mut buf = vec![0u8; 64 * 1024];
+    let mut buf = vec![0u32; (64 * 1024) / 4];
     let mut scanned = 0usize;
     unsafe {
         while collected < limit && scanned < 2000 {
@@ -508,16 +574,16 @@ pub(crate) fn run_winlog_sync(args: &[String]) -> (i32, String, String) {
                 EVENTLOG_BACKWARDS_READ_FLAG | EVENTLOG_SEQUENTIAL_READ,
                 0,
                 buf.as_mut_ptr().cast(),
-                buf.len() as u32,
+                (buf.len() * 4) as u32,
                 &mut bytes_read,
                 &mut min_needed,
             );
             if ok == 0 {
                 if windows_sys::Win32::Foundation::GetLastError() == ERROR_INSUFFICIENT_BUFFER
-                    && min_needed as usize > buf.len()
+                    && min_needed as usize > buf.len() * 4
                     && (min_needed as usize) <= 512 * 1024
                 {
-                    buf.resize(min_needed as usize, 0);
+                    buf.resize((min_needed as usize).div_ceil(4), 0);
                     continue;
                 }
                 break;
@@ -525,13 +591,19 @@ pub(crate) fn run_winlog_sync(args: &[String]) -> (i32, String, String) {
             if bytes_read == 0 {
                 break;
             }
+            let buf_bytes =
+                std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_read as usize);
             let mut off = 0usize;
-            while off + std::mem::size_of::<EVENTLOGRECORD>() <= bytes_read as usize
+            while off + std::mem::size_of::<EVENTLOGRECORD>() <= buf_bytes.len()
                 && collected < limit
             {
-                let rec = &*(buf.as_ptr().add(off) as *const EVENTLOGRECORD);
+                let rec = buf_bytes
+                    .as_ptr()
+                    .add(off)
+                    .cast::<EVENTLOGRECORD>()
+                    .read_unaligned();
                 let rec_len = rec.Length as usize;
-                if rec_len < std::mem::size_of::<EVENTLOGRECORD>() || off + rec_len > bytes_read as usize {
+                if rec_len < std::mem::size_of::<EVENTLOGRECORD>() || off + rec_len > buf_bytes.len() {
                     break;
                 }
                 scanned += 1;
@@ -545,7 +617,7 @@ pub(crate) fn run_winlog_sync(args: &[String]) -> (i32, String, String) {
                     };
                     let header_end = off + std::mem::size_of::<EVENTLOGRECORD>();
                     let rec_end = off + rec_len;
-                    let source = read_wide_z_slice(&buf[header_end..rec_end]);
+                    let source = read_wide_z_slice(&buf_bytes[header_end..rec_end]);
                     let mut msg_parts: Vec<String> = Vec::new();
                     let str_off = off + rec.StringOffset as usize;
                     if rec.NumStrings > 0 && str_off < rec_end {
@@ -554,7 +626,7 @@ pub(crate) fn run_winlog_sync(args: &[String]) -> (i32, String, String) {
                             if cur >= rec_end {
                                 break;
                             }
-                            let (s, consumed) = read_wide_z_with_len(&buf[cur..rec_end]);
+                            let (s, consumed) = read_wide_z_with_len(&buf_bytes[cur..rec_end]);
                             if !s.is_empty() {
                                 msg_parts.push(s.replace(['\r', '\n'], " "));
                             }
@@ -879,15 +951,33 @@ pub(crate) fn mem_set(name: &str, data: Vec<u8>) -> Result<usize, String> {
 }
 
 pub(crate) fn mem_append(name: &str, extra: &[u8]) -> Result<usize, String> {
-    let mut cur = mem_get(name).unwrap_or_default();
-    if cur.len() + extra.len() > MAX_MEM_SLOT_BYTES {
+    let key = validate_mem_slot_name(name)?.to_string();
+    let mut guard = mem_store().write();
+    let old_len = guard.slots.get(&key).map_or(0, Vec::len);
+    let new_len = old_len
+        .checked_add(extra.len())
+        .ok_or_else(|| format!("@mem:{key} size overflow"))?;
+    if new_len > MAX_MEM_SLOT_BYTES {
         return Err(format!(
-            "@mem:{name} exceeds 4 MiB slot limit ({} bytes)",
-            cur.len() + extra.len()
+            "@mem:{key} exceeds 4 MiB slot limit ({new_len} bytes)"
         ));
     }
+    let mut cur = guard.slots.remove(&key).unwrap_or_default();
+    guard.total_bytes = guard.total_bytes.saturating_sub(old_len);
+    guard.order.retain(|k| k != &key);
     cur.extend_from_slice(extra);
-    mem_set(name, cur)
+    while guard.total_bytes + new_len > MAX_MEM_TOTAL_BYTES {
+        let Some(oldest) = guard.order.pop_front() else {
+            break;
+        };
+        if let Some(removed) = guard.slots.remove(&oldest) {
+            guard.total_bytes = guard.total_bytes.saturating_sub(removed.len());
+        }
+    }
+    guard.total_bytes += new_len;
+    guard.slots.insert(key.clone(), cur);
+    guard.order.push_back(key);
+    Ok(new_len)
 }
 
 pub(crate) fn mem_rm(name: &str) -> bool {
@@ -1012,9 +1102,29 @@ pub(crate) struct MemRedirectPlan {
 }
 
 impl MemRedirectPlan {
+    pub(crate) fn staging_paths(&self) -> Vec<PathBuf> {
+        let mut all = Vec::with_capacity(self.reads.len() + self.writes.len());
+        for p in &self.reads {
+            all.push(p.clone());
+        }
+        for (_, p, _) in &self.writes {
+            all.push(p.clone());
+        }
+        all
+    }
+
     pub(crate) fn commit_writes(&self) -> Result<(), String> {
         for (slot, path, append) in &self.writes {
-            if let Ok(bytes) = fs::read(path) {
+            if let Ok(file) = File::open(path) {
+                let mut bytes = Vec::new();
+                file.take((MAX_MEM_SLOT_BYTES + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| format!("@mem:{slot}: failed reading staged write: {e}"))?;
+                if bytes.len() > MAX_MEM_SLOT_BYTES {
+                    return Err(format!(
+                        "@mem:{slot} exceeds 4 MiB slot limit (>{MAX_MEM_SLOT_BYTES} bytes)"
+                    ));
+                }
                 if *append {
                     mem_append(slot, &bytes)?;
                 } else {
@@ -1037,16 +1147,32 @@ impl Drop for MemRedirectPlan {
     }
 }
 
+fn posix_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
 pub(crate) fn prepare_mem_redirects(cmd: &str) -> Result<Option<MemRedirectPlan>, String> {
     if !cmd.contains("@mem:") {
         return Ok(None);
     }
     static MEM_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let bytes = cmd.as_bytes();
-    let mut out = String::with_capacity(cmd.len() + 64);
-    let mut writes: Vec<(String, PathBuf, bool)> = Vec::new();
-    let mut reads: Vec<PathBuf> = Vec::new();
-    let mut allowed_read_files: Vec<PathBuf> = Vec::new();
+    let mut plan = MemRedirectPlan {
+        rewritten_cmd: String::with_capacity(cmd.len() + 64),
+        allowed_read_files: Vec::new(),
+        writes: Vec::new(),
+        reads: Vec::new(),
+    };
     let mut in_sq = false;
     let mut in_dq = false;
     let mut i = 0usize;
@@ -1055,20 +1181,20 @@ pub(crate) fn prepare_mem_redirects(cmd: &str) -> Result<Option<MemRedirectPlan>
         let b = bytes[i];
         if !in_dq && b == b'\'' {
             in_sq = !in_sq;
-            out.push('\'');
+            plan.rewritten_cmd.push('\'');
             i += 1;
             continue;
         }
         if !in_sq && b == b'"' {
             in_dq = !in_dq;
-            out.push('"');
+            plan.rewritten_cmd.push('"');
             i += 1;
             continue;
         }
         if !in_sq && b == b'\\' && i + 1 < bytes.len() {
-            out.push('\\');
+            plan.rewritten_cmd.push('\\');
             let ch = cmd[i + 1..].chars().next().unwrap();
-            out.push(ch);
+            plan.rewritten_cmd.push(ch);
             i += 1 + ch.len_utf8();
             continue;
         }
@@ -1116,17 +1242,15 @@ pub(crate) fn prepare_mem_redirects(cmd: &str) -> Result<Option<MemRedirectPlan>
                             .ok_or_else(|| format!("@mem:{slot}: slot not found"))?;
                         fs::write(&tmp, &data)
                             .map_err(|e| format!("@mem:{slot}: staging read failed: {e}"))?;
-                        allowed_read_files.push(tmp.clone());
-                        reads.push(tmp.clone());
+                        plan.allowed_read_files.push(tmp.clone());
+                        plan.reads.push(tmp.clone());
                     } else {
-                        writes.push((slot, tmp.clone(), is_append));
+                        plan.writes.push((slot, tmp.clone(), is_append));
                     }
                     let tmp_posix = tmp.to_string_lossy().replace('\\', "/");
-                    out.push_str(op);
-                    out.push(' ');
-                    out.push('\'');
-                    out.push_str(&tmp_posix);
-                    out.push('\'');
+                    plan.rewritten_cmd.push_str(op);
+                    plan.rewritten_cmd.push(' ');
+                    plan.rewritten_cmd.push_str(&posix_single_quote(&tmp_posix));
                     i = name_end;
                     continue;
                 }
@@ -1134,19 +1258,14 @@ pub(crate) fn prepare_mem_redirects(cmd: &str) -> Result<Option<MemRedirectPlan>
         }
 
         let ch = cmd[i..].chars().next().unwrap();
-        out.push(ch);
+        plan.rewritten_cmd.push(ch);
         i += ch.len_utf8();
     }
 
-    if writes.is_empty() && reads.is_empty() {
+    if plan.writes.is_empty() && plan.reads.is_empty() {
         return Ok(None);
     }
-    Ok(Some(MemRedirectPlan {
-        rewritten_cmd: out,
-        allowed_read_files,
-        writes,
-        reads,
-    }))
+    Ok(Some(plan))
 }
 
 #[cfg(test)]

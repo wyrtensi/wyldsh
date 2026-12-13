@@ -11,8 +11,10 @@ use crate::workspace_cache;
 
 const MAX_ARCHIVE_BYTES: usize = 128 * 1024 * 1024;
 const MAX_DECOMPRESSED_ENTRY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_DOC_DECOMPRESSED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_TAR_STREAM_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DOC_BYTES: usize = 64 * 1024 * 1024;
+const MAX_XLSX_COLS: usize = 16_384;
 
 pub(crate) const ARC_SPECS: &[FlagSpec] = &[
     FlagSpec::str("max", Some('n'), Some("max")),
@@ -432,6 +434,15 @@ pub(crate) fn run_arc_sync(
             return 1;
         }
     };
+    if let Ok(meta) = std::fs::metadata(&full_path) {
+        if meta.len() > MAX_ARCHIVE_BYTES as u64 {
+            let _ = stderr.write_line(&format!(
+                "arc: archive exceeds max size limit ({} bytes)",
+                MAX_ARCHIVE_BYTES
+            ));
+            return 1;
+        }
+    }
     let raw = match workspace_cache::global().read_file_verified(&full_path) {
         Ok(b) => b,
         Err(e) => {
@@ -842,7 +853,11 @@ fn col_letters_to_index(cell_ref: &str) -> Option<usize> {
     for b in cell_ref.bytes() {
         if b.is_ascii_alphabetic() {
             found = true;
-            col = col * 26 + ((b.to_ascii_uppercase() - b'A') as usize + 1);
+            let digit = (b.to_ascii_uppercase() - b'A') as usize + 1;
+            col = col.checked_mul(26)?.checked_add(digit)?;
+            if col > MAX_XLSX_COLS {
+                return None;
+            }
         } else {
             break;
         }
@@ -961,7 +976,7 @@ fn parse_xlsx_worksheet(xml: &str, shared: &[String], max_rows: usize) -> (Vec<V
                         cur_col = r;
                     }
                     cur_val.clear();
-                    if empty {
+                    if empty && cur_col < MAX_XLSX_COLS {
                         if cur_row.len() <= cur_col {
                             cur_row.resize(cur_col + 1, String::new());
                         }
@@ -995,11 +1010,13 @@ fn parse_xlsx_worksheet(xml: &str, shared: &[String], max_rows: usize) -> (Vec<V
                         }
                         _ => cur_val.clone(),
                     };
-                    if cur_row.len() <= cur_col {
-                        cur_row.resize(cur_col + 1, String::new());
+                    if cur_col < MAX_XLSX_COLS {
+                        if cur_row.len() <= cur_col {
+                            cur_row.resize(cur_col + 1, String::new());
+                        }
+                        cur_row[cur_col] = rendered;
+                        cur_col += 1;
                     }
-                    cur_row[cur_col] = rendered;
-                    cur_col += 1;
                     cur_val.clear();
                 }
                 "row" if in_row => {
@@ -1063,8 +1080,14 @@ fn convert_xlsx_to_md(
     };
 
     let mut out = String::new();
+    let mut total_decompressed = 0usize;
     for (name, path) in selected {
-        let ws_bytes = zip.read_entry(path, MAX_DECOMPRESSED_ENTRY_BYTES)?;
+        let remaining = MAX_TOTAL_DOC_DECOMPRESSED_BYTES.saturating_sub(total_decompressed);
+        if remaining == 0 {
+            return Err("XLSX exceeds total decompressed size budget (32 MiB)".to_string());
+        }
+        let ws_bytes = zip.read_entry(path, MAX_DECOMPRESSED_ENTRY_BYTES.min(remaining))?;
+        total_decompressed = total_decompressed.saturating_add(ws_bytes.len());
         let ws_xml = String::from_utf8_lossy(&ws_bytes);
         let (rows, total) = parse_xlsx_worksheet(&ws_xml, &shared, max_rows);
         out.push_str(&format!("## Sheet: {name}\n\n"));
@@ -1632,6 +1655,7 @@ fn convert_pdf_to_md(data: &[u8], pages_range: Option<(usize, usize)>) -> Result
     page_obj_ids.sort_unstable();
 
     let mut pages_text: Vec<String> = Vec::new();
+    let mut total_decompressed = 0usize;
     for pid in page_obj_ids {
         let Some(page_obj) = objs.get(&pid) else {
             continue;
@@ -1639,8 +1663,12 @@ fn convert_pdf_to_md(data: &[u8], pages_range: Option<(usize, usize)>) -> Result
         let content_ids = find_contents_refs(&page_obj.dict);
         let mut page_text = String::new();
         for cid in content_ids {
+            if total_decompressed >= MAX_TOTAL_DOC_DECOMPRESSED_BYTES {
+                return Err("PDF exceeds total decompressed stream budget (32 MiB)".to_string());
+            }
             if let Some(c_obj) = objs.get(&cid) {
                 if let Some(decoded) = decode_pdf_stream(c_obj) {
+                    total_decompressed = total_decompressed.saturating_add(decoded.len());
                     let t = extract_text_from_pdf_stream(&decoded);
                     if !t.trim().is_empty() {
                         if !page_text.is_empty() && !page_text.ends_with('\n') {
@@ -1767,6 +1795,15 @@ pub(crate) fn run_doc2md_sync(
             return 1;
         }
     };
+    if let Ok(meta) = std::fs::metadata(&full_path) {
+        if meta.len() > MAX_DOC_BYTES as u64 {
+            let _ = stderr.write_line(&format!(
+                "doc2md: document exceeds max size limit ({} bytes)",
+                MAX_DOC_BYTES
+            ));
+            return 1;
+        }
+    }
     let raw = match workspace_cache::global().read_file_verified(&full_path) {
         Ok(b) => b,
         Err(e) => {
@@ -1972,5 +2009,17 @@ mod tests {
         let encrypted = b"%PDF-1.4\n1 0 obj << /Encrypt 2 0 R >> endobj\n";
         let err = convert_pdf_to_md(encrypted, None).unwrap_err();
         assert!(err.contains("encrypted"), "got: {err}");
+    }
+
+    #[test]
+    fn xlsx_rejects_huge_column_reference_without_oom() {
+        assert_eq!(col_letters_to_index("ZZZZZZ1"), None);
+        assert_eq!(col_letters_to_index("A1"), Some(0));
+        assert_eq!(col_letters_to_index("XFD1"), Some(16_383));
+        assert_eq!(col_letters_to_index("XFE1"), None);
+        let sheet = r#"<worksheet><sheetData><row r="1"><c r="ZZZZZZ1"/><c r="A1"><v>ok</v></c></row></sheetData></worksheet>"#;
+        let (rows, total) = parse_xlsx_worksheet(sheet, &[], 10);
+        assert_eq!(total, 1);
+        assert_eq!(rows[0][0], "ok");
     }
 }

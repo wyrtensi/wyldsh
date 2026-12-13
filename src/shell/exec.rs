@@ -926,14 +926,12 @@ fn d_http(
     let cwd_owned = cwd.to_path_buf();
     let env_owned = env.clone();
     let ctx_owned = ctx.clone();
-    let res = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(crate::net_ops::run_http_async(
-            &args_owned,
-            &cwd_owned,
-            &ctx_owned,
-            &env_owned,
-        ))
-    });
+    let res = block_on_tokio_future(crate::net_ops::run_http_async(
+        &args_owned,
+        &cwd_owned,
+        &ctx_owned,
+        &env_owned,
+    ));
     ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
     res
 }
@@ -948,12 +946,10 @@ fn d_tls(
 ) -> (i32, String, String) {
     let args_owned = args.to_vec();
     let env_owned = env.clone();
-    let res = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(crate::net_ops::run_tls_async(
-            &args_owned,
-            &env_owned,
-        ))
-    });
+    let res = block_on_tokio_future(crate::net_ops::run_tls_async(
+        &args_owned,
+        &env_owned,
+    ));
     ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
     res
 }
@@ -1051,17 +1047,13 @@ fn d_dataq(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    let mut bytes = Vec::new();
-    if let Some(s) = stdin {
-        let _ = s.pipe_to(&mut bytes);
-    }
     let fmt = match name {
         "yq" => crate::data_ops::DataFormat::Yaml,
         "tomlq" => crate::data_ops::DataFormat::Toml,
         "jsoncq" => crate::data_ops::DataFormat::Jsonc,
         _ => crate::data_ops::DataFormat::Csv,
     };
-    crate::data_ops::run_dataq_sync(name, fmt, args, cwd, ctx, &bytes)
+    crate::data_ops::run_dataq_sync(name, fmt, args, cwd, ctx, stdin)
 }
 
 fn d_arc(
@@ -4377,12 +4369,13 @@ impl ShellCommand for DataqCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
             let (code, out, err) = tokio::task::spawn_blocking(move || {
-                let mut bytes = Vec::new();
-                // Read stdin if no explicit file positional (or '-') is clearly given
-                let _ = stdin.pipe_to(&mut bytes);
-                crate::data_ops::run_dataq_sync(name, format, &args, &cwd, &ctx, &bytes)
+                crate::data_ops::run_dataq_sync(name, format, &args, &cwd, &ctx, stdin_opt)
             })
             .await
             .unwrap_or_else(|e| (1, String::new(), format!("{name}: {e}\n")));
@@ -5861,11 +5854,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         Ok(p) => p,
         Err(msg) => return Ok(quick_error_output(Instant::now(), &msg, 1)),
     };
-    let effective_cmd: &str = if let Some(ref plan) = mem_plan {
+    let (effective_cmd, allowed_redirects): (&str, Vec<PathBuf>) = if let Some(ref plan) = mem_plan {
         allowed_read_files.extend(plan.allowed_read_files.iter().cloned());
-        &plan.rewritten_cmd
+        (&plan.rewritten_cmd, plan.staging_paths())
     } else {
-        cmd
+        (cmd, Vec::new())
     };
     let res = run_command_with_root_env_and_files_cancel_core(
         effective_cmd,
@@ -5874,6 +5867,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         root,
         extra_env,
         allowed_read_files,
+        allowed_redirects,
         cancel,
         ephemeral_direct,
     )
@@ -5898,6 +5892,7 @@ async fn run_command_with_root_env_and_files_cancel_core(
     root: Option<&Path>,
     extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: Vec<PathBuf>,
+    allowed_redirects: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
 ) -> anyhow::Result<RunOutput> {
@@ -5981,7 +5976,10 @@ async fn run_command_with_root_env_and_files_cancel_core(
         })
     })?;
 
-    let mut ast_info = AstWalkInfo::default();
+    let mut ast_info = AstWalkInfo {
+        allowed_redirect_paths: allowed_redirects,
+        ..Default::default()
+    };
     if let Some(extra) = extra_env {
         ast_info.extra_env_upper = extra
             .keys()

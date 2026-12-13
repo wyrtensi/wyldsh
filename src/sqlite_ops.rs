@@ -10,6 +10,7 @@ use crate::workspace_cache;
 
 const MAX_SQLITE_DB_BYTES: usize = 256 * 1024 * 1024;
 const MAX_SQLITE_WAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SQLITE_CELL_PAYLOAD: usize = 16 * 1024 * 1024;
 const DEFAULT_ROW_LIMIT: usize = 100;
 
 pub(crate) const SQLITE_SPECS: &[FlagSpec] = &[
@@ -389,6 +390,9 @@ impl SqliteDb {
         match page_type {
             0x05 => {
                 // Interior table B-tree page
+                if hdr_off + 12 > page.len() {
+                    return Err("truncated interior B-tree page header".to_string());
+                }
                 let right_ptr = u32::from_be_bytes([
                     page[hdr_off + 8],
                     page[hdr_off + 9],
@@ -396,17 +400,23 @@ impl SqliteDb {
                     page[hdr_off + 11],
                 ]);
                 let ptr_start = hdr_off + 12;
+                let ptr_end = ptr_start
+                    .checked_add(cell_count.saturating_mul(2))
+                    .ok_or_else(|| "corrupt interior cell pointer array".to_string())?;
+                if ptr_end > page.len() {
+                    return Err("corrupt interior cell pointer array out of bounds".to_string());
+                }
                 for i in 0..cell_count {
                     let p_off = ptr_start + i * 2;
                     let cell_off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
-                    if cell_off + 4 > page.len() {
-                        return Err("corrupt interior cell pointer".to_string());
-                    }
+                    let child_slice = page
+                        .get(cell_off..cell_off + 4)
+                        .ok_or_else(|| "corrupt interior cell pointer".to_string())?;
                     let left_child = u32::from_be_bytes([
-                        page[cell_off],
-                        page[cell_off + 1],
-                        page[cell_off + 2],
-                        page[cell_off + 3],
+                        child_slice[0],
+                        child_slice[1],
+                        child_slice[2],
+                        child_slice[3],
                     ]);
                     self.walk_table_btree(left_child, depth + 1, visited, out)?;
                 }
@@ -417,13 +427,28 @@ impl SqliteDb {
             0x0D => {
                 // Leaf table B-tree page
                 let ptr_start = hdr_off + 8;
+                let ptr_end = ptr_start
+                    .checked_add(cell_count.saturating_mul(2))
+                    .ok_or_else(|| "corrupt leaf cell pointer array".to_string())?;
+                if ptr_end > page.len() {
+                    return Err("corrupt leaf cell pointer array out of bounds".to_string());
+                }
                 let u = self.usable_size;
                 let x = u.saturating_sub(35);
                 let m = ((u.saturating_sub(12)) * 32 / 255).saturating_sub(23);
+                let max_payload = MAX_SQLITE_CELL_PAYLOAD
+                    .min(self.data.len().saturating_add(self.wal_pages.len().saturating_mul(self.page_size)));
                 for i in 0..cell_count {
                     let p_off = ptr_start + i * 2;
                     let mut off = u16::from_be_bytes([page[p_off], page[p_off + 1]]) as usize;
-                    let payload_len = read_varint(page, &mut off)? as usize;
+                    if off >= page.len() {
+                        return Err("corrupt leaf cell offset out of bounds".to_string());
+                    }
+                    let payload_len_u64 = read_varint(page, &mut off)?;
+                    if payload_len_u64 > max_payload as u64 {
+                        return Err("corrupt SQLite cell payload length exceeds bounds".to_string());
+                    }
+                    let payload_len = payload_len_u64 as usize;
                     let rowid = read_varint(page, &mut off)? as i64;
                     let payload = if payload_len <= x {
                         page.get(off..off + payload_len)
@@ -435,14 +460,17 @@ impl SqliteDb {
                         let inline = page
                             .get(off..off + inline_len)
                             .ok_or_else(|| "truncated inline overflow payload".to_string())?;
-                        let mut buf = Vec::with_capacity(payload_len);
+                        let mut buf = Vec::with_capacity(payload_len.min(64 * 1024));
                         buf.extend_from_slice(inline);
                         let ov_ptr_off = off + inline_len;
+                        let ov_ptr_slice = page
+                            .get(ov_ptr_off..ov_ptr_off + 4)
+                            .ok_or_else(|| "truncated overflow page pointer".to_string())?;
                         let mut next_pg = u32::from_be_bytes([
-                            page[ov_ptr_off],
-                            page[ov_ptr_off + 1],
-                            page[ov_ptr_off + 2],
-                            page[ov_ptr_off + 3],
+                            ov_ptr_slice[0],
+                            ov_ptr_slice[1],
+                            ov_ptr_slice[2],
+                            ov_ptr_slice[3],
                         ]);
                         let mut ov_visited = HashSet::new();
                         while buf.len() < payload_len && next_pg != 0 {
@@ -450,12 +478,24 @@ impl SqliteDb {
                                 return Err("corrupt SQLite overflow chain cycle".to_string());
                             }
                             let ov_page = self.get_page(next_pg)?;
+                            let next_slice = ov_page
+                                .get(0..4)
+                                .ok_or_else(|| "truncated overflow page".to_string())?;
                             let next = u32::from_be_bytes([
-                                ov_page[0], ov_page[1], ov_page[2], ov_page[3],
+                                next_slice[0],
+                                next_slice[1],
+                                next_slice[2],
+                                next_slice[3],
                             ]);
                             let take = (payload_len - buf.len()).min(u.saturating_sub(4));
-                            buf.extend_from_slice(&ov_page[4..4 + take]);
+                            let chunk = ov_page
+                                .get(4..4 + take)
+                                .ok_or_else(|| "truncated overflow page payload".to_string())?;
+                            buf.extend_from_slice(chunk);
                             next_pg = next;
+                        }
+                        if buf.len() < payload_len {
+                            return Err("truncated SQLite overflow chain".to_string());
                         }
                         buf
                     };
@@ -685,6 +725,8 @@ fn find_keyword_ci(sql: &str, kw: &str) -> Option<usize> {
                     || (!bytes[i + kw_len].is_ascii_alphanumeric() && bytes[i + kw_len] != b'_');
                 if prev_ok
                     && next_ok
+                    && sql.is_char_boundary(i)
+                    && sql.is_char_boundary(i + kw_len)
                     && sql[i..i + kw_len].eq_ignore_ascii_case(&kw_upper)
                 {
                     return Some(i);
@@ -867,6 +909,12 @@ fn parse_select_query(sql: &str) -> Result<SelectQuery, String> {
             .min()
             .unwrap_or(rest.len());
         let w_body = rest[wp + 5..w_end].trim();
+        if find_keyword_ci(w_body, "OR").is_some() {
+            return Err(
+                "OR in WHERE clause is not supported in built-in read-only reader; use AND conditions"
+                    .to_string(),
+            );
+        }
         for part in split_and_clauses(w_body) {
             wheres.push(parse_where_clause(&part)?);
         }
@@ -911,24 +959,27 @@ fn parse_select_query(sql: &str) -> Result<SelectQuery, String> {
 fn sql_like_match(text: &str, pattern: &str) -> bool {
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
-    let (m, n) = (t.len(), p.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[0][0] = true;
+    let n = p.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
     for j in 1..=n {
         if p[j - 1] == '%' {
-            dp[0][j] = dp[0][j - 1];
+            prev[j] = prev[j - 1];
         }
     }
-    for i in 1..=m {
+    for &tc in &t {
+        curr.fill(false);
         for j in 1..=n {
             if p[j - 1] == '%' {
-                dp[i][j] = dp[i][j - 1] || dp[i - 1][j];
-            } else if p[j - 1] == '_' || p[j - 1] == t[i - 1] {
-                dp[i][j] = dp[i - 1][j - 1];
+                curr[j] = curr[j - 1] || prev[j];
+            } else if p[j - 1] == '_' || p[j - 1] == tc {
+                curr[j] = prev[j - 1];
             }
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
-    dp[m][n]
+    prev[n]
 }
 
 fn eval_where(val: &SqlValue, clause: &WhereClause) -> bool {
@@ -1241,6 +1292,15 @@ pub(crate) fn run_sqlite_sync(
             return 1;
         }
     };
+    if let Ok(meta) = std::fs::metadata(&full_db) {
+        if meta.len() > MAX_SQLITE_DB_BYTES as u64 {
+            let _ = stderr.write_line(&format!(
+                "sqlite: database exceeds max size limit ({} bytes)",
+                MAX_SQLITE_DB_BYTES
+            ));
+            return 1;
+        }
+    }
     let db_bytes = match workspace_cache::global().read_file_verified(&full_db) {
         Ok(b) => (*b).clone(),
         Err(e) => {
@@ -1256,11 +1316,15 @@ pub(crate) fn run_sqlite_sync(
         return 1;
     }
 
-    // Check optional sibling <db>-wal through --root read check.
+    // Check optional sibling <db>-wal through --root read check (cap before reading).
     let wal_arg = format!("{db_arg}-wal");
     let wal_bytes = ctx
         .resolve_path(cwd, &wal_arg, PathAccess::Read)
         .ok()
+        .filter(|wal_path| {
+            std::fs::metadata(wal_path)
+                .is_ok_and(|m| m.len() <= MAX_SQLITE_WAL_BYTES as u64)
+        })
         .and_then(|wal_path| workspace_cache::global().read_file_verified(&wal_path).ok())
         .filter(|b| b.len() <= MAX_SQLITE_WAL_BYTES);
 
@@ -1480,5 +1544,22 @@ mod tests {
 
         let err = execute_sqlite_query(&db, "DELETE FROM users", None, false).unwrap_err();
         assert!(err.contains("read-only"), "got: {err}");
+    }
+
+    #[test]
+    fn sqlite_guards_non_ascii_sql_and_malformed_btree_cells() {
+        // Non-ASCII identifier must not panic on UTF-8 char boundary in find_keyword_ci.
+        let q = parse_select_query("SELECT Привет FROM users WHERE name LIKE '%абв%'").unwrap();
+        assert_eq!(q.table, "users");
+        assert!(parse_select_query("SELECT * FROM users WHERE a = 1 OR b = 2").is_err());
+
+        // Malformed leaf page with huge cell_count must return Err, not panic.
+        let mut bad_page = vec![0u8; 4096];
+        bad_page[0..16].copy_from_slice(b"SQLite format 3\0");
+        bad_page[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        bad_page[100] = 0x0D;
+        bad_page[103..105].copy_from_slice(&u16::MAX.to_be_bytes());
+        let db = SqliteDb::open(bad_page, None).unwrap();
+        assert!(db.read_master().is_err());
     }
 }

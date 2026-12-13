@@ -69,6 +69,11 @@ fn is_http_method_token(tok: &str) -> bool {
 fn load_body_arg(raw: &str, cwd: &Path, ctx: &ExecCtx) -> Result<Vec<u8>, String> {
     if let Some(file_arg) = raw.strip_prefix('@') {
         let resolved = ctx.resolve_path(cwd, file_arg, PathAccess::Read)?;
+        if let Ok(meta) = std::fs::metadata(&resolved) {
+            if meta.len() > 8 * 1024 * 1024 {
+                return Err(format!("http: request body file '{file_arg}' exceeds 8 MiB"));
+            }
+        }
         let bytes = std::fs::read(&resolved)
             .map_err(|e| format!("http: failed reading body file '{file_arg}': {e}"))?;
         if bytes.len() > 8 * 1024 * 1024 {
@@ -172,16 +177,17 @@ pub(crate) async fn run_http_async(
     let mut current_url = url_str;
     let mut current_method = method;
     let mut current_body = body_bytes;
-    let mut origin_host: Option<(String, Option<u16>)> = None;
+    let mut origin_tuple: Option<(String, String, Option<u16>)> = None;
 
     for hop in 0..=MAX_HTTP_REDIRECTS {
         let policy = if hop == 0 {
             SsrfPolicy::LoopbackOnly
         } else if let Ok(parsed_u) = reqwest::Url::parse(&current_url) {
-            let same_origin = origin_host.as_ref().is_some_and(|(h, p)| {
-                parsed_u
-                    .host_str()
-                    .is_some_and(|ch| ch.eq_ignore_ascii_case(h))
+            let same_origin = origin_tuple.as_ref().is_some_and(|(sch, h, p)| {
+                parsed_u.scheme().eq_ignore_ascii_case(sch)
+                    && parsed_u
+                        .host_str()
+                        .is_some_and(|ch| ch.eq_ignore_ascii_case(h))
                     && parsed_u.port_or_known_default() == *p
             });
             if same_origin {
@@ -198,9 +204,13 @@ pub(crate) async fn run_http_async(
             Err(e) => return (2, String::new(), format!("http: {e}\n")),
         };
         if hop == 0 {
-            origin_host = parsed_url
-                .host_str()
-                .map(|h| (h.to_ascii_lowercase(), parsed_url.port_or_known_default()));
+            origin_tuple = parsed_url.host_str().map(|h| {
+                (
+                    parsed_url.scheme().to_ascii_lowercase(),
+                    h.to_ascii_lowercase(),
+                    parsed_url.port_or_known_default(),
+                )
+            });
         }
 
         let mut req = client.request(current_method.clone(), parsed_url.clone()).timeout(timeout);
@@ -239,14 +249,26 @@ pub(crate) async fn run_http_async(
         let elapsed = t0.elapsed().as_millis();
         let mut raw_bytes: Vec<u8> = Vec::new();
         let mut truncated = false;
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            if raw_bytes.len() + chunk.len() > max_bytes {
-                let take = max_bytes.saturating_sub(raw_bytes.len());
-                raw_bytes.extend_from_slice(&chunk[..take]);
-                truncated = true;
-                break;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    if raw_bytes.len() + chunk.len() > max_bytes {
+                        let take = max_bytes.saturating_sub(raw_bytes.len());
+                        raw_bytes.extend_from_slice(&chunk[..take]);
+                        truncated = true;
+                        break;
+                    }
+                    raw_bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    return (
+                        1,
+                        String::new(),
+                        format!("http: error reading response stream: {e}\n"),
+                    );
+                }
             }
-            raw_bytes.extend_from_slice(&chunk);
         }
 
         let mut out = String::new();
@@ -270,7 +292,7 @@ pub(crate) async fn run_http_async(
 
         let body_text = String::from_utf8_lossy(&raw_bytes);
         if let Some(ref expr) = jq_filter {
-            match builtins_code::eval_jq_json_str(expr, &body_text, false, false) {
+            match builtins_code::eval_jq_json_str(expr, &body_text, false, false, &ctx.stats.abort_flag) {
                 Ok(rendered) => out.push_str(&rendered),
                 Err(e) => return (3, out, format!("http --jq: {e}\n")),
             }
@@ -436,6 +458,7 @@ fn open_tcp_via_optional_proxy(
     host: &str,
     port: u16,
     route: &HopRoute,
+    pinned_addrs: &[SocketAddr],
     timeout: Duration,
 ) -> Result<TcpStream, String> {
     match route {
@@ -453,12 +476,18 @@ fn open_tcp_via_optional_proxy(
                 TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("proxy connect failed: {e}"))?;
             let _ = stream.set_read_timeout(Some(timeout));
             let _ = stream.set_write_timeout(Some(timeout));
-            let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+            let connect_host = if host.contains(':') {
+                format!("[{host}]")
+            } else {
+                host.to_string()
+            };
+            let req = format!("CONNECT {connect_host}:{port} HTTP/1.1\r\nHost: {connect_host}:{port}\r\n\r\n");
             stream
                 .write_all(req.as_bytes())
                 .map_err(|e| format!("proxy CONNECT write failed: {e}"))?;
-            let mut resp_buf = [0u8; 2048];
+            let mut resp_buf = [0u8; 8192];
             let mut total = 0usize;
+            let mut found_end = false;
             while total < resp_buf.len() {
                 let n = stream
                     .read(&mut resp_buf[total..])
@@ -468,27 +497,37 @@ fn open_tcp_via_optional_proxy(
                 }
                 total += n;
                 if resp_buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                    found_end = true;
                     break;
                 }
             }
+            if !found_end {
+                return Err("proxy CONNECT response headers incomplete or exceeded 8 KiB".to_string());
+            }
             let head = String::from_utf8_lossy(&resp_buf[..total]);
             let status_line = head.lines().next().unwrap_or("");
-            if !status_line.contains(" 200") {
+            let status_code = status_line.split_whitespace().nth(1);
+            if status_code != Some("200") {
                 return Err(format!("proxy CONNECT rejected: {status_line}"));
             }
             Ok(stream)
         }
         HopRoute::Direct => {
-            let addr: SocketAddr = (host, port)
-                .to_socket_addrs()
-                .map_err(|e| format!("DNS resolution failed for '{host}': {e}"))?
-                .next()
-                .ok_or_else(|| format!("no addresses resolved for '{host}'"))?;
-            let stream =
-                TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("TCP connect failed: {e}"))?;
-            let _ = stream.set_read_timeout(Some(timeout));
-            let _ = stream.set_write_timeout(Some(timeout));
-            Ok(stream)
+            let mut last_err = None;
+            for addr in pinned_addrs {
+                match TcpStream::connect_timeout(addr, timeout) {
+                    Ok(stream) => {
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        let _ = stream.set_write_timeout(Some(timeout));
+                        return Ok(stream);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            Err(match last_err {
+                Some(e) => format!("TCP connect failed: {e}"),
+                None => format!("no validated addresses resolved for '{host}'"),
+            })
         }
     }
 }
@@ -527,18 +566,24 @@ pub(crate) async fn run_tls_async(
         Ok(hp) => hp,
         Err(e) => return (2, String::new(), format!("tls: {e}\n")),
     };
-    let probe_url = format!("https://{host}:{port}/");
-    let route = match web::validate_and_route_url(&probe_url, SsrfPolicy::LoopbackOnly, Some(env)).await {
-        Ok(r) => r,
-        Err(e) => return (2, String::new(), format!("tls: {e}\n")),
+    let url_host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.clone()
     };
+    let probe_url = format!("https://{url_host}:{port}/");
+    let (route, pinned_addrs) =
+        match web::validate_and_route_url(&probe_url, SsrfPolicy::LoopbackOnly, Some(env)).await {
+            Ok(r) => r,
+            Err(e) => return (2, String::new(), format!("tls: {e}\n")),
+        };
 
     let timeout = Duration::from_millis(timeout_ms);
     let host_owned = host.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let t0 = Instant::now();
         // Stage 1: verified SChannel handshake.
-        let tcp1 = open_tcp_via_optional_proxy(&host_owned, port, &route, timeout)?;
+        let tcp1 = open_tcp_via_optional_proxy(&host_owned, port, &route, &pinned_addrs, timeout)?;
         let verified_connector = native_tls::TlsConnector::new()
             .map_err(|e| format!("TLS connector init failed: {e}"))?;
         let (verified, verify_err, der_bytes) = match verified_connector.connect(&host_owned, tcp1) {
@@ -554,7 +599,7 @@ pub(crate) async fn run_tls_async(
             Err(first_err) => {
                 // Stage 2: fallback insecure handshake so expired/self-signed/localhost certs
                 // can still be inspected and reported cleanly.
-                let tcp2 = open_tcp_via_optional_proxy(&host_owned, port, &route, timeout)?;
+                let tcp2 = open_tcp_via_optional_proxy(&host_owned, port, &route, &pinned_addrs, timeout)?;
                 let mut builder = native_tls::TlsConnector::builder();
                 builder.danger_accept_invalid_certs(true);
                 builder.danger_accept_invalid_hostnames(true);
@@ -693,9 +738,9 @@ fn query_dns_type_win32(host: &str, qtype: u16, label: &str) -> Result<Vec<(Stri
                 t if t == DNS_TYPE_TEXT as u32 => {
                     let count = (rec.Data.TXT.dwStringCount as usize).min(64);
                     let mut parts = Vec::with_capacity(count);
-                    let arr_ptr = rec.Data.TXT.pStringArray.as_ptr();
+                    let arr_ptr = std::ptr::addr_of!((*cur).Data.TXT.pStringArray).cast::<*const u16>();
                     for idx in 0..count {
-                        parts.push(wide_ptr_to_string(*arr_ptr.add(idx)));
+                        parts.push(wide_ptr_to_string(arr_ptr.add(idx).read_unaligned()));
                     }
                     rows.push(("TXT".to_string(), ttl, parts.join("")));
                 }

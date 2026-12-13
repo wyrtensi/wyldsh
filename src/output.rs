@@ -3747,13 +3747,19 @@ pub fn format_budgeted_batch_measured_opt(
     let mut raw_full = String::with_capacity(raw_len);
     let mut job_line_offsets = Vec::with_capacity(jobs.len());
     let mut cur_lines = 0usize;
+    let redact_spill = redaction_enabled();
     for i in 0..jobs.len() {
         if i > 0 {
             raw_full.push_str("\n\n");
             cur_lines += 2;
         }
-        raw_full.push_str(&headers[i]);
-        cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
+        let hdr_text = if redact_spill {
+            std::borrow::Cow::Owned(redact_secrets(&headers[i]))
+        } else {
+            std::borrow::Cow::Borrowed(headers[i].as_str())
+        };
+        raw_full.push_str(&hdr_text);
+        cur_lines += hdr_text.bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
         cur_lines += streams_list[i].push_combined_into(&mut raw_full);
         raw_full.push_str(&footers[i]);

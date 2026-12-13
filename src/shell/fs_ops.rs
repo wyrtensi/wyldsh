@@ -2090,21 +2090,76 @@ fn remove_path_no_follow(path: &Path) -> io::Result<()> {
     }
 }
 
-fn evict_old_trash_entries(trash_dir: &Path, entries: &mut Vec<TrashEntry>) {
+fn safe_rm_manifest_lock() -> &'static parking_lot::Mutex<()> {
+    static LOCK: std::sync::OnceLock<parking_lot::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| parking_lot::Mutex::new(()))
+}
+
+fn validate_trash_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name == "."
+        || name == ".."
+    {
+        return Err(format!("unsafe trash entry name rejected: '{name}'"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("unsafe trash entry name rejected: '{name}'")),
+    }
+}
+
+fn verify_safe_trash_dir(trash_dir: &Path, root: Option<&Path>) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(trash_dir) {
+        if is_reparse_or_symlink(&meta) {
+            return Err(format!(
+                "refusing symlink/junction trash directory '{}'",
+                trash_dir.display()
+            ));
+        }
+    }
+    if let Some(root_dir) = root {
+        crate::shell::check_path_within_root_access(root_dir, trash_dir, PathAccess::Write)?;
+    }
+    Ok(())
+}
+
+fn resolve_safe_trash_item(
+    trash_dir: &Path,
+    trashed_name: &str,
+    root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    verify_safe_trash_dir(trash_dir, root)?;
+    validate_trash_entry_name(trashed_name)?;
+    let p = trash_dir.join(trashed_name);
+    if let Some(root_dir) = root {
+        crate::shell::check_path_within_root_access(root_dir, &p, PathAccess::Unlink)?;
+    }
+    Ok(p)
+}
+
+fn evict_old_trash_entries(trash_dir: &Path, entries: &mut Vec<TrashEntry>, root: Option<&Path>) {
     let mut total_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
     while entries.len() > SAFE_RM_MAX_ENTRIES
         || (entries.len() > 1 && total_bytes > SAFE_RM_MAX_TOTAL_BYTES)
     {
         let oldest = entries.remove(0);
         total_bytes = total_bytes.saturating_sub(oldest.bytes);
-        let p = trash_dir.join(&oldest.trashed_name);
-        let _ = remove_path_no_follow(&p);
+        if let Ok(p) = resolve_safe_trash_item(trash_dir, &oldest.trashed_name, root) {
+            let _ = remove_path_no_follow(&p);
+        }
     }
 }
 
 fn move_to_trash(clean: &Path, is_link: bool, root: Option<&Path>) -> Result<TrashEntry, String> {
+    let _guard = safe_rm_manifest_lock().lock();
     let trash_dir = safe_rm_trash_dir(root);
+    verify_safe_trash_dir(&trash_dir, root)?;
     fs::create_dir_all(&trash_dir).map_err(|e| format!("failed to create trash dir: {e}"))?;
+    verify_safe_trash_dir(&trash_dir, root)?;
     let bytes = if is_link {
         0
     } else {
@@ -2165,7 +2220,7 @@ fn move_to_trash(clean: &Path, is_link: bool, root: Option<&Path>) -> Result<Tra
     };
     let mut manifest = load_trash_manifest(&trash_dir);
     manifest.push(entry.clone());
-    evict_old_trash_entries(&trash_dir, &mut manifest);
+    evict_old_trash_entries(&trash_dir, &mut manifest, root);
     save_trash_manifest(&trash_dir, &manifest)
         .map_err(|e| format!("trash manifest write failed: {e}"))?;
     Ok(entry)
@@ -2209,19 +2264,30 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     }
 
     if trash_purge {
+        let _guard = safe_rm_manifest_lock().lock();
         let trash_dir = safe_rm_trash_dir(ctx.root.as_deref());
+        if let Err(msg) = verify_safe_trash_dir(&trash_dir, ctx.root.as_deref()) {
+            return (1, String::new(), format!("rm --trash-purge: {msg}\n"));
+        }
         let entries = load_trash_manifest(&trash_dir);
-        let count = entries.len();
+        let mut purged = 0usize;
         for e in &entries {
-            let _ = remove_path_no_follow(&trash_dir.join(&e.trashed_name));
+            if let Ok(p) = resolve_safe_trash_item(&trash_dir, &e.trashed_name, ctx.root.as_deref()) {
+                let _ = remove_path_no_follow(&p);
+                purged += 1;
+            }
         }
         let _ = save_trash_manifest(&trash_dir, &[]);
         workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
-        return (0, format!("purged {count} trash item(s)\n"), String::new());
+        return (0, format!("purged {purged} trash item(s)\n"), String::new());
     }
 
     if restore {
+        let _guard = safe_rm_manifest_lock().lock();
         let trash_dir = safe_rm_trash_dir(ctx.root.as_deref());
+        if let Err(msg) = verify_safe_trash_dir(&trash_dir, ctx.root.as_deref()) {
+            return (1, String::new(), format!("rm --restore: {msg}\n"));
+        }
         let mut entries = load_trash_manifest(&trash_dir);
         let target_id = paths.first().map(String::as_str).unwrap_or("last");
         let idx = if target_id == "last" {
@@ -2237,7 +2303,10 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             );
         };
         let entry = entries[pos].clone();
-        let src = trash_dir.join(&entry.trashed_name);
+        let src = match resolve_safe_trash_item(&trash_dir, &entry.trashed_name, ctx.root.as_deref()) {
+            Ok(p) => p,
+            Err(msg) => return (1, String::new(), format!("rm --restore: {msg}\n")),
+        };
         if fs::symlink_metadata(&src).is_err() {
             return (
                 1,
@@ -2958,5 +3027,43 @@ mod safe_rm_tests {
         assert!(empty_list.contains("trash is empty"), "{empty_list}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn safe_rm_rejects_crafted_manifest_traversal_under_root() {
+        let outer = std::env::temp_dir().join(format!("wyldsh_safe_rm_trav_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outer);
+        let root_dir = outer.join("root");
+        let trash_dir = root_dir.join(".wyldsh-trash");
+        fs::create_dir_all(&trash_dir).unwrap();
+        let outside_secret = outer.join("outside.txt");
+        fs::write(&outside_secret, "do-not-touch").unwrap();
+
+        let crafted = vec![TrashEntry {
+            id: "evil-1".to_string(),
+            original_path: root_dir.join("stolen.txt").to_string_lossy().into_owned(),
+            trashed_name: "../../outside.txt".to_string(),
+            timestamp_ms: 1,
+            bytes: 12,
+        }];
+        save_trash_manifest(&trash_dir, &crafted).unwrap();
+
+        let ctx = ExecCtx {
+            root: Some(canonicalize_clean(&root_dir).unwrap()),
+            stats: Arc::new(ExecStats::default()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        let (c_rest, _, err_rest) = run_rm_sync(&["--restore".into(), "evil-1".into()], &root_dir, &ctx);
+        assert_ne!(c_rest, 0, "crafted traversal restore must fail");
+        assert!(err_rest.contains("unsafe trash entry"), "{err_rest}");
+        assert!(outside_secret.exists(), "outside file must never be moved");
+
+        let (_, purge_out, _) = run_rm_sync(&["--trash-purge".into()], &root_dir, &ctx);
+        assert!(purge_out.contains("purged 0"), "{purge_out}");
+        assert!(outside_secret.exists(), "outside file must never be deleted by purge");
+
+        let _ = fs::remove_dir_all(&outer);
     }
 }

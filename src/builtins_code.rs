@@ -2078,12 +2078,12 @@ pub(crate) fn eval_jq_json_str(
     json_str: &str,
     raw_output: bool,
     compact_output: bool,
+    abort: &AtomicBool,
 ) -> Result<String, String> {
     let expr = parse_jq_expr(filter)?;
     let input: Value =
         serde_json::from_str(json_str).map_err(|e| format!("JSON parse error: {e}"))?;
-    let abort = AtomicBool::new(false);
-    let vals = eval_jq_with_vars(&expr, &input, &HashMap::new(), &abort)?;
+    let vals = eval_jq_with_vars(&expr, &input, &HashMap::new(), abort)?;
     let mut out = String::new();
     for v in &vals {
         if raw_output {
