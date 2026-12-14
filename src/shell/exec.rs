@@ -52,7 +52,7 @@ use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
     literal_simple_command, literal_word_text, param_glob_strip, parse_param_spec,
-    preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
+    preprocess_arithmetic, preprocess_command_cow, preprocess_multiple_redirects,
     preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
     unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
     FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
@@ -1919,7 +1919,7 @@ fn eval_param_sub_snippet<'a>(
             ));
         }
         validate_shell_complexity(&snippet)?;
-        let p1 = preprocess_command(&snippet);
+        let p1 = preprocess_command_cow(&snippet);
         let p_mr = preprocess_multiple_redirects(&p1, table)?;
         let p2 = preprocess_param_expansions(&p_mr)?;
         let p3 = preprocess_arithmetic(&p2)?;
@@ -5973,7 +5973,7 @@ async fn run_command_with_root_env_and_files_cancel_core(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(cmd);
+    let normalized_cmd = preprocess_command_cow(cmd);
     let rewrite_table = RewriteTable::with_allowed_redirects(allowed_redirects.clone());
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;

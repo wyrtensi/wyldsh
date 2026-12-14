@@ -22,7 +22,7 @@ pub(crate) use fence::{
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 #[allow(unused_imports)]
-pub(crate) use fence::resolve_arg_path;
+pub(crate) use fence::{is_null_device, resolve_arg_path};
 pub use fence::{
     canonicalize_clean, check_path_within_root, normalize_windows_path, resolve_cwd,
     resolve_root_dir,

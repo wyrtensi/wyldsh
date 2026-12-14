@@ -2482,7 +2482,23 @@ fn resolve_session_command_with_root(
         }
     }
 
+    // Fail closed (#133): anything reaching here runs through raw `cmd.exe`, which cannot apply
+    // POSIX env prefixes and would report `'KEY' is not recognized`. This also covers commands
+    // the parser rejects (e.g. `KEY=VAL node app.js > out.txt 2>&1`).
+    if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
+        return Err(
+            "session command with inline KEY=VAL env assignment and shell redirects/operators is not supported; pass env via separate commands or remove shell redirects"
+                .to_string(),
+        );
+    }
     Ok(SessionLaunch::CmdRaw(cmd.to_string()))
+}
+
+/// Whether `cmd` begins with a POSIX `KEY=` assignment word (`[A-Za-z_][A-Za-z0-9_]*=`).
+fn starts_with_env_assignment(cmd: &str) -> bool {
+    cmd.trim_start()
+        .split_once('=')
+        .is_some_and(|(key, _)| is_valid_env_key(key))
 }
 
 struct DoctorTempFixture {
@@ -3885,5 +3901,39 @@ mod tests {
             assert!(!regex_matches_with_min_pos(&stale_re, text.as_bytes(), 0, boundary, || true));
             assert!(regex_matches_with_min_pos(&fresh_re, text.as_bytes(), 0, boundary, || true));
         }
+    }
+
+    #[test]
+    fn wait_for_dollar_anchor_matches_unterminated_prompt_without_newline() {
+        let shared = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        lock_unpoisoned(&shared.0).push_bytes(b"PS >");
+        let spec = parse_wait_for("^PS >$").unwrap();
+        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 500, None, None);
+        assert!(matched, "expected ^PS >$ to match prompt without trailing newline");
+        assert_eq!(out, "PS >");
+    }
+
+    #[test]
+    fn env_prefixed_command_never_falls_back_to_raw_cmd_issue133() {
+        let env = runner_win::cached_process_env();
+        let dir = std::env::temp_dir();
+        for cmd in [
+            "WYLDSH_REPRO=demo node app.js > out.txt 2>&1",
+            "WYLDSH_REPRO=demo node app.js 2>&1 > out.txt",
+            "FOO=1 echo hi > out.txt",
+            "  _X1=1 echo a && echo b",
+        ] {
+            match resolve_session_command(cmd, &dir, &env) {
+                Err(e) => assert!(e.contains("KEY=VAL"), "{cmd}: {e}"),
+                Ok(_) => panic!("{cmd} must fail closed instead of reaching cmd.exe"),
+            }
+        }
+        for cmd in ["cmd /c echo hi > out.txt 2>&1", "echo a=b && echo c"] {
+            assert!(resolve_session_command(cmd, &dir, &env).is_ok(), "{cmd}");
+        }
+        assert!(starts_with_env_assignment("_A=1 x"));
+        assert!(!starts_with_env_assignment("1X=2 foo"));
+        assert!(!starts_with_env_assignment("node --x=1"));
+        assert!(!starts_with_env_assignment("=x"));
     }
 }

@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -9,9 +10,9 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
-    canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
-    normalize_windows_path, raw_win32_trailing_dot_or_space_segment, resolve_arg_path,
-    validate_safe_write_path_components, PathAccess,
+    canonicalize_clean, check_path_within_root_access, is_null_device,
+    normalize_lexical_components, normalize_windows_path, raw_win32_trailing_dot_or_space_segment,
+    resolve_arg_path, validate_safe_write_path_components, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 
@@ -82,6 +83,7 @@ enum CmdRole {
 struct LexState {
     role: CmdRole,
     expect_redirect_target: bool,
+    preserves_dev_null_operand: bool,
 }
 
 impl Default for LexState {
@@ -89,6 +91,7 @@ impl Default for LexState {
         Self {
             role: CmdRole::ExpectCmd { env_wrapper: false },
             expect_redirect_target: false,
+            preserves_dev_null_operand: false,
         }
     }
 }
@@ -143,7 +146,10 @@ fn is_valid_var_assign_prefix(raw: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn unquote_simple_word(token: &str) -> String {
+fn unquote_simple_word(token: &str) -> Cow<'_, str> {
+    if !token.bytes().any(|b| matches!(b, b'\'' | b'"' | b'\\')) {
+        return Cow::Borrowed(token);
+    }
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars();
     let mut in_sq = false;
@@ -161,7 +167,7 @@ fn unquote_simple_word(token: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn is_grep_value_short_flag(is_rg: bool, ch: char) -> bool {
@@ -173,7 +179,8 @@ fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewr
     if state.expect_redirect_target {
         return PathRewritePolicy::Normal;
     }
-    let word = word_preview.map(unquote_simple_word).unwrap_or_default();
+    let word_cow = word_preview.map(unquote_simple_word).unwrap_or_default();
+    let word: &str = &word_cow;
     match state.role {
         CmdRole::Sed {
             need_script,
@@ -297,10 +304,11 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
         state.expect_redirect_target = false;
         return;
     }
-    let word = unquote_simple_word(raw_word);
+    let word_cow = unquote_simple_word(raw_word);
+    let word: &str = &word_cow;
     let was_unquoted_assign = !raw_word.starts_with('\'')
         && !raw_word.starts_with('"')
-        && is_valid_var_assign_prefix(&word);
+        && is_valid_var_assign_prefix(word);
 
     match &mut state.role {
         CmdRole::ExpectCmd { env_wrapper } => {
@@ -313,13 +321,47 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             let base_raw = word
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or(&word)
+                .unwrap_or(word)
                 .to_ascii_lowercase();
             let base = base_raw.strip_suffix(".exe").unwrap_or(&base_raw);
             if base == "env" {
                 *env_wrapper = true;
                 return;
             }
+            state.preserves_dev_null_operand = matches!(
+                base,
+                "cat"
+                    | "head"
+                    | "tail"
+                    | "wc"
+                    | "sort"
+                    | "uniq"
+                    | "sed"
+                    | "cut"
+                    | "awk"
+                    | "diff"
+                    | "grep"
+                    | "rg"
+                    | "jq"
+                    | "yq"
+                    | "tomlq"
+                    | "jsoncq"
+                    | "csv"
+                    | "jsonl"
+                    | "stat"
+                    | "nl"
+                    | "fold"
+                    | "compact"
+                    | "outline"
+                    | "slice"
+                    | "tr"
+                    | "iconv"
+                    | "sha256sum"
+                    | "sha1sum"
+                    | "sha384sum"
+                    | "sha512sum"
+                    | "md5sum"
+            );
             state.role = match base {
                 "sed" => CmdRole::Sed {
                     need_script: true,
@@ -443,7 +485,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_prog = false;
                 } else if word.starts_with("--file=") {
                     *need_prog = false;
-                } else if matches!(word.as_str(), "--field-separator" | "--assign") {
+                } else if matches!(word, "--field-separator" | "--assign") {
                     *next_arg = AwkNextArg::OtherArg;
                 }
                 return;
@@ -497,13 +539,13 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *next_arg = GrepNextArg::OtherArg;
                     *need_pat = false;
                 } else if matches!(
-                    word.as_str(),
+                    word,
                     "--glob" | "--type" | "--type-not" | "--encoding" | "--enc"
                         | "--after-context" | "--before-context" | "--context" | "--max-count"
                         | "--max-depth"
                 ) || (*is_rg
                     && matches!(
-                        word.as_str(),
+                        word,
                         "--iglob" | "--color" | "--replace" | "--threads" | "--max-columns"
                     ))
                 {
@@ -621,9 +663,38 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
     i
 }
 
+/// Cheap trigger scan for [`preprocess_command_cow`]: every rewrite it performs needs a
+/// backslash (escapes, `F:\`, UNC), `/dev/null`, a `:/` drive prefix, or an MSYS `/<letter>/`
+/// path, so commands without those bytes are already normalized and are borrowed as-is.
+fn preprocess_command_needs_rewrite(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    if memchr::memchr(b'\\', bytes).is_some() || cmd.contains("/dev/null") {
+        return true;
+    }
+    if bytes.windows(2).any(|w| w == b":/") {
+        return true;
+    }
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && w[2] == b'/')
+}
+
 /// Normalizes `/f/...`, `/dev/null`, `F:\...`, and UNC `\\server\share` tokens inside a POSIX
 /// command string in an escape-aware manner before passing it to `deno_task_shell::parser::parse`.
 pub fn preprocess_command(cmd: &str) -> String {
+    preprocess_command_cow(cmd).into_owned()
+}
+
+/// Zero-allocation variant of [`preprocess_command`]: borrows `cmd` when no rewrite can fire.
+pub(super) fn preprocess_command_cow(cmd: &str) -> Cow<'_, str> {
+    if preprocess_command_needs_rewrite(cmd) {
+        Cow::Owned(preprocess_command_full(cmd))
+    } else {
+        Cow::Borrowed(cmd)
+    }
+}
+
+fn preprocess_command_full(cmd: &str) -> String {
     let bytes = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len() + 8);
     let mut i = 0usize;
@@ -791,7 +862,7 @@ pub fn preprocess_command(cmd: &str) -> String {
                 if bytes[i..].starts_with(b"$(") {
                     if let Some(end) = find_cmd_subst_close(cmd, i + 1) {
                         out.push_str("$(");
-                        out.push_str(&preprocess_command(&cmd[i + 2..end - 1]));
+                        out.push_str(&preprocess_command_cow(&cmd[i + 2..end - 1]));
                         out.push(')');
                         i = end;
                         continue;
@@ -851,7 +922,7 @@ pub fn preprocess_command(cmd: &str) -> String {
                     // double-quote ones below (e.g. `"`printf %s \(`"` must still yield `(`).
                     if let Some(end) = find_backtick_close(bytes, i) {
                         out.push('`');
-                        out.push_str(&preprocess_command(&cmd[i + 1..end]));
+                        out.push_str(&preprocess_command_cow(&cmd[i + 1..end]));
                         out.push('`');
                         i = end + 1;
                         continue;
@@ -910,7 +981,11 @@ pub fn preprocess_command(cmd: &str) -> String {
             continue;
         }
 
-        if at_boundary && !path_policy.suppress_msys() && bytes[i..].starts_with(b"/dev/null") {
+        if at_boundary
+            && !path_policy.suppress_msys()
+            && (state.expect_redirect_target || !state.preserves_dev_null_operand)
+            && bytes[i..].starts_with(b"/dev/null")
+        {
             let after = bytes.get(i + 9).copied();
             if after.is_none()
                 || matches!(
@@ -3223,8 +3298,11 @@ fn validate_arith_syntax(expr: &str) -> Result<bool, String> {
 }
 
 /// Validates and expands/rewrites POSIX `$(( ... ))` arithmetic expressions before `deno_task_shell::parser::parse`.
-pub(super) fn preprocess_arithmetic(cmd: &str) -> Result<String, String> {
-    preprocess_arithmetic_depth(cmd, 0)
+pub(super) fn preprocess_arithmetic(cmd: &str) -> Result<Cow<'_, str>, String> {
+    if !cmd.contains("$((") {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    preprocess_arithmetic_depth(cmd, 0).map(Cow::Owned)
 }
 
 fn preprocess_arithmetic_depth(cmd: &str, depth: usize) -> Result<String, String> {
@@ -3686,8 +3764,11 @@ pub(super) fn contains_heredoc_redirect(cmd: &str) -> bool {
 }
 
 /// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
-pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<String, String> {
-    preprocess_param_expansions_depth(cmd, 0)
+pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<Cow<'_, str>, String> {
+    if !cmd.contains("${") {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    preprocess_param_expansions_depth(cmd, 0).map(Cow::Owned)
 }
 
 fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, String> {
@@ -4061,7 +4142,7 @@ pub(super) struct AstWalkInfo {
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
     if let Some(raw) = literal_argv_word(w) {
-        if raw.is_empty() || raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+        if raw.is_empty() || is_null_device(&raw) {
             return;
         }
         let p = normalize_windows_path(&raw);
