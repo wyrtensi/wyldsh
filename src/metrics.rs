@@ -654,11 +654,28 @@ pub fn metrics_enabled() -> bool {
     }
     #[cfg(not(test))]
     {
-        !crate::env_flag_compat("WYLDSH_NO_METRICS", "FASTSH_NO_METRICS")
+        // The environment is fixed for the process lifetime (nothing calls
+        // set_var), so read it once instead of on every recorded event.
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| !crate::env_flag_compat("WYLDSH_NO_METRICS", "FASTSH_NO_METRICS"))
     }
 }
 
+/// Ledger path, resolved once per process. Tests resolve it on every call
+/// (no cache), so per-test env overrides keep working.
 pub fn metrics_path() -> PathBuf {
+    #[cfg(not(test))]
+    {
+        static PATH_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH_CACHE.get_or_init(metrics_path_uncached).clone()
+    }
+    #[cfg(test)]
+    {
+        metrics_path_uncached()
+    }
+}
+
+fn metrics_path_uncached() -> PathBuf {
     if let Ok(p) = crate::env_var_compat("WYLDSH_METRICS_PATH", "FASTSH_METRICS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
@@ -1120,6 +1137,156 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         .collect()
 }
 
+/// Borrowing mirror of `MetricEvent`'s schema: the same fields with the same
+/// scalar types and the same defaults, so it accepts exactly the lines
+/// `MetricEvent` accepts (pinned by a parity test) while borrowing the
+/// unescaped top-level strings instead of allocating owned events. Used to
+/// count and attribute ledger lines that fall outside a snapshot window.
+#[derive(Deserialize)]
+#[allow(dead_code)] // fields exist for schema validation; only ts/client are read
+struct MetricEventShape<'a> {
+    v: u8,
+    ts: u64,
+    #[serde(borrow)]
+    client: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    project: std::borrow::Cow<'a, str>,
+    #[serde(borrow)]
+    tool: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    ops: Vec<String>,
+    #[serde(borrow)]
+    op_sig: std::borrow::Cow<'a, str>,
+    jobs: u32,
+    builtin: u32,
+    external: u32,
+    failed: u32,
+    timed_out: u32,
+    reaped: u32,
+    dag: bool,
+    web_hits: u32,
+    web_cached: u32,
+    effective_raw_b: u64,
+    web_raw_b: u64,
+    sent_b: u64,
+    spilled: bool,
+    host_spill_risk: bool,
+    ms: u64,
+    slowest_ms: u64,
+    #[serde(default)]
+    slowest_op: Option<String>,
+    #[serde(default)]
+    ext: Option<ExternalSummary>,
+}
+
+/// A windowed ledger read: full-ledger totals plus only the events a
+/// snapshot starting at `min_ts` can include.
+pub struct LedgerWindowRead {
+    pub events: Vec<MetricEvent>,
+    /// Valid events in the whole ledger (what `read_events_from_path().len()` counts).
+    pub total_events: u64,
+    /// Clients seen anywhere in the ledger.
+    pub all_clients: HashSet<String>,
+}
+
+/// Streams the ledger once. Events with `ts >= min_ts` are fully
+/// deserialized; older lines are only validated through `MetricEventShape`
+/// to contribute to the total count and client set.
+pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
+    use std::io::{BufRead, BufReader};
+    let mut out = LedgerWindowRead {
+        events: Vec::new(),
+        total_events: 0,
+        all_clients: HashSet::new(),
+    };
+    if !path.exists() && !ledger_lock_path(path).exists() {
+        return out;
+    }
+    let _lock = acquire_ledger_lock(path, false);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let Ok(line) = std::str::from_utf8(&raw) else {
+            continue;
+        };
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(shape) = serde_json::from_str::<MetricEventShape<'_>>(line) else {
+            continue;
+        };
+        out.total_events += 1;
+        let client: &str = &shape.client;
+        if !out.all_clients.contains(client) {
+            out.all_clients.insert(client.to_owned());
+        }
+        if shape.ts >= min_ts {
+            if let Ok(ev) = serde_json::from_str::<MetricEvent>(line) {
+                out.events.push(ev);
+            }
+        }
+    }
+    out
+}
+
+/// Earliest event timestamp a snapshot for `window` / `date_range` at
+/// `now_ms` can include (mirrors the in-window filter in `aggregate`).
+fn snapshot_min_ts(window: TimeWindow, date_range: DateRange, now_ms: u64) -> u64 {
+    if !date_range.is_empty() {
+        date_range.bounds_ms().0.unwrap_or(0)
+    } else {
+        window_cutoff_ms(window, now_ms)
+    }
+}
+
+fn window_cutoff_ms(window: TimeWindow, now_ms: u64) -> u64 {
+    match window {
+        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+        TimeWindow::All => 0,
+    }
+}
+
+/// `aggregate_with_date_range` over the ledger at `path`, reading it with a
+/// window so events older than the snapshot can include are counted but
+/// never materialized. Produces the same snapshot as a full read.
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_ledger_windowed(
+    path: &Path,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    let ledger = read_events_from_path_window(path, snapshot_min_ts(window, date_range, now_ms));
+    aggregate_inner(
+        &ledger.events,
+        LedgerTotals {
+            total_events: ledger.total_events,
+            all_clients: Some(&ledger.all_clients),
+        },
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
 #[cfg(test)]
 pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
@@ -1164,8 +1331,15 @@ pub use crate::agents::normalize_client;
 #[cfg(test)]
 pub(crate) use crate::agents::resolve_mcp_client_with_env;
 
+/// MCP client attribution: known clientInfo name > runtime env marker >
+/// parent executable (e.g. `agy.exe`, Issue #97; looked up once per process) >
+/// slug / `other`.
 pub fn resolve_mcp_client(raw: &str) -> String {
-    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
+    crate::agents::resolve_mcp_client_with_parent_fallback(
+        raw,
+        std::env::vars(),
+        crate::agents::cached_parent_exe_basename().as_deref(),
+    )
 }
 
 fn client_display_name(id: &str) -> String {
@@ -1280,11 +1454,22 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
     }
 }
 
-pub fn sanitize_project(cwd: Option<&str>) -> String {
-    let home = std::env::var("USERPROFILE")
+fn user_home_uncached() -> Option<String> {
+    std::env::var("USERPROFILE")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+}
+
+pub fn sanitize_project(cwd: Option<&str>) -> String {
+    // Resolved once per process outside tests; tests re-read the env.
+    #[cfg(not(test))]
+    let home: &Option<String> = {
+        static USER_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        USER_HOME.get_or_init(user_home_uncached)
+    };
+    #[cfg(test)]
+    let home: &Option<String> = &user_home_uncached();
     sanitize_project_with_home(cwd, home.as_deref())
 }
 
@@ -2799,11 +2984,43 @@ pub fn aggregate_with_date_range(
     now_ms: u64,
     alerts_since_ms: u64,
 ) -> DashboardSnapshot {
-    let cutoff = match window {
-        TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
-        TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
-        TimeWindow::All => 0,
-    };
+    aggregate_inner(
+        events,
+        LedgerTotals {
+            total_events: events.len() as u64,
+            all_clients: None,
+        },
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+/// Whole-ledger facts a snapshot reports beyond its window. When `events`
+/// is the full ledger these derive from it; a windowed read supplies them.
+struct LedgerTotals<'a> {
+    total_events: u64,
+    /// `None`: derive the seen-client set from `events`.
+    all_clients: Option<&'a HashSet<String>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_inner(
+    events: &[MetricEvent],
+    ledger: LedgerTotals<'_>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    let cutoff = window_cutoff_ms(window, now_ms);
     let range_bounds = date_range.bounds_ms();
 
     let c_filter = client_filter
@@ -2836,8 +3053,13 @@ pub fn aggregate_with_date_range(
     }
     let mut project_set: HashSet<String> = HashSet::new();
     for e in &in_window {
-        client_set.insert(e.client.clone());
-        project_set.insert(e.project.clone());
+        // `contains` first: only first sightings allocate, not every event.
+        if !client_set.contains(&e.client) {
+            client_set.insert(e.client.clone());
+        }
+        if !project_set.contains(&e.project) {
+            project_set.insert(e.project.clone());
+        }
     }
     let mut available_clients: Vec<String> = client_set.into_iter().collect();
     available_clients.sort();
@@ -2941,7 +3163,12 @@ pub fn aggregate_with_date_range(
     }
     let mut client_map: HashMap<String, ClientAcc> = HashMap::new();
     for e in &filtered {
-        let ent = client_map.entry(e.client.clone()).or_default();
+        if !client_map.contains_key(&e.client) {
+            client_map.insert(e.client.clone(), ClientAcc::default());
+        }
+        let Some(ent) = client_map.get_mut(&e.client) else {
+            continue;
+        };
         ent.events += 1;
         ent.commands += e.jobs as u64;
         if e.jobs > 1 {
@@ -3014,7 +3241,12 @@ pub fn aggregate_with_date_range(
     }
     let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
     for e in &filtered {
-        let ent = proj_map.entry(e.project.clone()).or_default();
+        if !proj_map.contains_key(&e.project) {
+            proj_map.insert(e.project.clone(), ProjAcc::default());
+        }
+        let Some(ent) = proj_map.get_mut(&e.project) else {
+            continue;
+        };
         ent.events += 1;
         ent.commands += e.jobs as u64;
         ent.bytes_saved += e.effective_raw_b.saturating_sub(e.sent_b);
@@ -3067,6 +3299,7 @@ pub fn aggregate_with_date_range(
     };
     let alerts = detect_alerts(
         events,
+        ledger.all_clients,
         &alert_filtered,
         alert_builtin_jobs,
         alert_external_jobs,
@@ -3075,9 +3308,11 @@ pub fn aggregate_with_date_range(
         alerts_since_ms > 0,
     );
 
-    let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
-    recent.sort_by_key(|a| std::cmp::Reverse(a.ts));
-    recent.truncate(50);
+    // Sort references (stable, same order as sorting clones) and clone only the 50 kept.
+    let mut recent_refs: Vec<&MetricEvent> = filtered.clone();
+    recent_refs.sort_by_key(|a| std::cmp::Reverse(a.ts));
+    recent_refs.truncate(50);
+    let recent: Vec<MetricEvent> = recent_refs.into_iter().cloned().collect();
 
     let savings_estimate =
         DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &agents, &by_client, None);
@@ -3093,7 +3328,7 @@ pub fn aggregate_with_date_range(
         now_ms,
         client_filter: c_filter,
         project_filter: p_filter,
-        total_ledger_events: events.len() as u64,
+        total_ledger_events: ledger.total_events,
         filtered_events: filtered.len() as u64,
         latest_ts,
         available_clients,
@@ -3281,8 +3516,10 @@ fn dominant_key(counts: &HashMap<&str, u64>, total: u64) -> Option<String> {
         .map(|(key, _)| (*key).to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_alerts(
     all_events: &[MetricEvent],
+    all_clients: Option<&HashSet<String>>,
     filtered: &[&MetricEvent],
     builtin_jobs: u64,
     external_jobs: u64,
@@ -3492,7 +3729,10 @@ fn detect_alerts(
 
     // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
     if !has_active_filter && !alerts_cleared {
-        let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
+        let seen_clients: HashSet<&str> = match all_clients {
+            Some(set) => set.iter().map(String::as_str).collect(),
+            None => all_events.iter().map(|e| e.client.as_str()).collect(),
+        };
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
                 let mut params = serde_json::Map::new();
@@ -5754,5 +5994,204 @@ mod tests {
         assert!(!snap_to.buckets.is_empty());
         assert!(snap_to.buckets.last().unwrap().end_ms <= hist_to.local_end_ms() + 86_400_000);
         assert!(snap_to.buckets.first().unwrap().start_ms < hist_to.local_end_ms());
+    }
+
+    #[test]
+    fn event_shape_accepts_exactly_the_lines_metric_event_accepts() {
+        let base = serde_json::to_value(make_dated_event(5, "codex", "p")).unwrap();
+        let variant = |f: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+            let mut v = base.clone();
+            f(v.as_object_mut().unwrap());
+            v.to_string()
+        };
+        let lines = [
+            base.to_string(),
+            variant(&|m| {
+                m.remove("ops");
+            }),
+            variant(&|m| {
+                m.remove("op_sig");
+            }),
+            variant(&|m| {
+                m.remove("ts");
+            }),
+            variant(&|m| {
+                m.insert("v".into(), serde_json::json!(300));
+            }),
+            variant(&|m| {
+                m.insert("ts".into(), serde_json::json!(-1));
+            }),
+            variant(&|m| {
+                m.insert("ts".into(), serde_json::json!("5"));
+            }),
+            variant(&|m| {
+                m.insert("client".into(), serde_json::json!("esc\"aped\\name"));
+            }),
+            variant(&|m| {
+                m.insert("client".into(), serde_json::json!(7));
+            }),
+            variant(&|m| {
+                m.insert("ops".into(), serde_json::json!([1, 2]));
+            }),
+            variant(&|m| {
+                m.insert("ext".into(), serde_json::json!({ "repl": { "curl:fetch": 2 } }));
+            }),
+            variant(&|m| {
+                m.insert("ext".into(), serde_json::json!("bogus"));
+            }),
+            variant(&|m| {
+                m.insert("slowest_op".into(), serde_json::json!(null));
+            }),
+            variant(&|m| {
+                m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
+            }),
+            "{\"v\":1,\"broken_torn_write\":".to_string(),
+            "not json".to_string(),
+        ];
+        for line in &lines {
+            let full = serde_json::from_str::<MetricEvent>(line).is_ok();
+            let shape = serde_json::from_str::<MetricEventShape<'_>>(line).is_ok();
+            assert_eq!(full, shape, "acceptance differs for line: {line}");
+        }
+        let escaped = serde_json::from_str::<MetricEventShape<'_>>(&lines[7]).unwrap();
+        assert_eq!(escaped.client, "esc\"aped\\name");
+    }
+
+    #[test]
+    fn windowed_ledger_snapshot_equals_full_read_snapshot() {
+        let path = std::env::temp_dir().join(format!(
+            "wyldsh-windowed-ledger-{}-{}.jsonl",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let _ = fs::remove_file(&path);
+        let hour = 3_600_000u64;
+        let now = 2_000_000_000_000u64;
+
+        let mut missing = serde_json::to_value(make_dated_event(now - hour, "ghost", "p")).unwrap();
+        missing.as_object_mut().unwrap().remove("op_sig");
+        let mut lines: Vec<String> = vec![
+            serde_json::to_string(&make_dated_event(now - 30 * 24 * hour, "codex", "old")).unwrap(),
+            serde_json::to_string(&make_dated_event(now - 3 * 24 * hour, "esc\"aped", "old")).unwrap(),
+            "{\"v\":1,\"broken_torn_write\":".to_string(),
+            String::new(),
+            missing.to_string(),
+        ];
+        for i in 0..5u64 {
+            let mut ev = make_dated_event(now - (i + 1) * hour, "claude-code", "alpha");
+            ev.failed = u32::from(i % 2 == 0);
+            lines.push(serde_json::to_string(&ev).unwrap());
+        }
+        lines.push(format!(
+            "  {}  \r",
+            serde_json::to_string(&make_dated_event(now - 2 * 24 * hour, "antigravity", "beta")).unwrap()
+        ));
+        fs::write(&path, lines.join("\n")).unwrap();
+
+        let agents = || {
+            vec![
+                AgentStatus {
+                    id: "codex",
+                    name: "Codex CLI",
+                    detected: true,
+                    configured: true,
+                    default_preset: Some("chatgpt"),
+                },
+                AgentStatus {
+                    id: "cursor",
+                    name: "Cursor",
+                    detected: true,
+                    configured: true,
+                    default_preset: None,
+                },
+            ]
+        };
+        let full_events = read_events_from_path(&path);
+        assert_eq!(full_events.len(), 8);
+
+        let windowed = read_events_from_path_window(&path, now - 24 * hour);
+        assert_eq!(windowed.total_events, 8);
+        assert_eq!(windowed.events.len(), 5, "only in-window events are materialized");
+        assert!(windowed.all_clients.contains("codex"));
+        assert!(windowed.all_clients.contains("esc\"aped"));
+        assert!(!windowed.all_clients.contains("ghost"), "rejected lines must not attribute clients");
+
+        let from = NaiveDate::parse("2033-05-16").unwrap();
+        let ranges = [
+            DateRange::default(),
+            DateRange::new(Some(from), None).unwrap(),
+            DateRange::new(None, Some(from)).unwrap(),
+        ];
+        for window in [TimeWindow::H24, TimeWindow::D7, TimeWindow::All] {
+            for range in ranges {
+                for alerts_since in [0, now - 2 * hour] {
+                    let full = aggregate_with_date_range(
+                        &full_events,
+                        window,
+                        range,
+                        None,
+                        None,
+                        agents(),
+                        now,
+                        alerts_since,
+                    );
+                    let win = aggregate_ledger_windowed(
+                        &path,
+                        window,
+                        range,
+                        None,
+                        None,
+                        agents(),
+                        now,
+                        alerts_since,
+                    );
+                    assert_eq!(
+                        serde_json::to_value(&full).unwrap(),
+                        serde_json::to_value(&win).unwrap(),
+                        "window={window:?} range={range:?} alerts_since={alerts_since}"
+                    );
+                }
+            }
+        }
+
+        let snap = aggregate_ledger_windowed(
+            &path,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            agents(),
+            now,
+            0,
+        );
+        assert_eq!(snap.total_ledger_events, 8);
+        let idle: Vec<Option<String>> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "configured_idle")
+            .map(|a| a.client.clone())
+            .collect();
+        assert_eq!(idle, vec![Some("cursor".to_string())]);
+
+        let missing_path = path.with_extension("missing.jsonl");
+        let _ = fs::remove_file(&missing_path);
+        let empty = read_events_from_path_window(&missing_path, 0);
+        assert_eq!(empty.total_events, 0);
+        assert!(empty.events.is_empty());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(ledger_lock_path(&path));
+    }
+
+    #[test]
+    fn recent_list_is_newest_first_and_capped_at_fifty() {
+        let now = 2_000_000_000_000u64;
+        let events: Vec<MetricEvent> = (0..80u64)
+            .map(|i| make_dated_event(now - 1_000 * ((i * 37) % 80 + 1), "codex", "p"))
+            .collect();
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        assert_eq!(snap.recent.len(), 50);
+        assert!(snap.recent.windows(2).all(|w| w[0].ts >= w[1].ts));
+        assert_eq!(snap.recent[0].ts, now - 1_000);
     }
 }

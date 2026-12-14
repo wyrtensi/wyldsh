@@ -1127,6 +1127,7 @@ fn matches_runtime_env_rule(vars: &[(String, String)], rule: RuntimeEnvRule) -> 
     }
 }
 
+#[cfg(test)]
 pub fn resolve_mcp_client_with_env(
     raw: &str,
     envs: impl IntoIterator<Item = (String, String)>,

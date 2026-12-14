@@ -374,7 +374,11 @@ fn decode_utf16_bom_body(body: &[u8], enc: &'static Encoding) -> Option<String> 
         src = &src[read..];
         match res {
             encoding_rs::DecoderResult::InputEmpty => break,
-            encoding_rs::DecoderResult::OutputFull => continue,
+            encoding_rs::DecoderResult::OutputFull => {
+                if read == 0 {
+                    return None;
+                }
+            }
             encoding_rs::DecoderResult::Malformed(_, _) => return None,
         }
     }
@@ -2460,5 +2464,32 @@ mod tests {
         assert_eq!(dec_cjk.text, "漢字");
         assert_eq!(dec_cjk.invalid_sequences, 0);
         assert_eq!(enc_cjk, SourceEncoding::Utf16Le { bom: true });
+
+        // BOM-only UTF-16BE file (empty body).
+        let (dec_empty_be, enc_empty_be) = decode_bytes_with_system_fallback_and_encoding(
+            &[0xFE, 0xFF],
+            FallbackPreference::Unset,
+            None,
+        );
+        assert_eq!(dec_empty_be.text, "");
+        assert_eq!(dec_empty_be.invalid_sequences, 0);
+        assert_eq!(enc_empty_be, SourceEncoding::Utf16Be { bom: true });
+
+        // UTF-16BE "漢字" (6F 22 5B 57).
+        let cjk_be = [0xFE, 0xFF, 0x6F, 0x22, 0x5B, 0x57];
+        let (dec_cjk_be, enc_cjk_be) = decode_bytes_with_system_fallback_and_encoding(
+            &cjk_be,
+            FallbackPreference::Unset,
+            None,
+        );
+        assert_eq!(dec_cjk_be.text, "漢字");
+        assert_eq!(dec_cjk_be.invalid_sequences, 0);
+        assert_eq!(enc_cjk_be, SourceEncoding::Utf16Be { bom: true });
+
+        // A BOM followed by a decoded U+0000 (binary payload) still does not decode as UTF-16.
+        let bin = [0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00];
+        let (_, enc_bin) =
+            decode_bytes_with_system_fallback_and_encoding(&bin, FallbackPreference::Unset, None);
+        assert_eq!(enc_bin, SourceEncoding::Utf8);
     }
 }

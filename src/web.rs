@@ -39,7 +39,23 @@ const WEB_CACHE_GC_TTL_SECS: u64 = 24 * 3600;
 const WEB_CACHE_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const WEB_CACHE_GC_SCAN_CAP: usize = 4096;
 
-static WEB_CACHE_LAST_GC_SECS: AtomicU64 = AtomicU64::new(0);
+/// Min seconds between cache-dir GC scans (in-process gate and cross-process
+/// `.gc-stamp` gate).
+const WEB_CACHE_GC_INTERVAL_SECS: u64 = 300;
+/// Burst cap: every Nth cache write in this process scans regardless of the
+/// time gates, so a write burst cannot grow the dir unboundedly for 5 minutes.
+const WEB_CACHE_GC_BURST_WRITES: u64 = 32;
+const WEB_CACHE_GC_STAMP: &str = ".gc-stamp";
+
+/// Per-cache-dir GC gate state. Keyed by directory so separate cache dirs
+/// (and parallel tests using temp dirs) never share write counts or scan times.
+#[derive(Default)]
+struct GcGate {
+    writes: u64,
+    last_scan_secs: u64,
+}
+
+static WEB_CACHE_GC_GATES: OnceLock<Mutex<HashMap<PathBuf, GcGate>>> = OnceLock::new();
 
 #[derive(Clone)]
 struct MemCacheEntry {
@@ -1194,36 +1210,68 @@ fn refresh_cache_meta_only(
     body_path
 }
 
-fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
-    // Fast in-process gate: at most one stamp check per 300s per process.
-    let last = WEB_CACHE_LAST_GC_SECS.load(Ordering::Relaxed);
-    if last != 0 && now_secs.saturating_sub(last) < 300 {
-        return;
-    }
-    // Cross-process gate: a stamp file in the cache dir records the last
-    // scan across processes, so one-shot CLI invocations do not rescan the
-    // whole cache dir on their first write. One stat per write (after the
-    // in-process gate expires); stamp races only delay eviction.
-    let stamp_path = cache_dir.join(".gc-stamp");
-    let stamp_secs = fs::symlink_metadata(&stamp_path)
+/// True when `stamp_secs` was recorded less than the GC interval ago.
+/// A stamp dated in the future (clock skew, a copied cache dir, a bogus or
+/// hostile value) is treated as stale, so it can never suppress GC forever.
+fn gc_stamp_is_recent(stamp_secs: u64, now_secs: u64) -> bool {
+    stamp_secs != 0 && stamp_secs <= now_secs && now_secs - stamp_secs < WEB_CACHE_GC_INTERVAL_SECS
+}
+
+/// Cross-process stamp: the decimal unix-seconds time of the last scan.
+fn read_gc_stamp_secs(cache_dir: &Path) -> u64 {
+    fs::read_to_string(cache_dir.join(WEB_CACHE_GC_STAMP))
         .ok()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    if stamp_secs != 0 && now_secs.saturating_sub(stamp_secs) < 300 {
-        WEB_CACHE_LAST_GC_SECS.store(stamp_secs, Ordering::Relaxed);
-        return;
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Decides whether this cache write should scan `cache_dir`:
+/// 1. Burst cap: every `WEB_CACHE_GC_BURST_WRITES`th write in this process
+///    scans unconditionally.
+/// 2. Otherwise an in-process gate (per dir) and the cross-process
+///    `.gc-stamp` gate each allow at most one scan per interval, so one-shot
+///    CLI runs do not rescan the whole dir on their first write.
+fn gc_gate_allows_scan(cache_dir: &Path, now_secs: u64) -> bool {
+    let gates = WEB_CACHE_GC_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = gates.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if map.len() >= 64 && !map.contains_key(cache_dir) {
+        map.clear();
     }
-    WEB_CACHE_LAST_GC_SECS.store(now_secs, Ordering::Relaxed);
-    let _ = fs::write(&stamp_path, now_secs.to_string());
-    gc_web_cache_with_limits(
-        cache_dir,
-        now_secs,
-        WEB_CACHE_GC_TTL_SECS,
-        WEB_CACHE_MAX_TOTAL_BYTES,
-        skip_key,
+    let gate = map.entry(cache_dir.to_path_buf()).or_default();
+    let seq = gate.writes;
+    gate.writes = gate.writes.wrapping_add(1);
+    let burst = seq > 0 && seq.is_multiple_of(WEB_CACHE_GC_BURST_WRITES);
+    if !burst {
+        if gc_stamp_is_recent(gate.last_scan_secs, now_secs) {
+            return false;
+        }
+        let stamp = read_gc_stamp_secs(cache_dir);
+        if gc_stamp_is_recent(stamp, now_secs) {
+            gate.last_scan_secs = stamp;
+            return false;
+        }
+    }
+    gate.last_scan_secs = now_secs;
+    drop(map);
+    let _ = atomic_fs::write_atomic_safe(
+        &cache_dir.join(WEB_CACHE_GC_STAMP),
+        now_secs.to_string().as_bytes(),
+        None,
+        false,
     );
+    true
+}
+
+fn maybe_gc_web_cache(cache_dir: &Path, now_secs: u64, skip_key: Option<&str>) {
+    if gc_gate_allows_scan(cache_dir, now_secs) {
+        gc_web_cache_with_limits(
+            cache_dir,
+            now_secs,
+            WEB_CACHE_GC_TTL_SECS,
+            WEB_CACHE_MAX_TOTAL_BYTES,
+            skip_key,
+        );
+    }
 }
 
 fn is_cache_key_stem(stem: &str) -> bool {
@@ -1275,13 +1323,15 @@ fn gc_web_cache_with_limits(
             continue;
         }
         if let Some((base, _rest)) = name.split_once(".tmp.") {
-            let tmp_key = base
-                .strip_suffix(".txt")
-                .or_else(|| base.strip_suffix(".meta.json"))
-                .or_else(|| base.strip_suffix(".cache"));
-            if tmp_key.is_some_and(is_cache_key_stem)
-                && now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600)
-            {
+            let ours = base == WEB_CACHE_GC_STAMP
+                || base
+                    .strip_suffix(".display.txt")
+                    .or_else(|| base.strip_suffix(".struct.json"))
+                    .or_else(|| base.strip_suffix(".txt"))
+                    .or_else(|| base.strip_suffix(".meta.json"))
+                    .or_else(|| base.strip_suffix(".cache"))
+                    .is_some_and(is_cache_key_stem);
+            if ours && now_secs.saturating_sub(mtime_secs) > ttl_secs.min(3600) {
                 let _ = fs::remove_file(&path);
             }
             continue;
@@ -2868,30 +2918,47 @@ impl ElementHandler for SkipHiddenAndChromeHandler {
     }
 }
 
+enum DomWalk {
+    Continue,
+    Stop,
+}
+
+/// Iterative pre-order (document-order) walk of `root`'s subtree, descending
+/// no deeper than `MAX_DOM_DEPTH` below it. The stack holds at most one
+/// pending sibling per level, so memory is O(depth) and no per-node children
+/// Vec is allocated. Never recursive: hostile nesting cannot overflow the stack.
+fn walk_dom_preorder<'a>(root: &Node<'a>, mut visit: impl FnMut(&Node<'a>, usize) -> DomWalk) {
+    // (node, depth, follow next_sibling): the root's own siblings are not part
+    // of its subtree.
+    let mut stack: Vec<(Node<'a>, usize, bool)> = vec![(root.clone(), 0, false)];
+    while let Some((node, depth, follow_sibling)) = stack.pop() {
+        if follow_sibling {
+            if let Some(next) = node.next_sibling() {
+                stack.push((next, depth, true));
+            }
+        }
+        if let DomWalk::Stop = visit(&node, depth) {
+            return;
+        }
+        if depth < MAX_DOM_DEPTH {
+            if let Some(child) = node.first_child() {
+                stack.push((child, depth + 1, true));
+            }
+        }
+    }
+}
+
 fn node_text_preview(node: &Node<'_>) -> String {
     let mut out = String::new();
-    let mut stack: Vec<(Node<'_>, usize)> = vec![(node.clone(), 0)];
-    while let Some((cur, depth)) = stack.pop() {
+    walk_dom_preorder(node, |cur, _| {
         if out.len() > 512 {
-            break;
+            return DomWalk::Stop;
         }
         if let Some(t) = cur.text() {
             out.push_str(&t);
-            continue;
         }
-        if depth >= MAX_DOM_DEPTH {
-            continue;
-        }
-        let mut children = Vec::new();
-        let mut child = cur.first_child();
-        while let Some(c) = child {
-            children.push(c.clone());
-            child = c.next_sibling();
-        }
-        for c in children.into_iter().rev() {
-            stack.push((c, depth + 1));
-        }
-    }
+        DomWalk::Continue
+    });
     out
 }
 
@@ -2968,39 +3035,30 @@ struct DomScan<'a> {
     exceeds_max_depth: bool,
 }
 
-/// Early-exit substantiality probe for `<article>` nodes: true when the
-/// first 512-ish bytes of descendant text (same cap and depth bound as
-/// `node_text_preview`) trim to at least 40 chars. Trimmed length is
-/// monotonic as text accretes in document order, so stopping at 40 decides
-/// the same boolean without walking the whole subtree or allocating a
-/// children Vec per node.
+/// Same boolean as `node_text_preview(node).trim().len() >= 40`, but stops
+/// as soon as it is decided: the trimmed length of a growing prefix never
+/// shrinks, so reaching 40 early fixes the answer.
 fn article_is_substantial(node: &Node<'_>) -> bool {
-    fn walk(node: &Node<'_>, depth: usize, out: &mut String) -> bool {
-        if out.len() > 512 {
-            return out.trim().len() >= 40;
-        }
-        if let Some(t) = node.text() {
-            out.push_str(&t);
-            return out.trim().len() >= 40;
-        }
-        if depth >= MAX_DOM_DEPTH {
-            return out.trim().len() >= 40;
-        }
-        let mut child = node.first_child();
-        while let Some(c) = child {
-            if walk(&c, depth + 1, out) {
-                return true;
-            }
-            child = c.next_sibling();
-        }
-        out.trim().len() >= 40
-    }
     let mut out = String::new();
-    walk(node, 0, &mut out)
+    let mut substantial = false;
+    walk_dom_preorder(node, |cur, _| {
+        if out.len() > 512 {
+            return DomWalk::Stop;
+        }
+        if let Some(t) = cur.text() {
+            out.push_str(&t);
+            if out.trim().len() >= 40 {
+                substantial = true;
+                return DomWalk::Stop;
+            }
+        }
+        DomWalk::Continue
+    });
+    substantial
 }
 
-fn empty_dom_scan<'a>() -> DomScan<'a> {
-    DomScan {
+fn scan_dom<'a>(root: &Node<'a>) -> DomScan<'a> {
+    let mut acc = DomScan {
         title: String::new(),
         meta_desc: String::new(),
         json_ld_article: None,
@@ -3014,18 +3072,15 @@ fn empty_dom_scan<'a>() -> DomScan<'a> {
         has_spa_root_id: false,
         script_count: 0,
         exceeds_max_depth: false,
-    }
-}
-
-fn scan_dom<'a>(root: &Node<'a>, acc: &mut DomScan<'a>) {
-    scan_dom_node(root.clone(), 0, acc);
-}
-
-fn scan_dom_node<'a>(node: Node<'a>, depth: usize, acc: &mut DomScan<'a>) {
+    };
+    walk_dom_preorder(root, |node, depth| {
+        if depth >= MAX_DOM_DEPTH && node.first_child().is_some() {
+            acc.exceeds_max_depth = true;
+        }
         if let Some(tag) = node.tag_name() {
             match tag {
                 "title" if acc.title.is_empty() => {
-                    acc.title = collapse_whitespace_single_line(&node_text_preview(&node));
+                    acc.title = collapse_whitespace_single_line(&node_text_preview(node));
                 }
                 "meta" => {
                     let name = node
@@ -3076,7 +3131,7 @@ fn scan_dom_node<'a>(node: Node<'a>, depth: usize, acc: &mut DomScan<'a>) {
                 }
                 "main" if acc.main_tag.is_none() => acc.main_tag = Some(node.clone()),
                 "body" if acc.body_tag.is_none() => acc.body_tag = Some(node.clone()),
-                "article" if article_is_substantial(&node) => {
+                "article" if article_is_substantial(node) => {
                     acc.substantial_articles += 1;
                     if acc.first_article.is_none() {
                         acc.first_article = Some(node.clone());
@@ -3106,22 +3161,9 @@ fn scan_dom_node<'a>(node: Node<'a>, depth: usize, acc: &mut DomScan<'a>) {
                 }
             }
         }
-
-        if depth >= MAX_DOM_DEPTH {
-            // Depth tracking fused into the scan: a child here would sit at
-            // depth MAX_DOM_DEPTH+1, which is exactly the old separate
-            // tree walk's exceeds condition.
-            if node.first_child().is_some() {
-                acc.exceeds_max_depth = true;
-            }
-            return;
-        }
-        let mut child = node.first_child();
-        while let Some(c) = child {
-            let next = c.next_sibling();
-            scan_dom_node(c, depth + 1, acc);
-            child = next;
-        }
+        DomWalk::Continue
+    });
+    acc
 }
 
 fn is_void_html_tag(tag: &str) -> bool {
@@ -3344,14 +3386,27 @@ fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
     let parsed_raw = converter
         .html_to_tree(html)
         .map_err(|e| format!("html parse error: {e}"))?;
-    // Single fused walk: the scan records whether the tree exceeds the
-    // depth bound, replacing the old separate tree_exceeds walk. Only when
-    // it does do we serialize a depth-bounded copy, reparse, and rescan.
-    let mut scan = empty_dom_scan();
-    scan_dom(&parsed_raw.root(), &mut scan);
+    // One fused iterative walk scans the tree and detects over-deep nesting;
+    // only an over-deep tree is serialized depth-bounded, reparsed, and rescanned.
+    let scan = scan_dom(&parsed_raw.root());
+    if !scan.exceeds_max_depth {
+        return Ok(distill_from_scan(converter, &parsed_raw, scan));
+    }
+    drop(scan);
+    let bounded_html = serialize_depth_bounded_html(&parsed_raw.root(), MAX_DOM_DEPTH);
+    drop(parsed_raw);
+    let parsed = converter
+        .html_to_tree(&bounded_html)
+        .map_err(|e| format!("html parse error: {e}"))?;
+    let scan = scan_dom(&parsed.root());
+    Ok(distill_from_scan(converter, &parsed, scan))
+}
 
-    let finish = |parsed: &_, scan: DomScan<'_>| -> Result<DistilledHtml, String> {
-
+fn distill_from_scan(
+    converter: &HtmlToMarkdown,
+    parsed: &htmd::node::Tree,
+    scan: DomScan<'_>,
+) -> DistilledHtml {
     let mut md = String::new();
     if let Some(ref main_node) = scan.main_tag {
         md = converter.convert(main_node).unwrap_or_default();
@@ -3418,27 +3473,13 @@ fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
             }
         }
     }
-    Ok(DistilledHtml {
+    DistilledHtml {
         md: compact,
         title: scan.title,
         meta_desc: scan.meta_desc,
         used_json_ld,
         has_spa_markers,
-    })
-    };
-
-    if scan.exceeds_max_depth {
-        let bounded_html = serialize_depth_bounded_html(&parsed_raw.root(), MAX_DOM_DEPTH);
-        drop(scan);
-        drop(parsed_raw);
-        let parsed = converter
-            .html_to_tree(&bounded_html)
-            .map_err(|e| format!("html parse error: {e}"))?;
-        let mut scan = empty_dom_scan();
-        scan_dom(&parsed.root(), &mut scan);
-        return finish(&parsed, scan);
     }
-    finish(&parsed_raw, scan)
 }
 
 #[cfg(test)]
@@ -5229,9 +5270,9 @@ mod tests {
         fs::write(&orphan, b"orphan-without-meta").unwrap();
         let now = now_unix_secs();
 
-        // Fresh stamp (mtime ~= now): the scan is gated at now+120 even
+        // Fresh stamp (recorded at `now`): the scan is gated at now+120 even
         // though the orphan would be collectable (age > 60s, no meta).
-        fs::write(dir.join(".gc-stamp"), b"1").unwrap();
+        fs::write(dir.join(".gc-stamp"), now.to_string()).unwrap();
         maybe_gc_web_cache(&dir, now + 120, None);
         assert!(orphan.exists(), "fresh stamp must gate the scan");
 
@@ -6137,5 +6178,80 @@ mod tests {
         let md = conv.convert(html).unwrap();
         assert!(md.contains("Real Title") && md.contains("Useful docs text"), "{md}");
         assert!(!md.contains("SIDEBAR_NOISE"), "docs sidebar should be pruned: {md}");
+    }
+
+    #[test]
+    fn gc_gate_stamp_future_stamp_burst_cap_and_per_dir_isolation() {
+        let base = std::env::temp_dir().join(format!("wyldsh_gc_gate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (d1, d2, d3) = (base.join("a"), base.join("b"), base.join("c"));
+        for d in [&d1, &d2, &d3] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let now = 1_900_000_000u64;
+
+        fs::write(d1.join(WEB_CACHE_GC_STAMP), now.to_string()).unwrap();
+        assert!(!gc_gate_allows_scan(&d1, now + 120));
+        assert!(gc_gate_allows_scan(&d1, now + 301));
+        assert_eq!(read_gc_stamp_secs(&d1), now + 301);
+        assert!(!gc_gate_allows_scan(&d1, now + 302), "in-process gate");
+
+        fs::write(d2.join(WEB_CACHE_GC_STAMP), (now + 10_000).to_string()).unwrap();
+        assert!(gc_gate_allows_scan(&d2, now));
+        assert_eq!(read_gc_stamp_secs(&d2), now);
+        assert!(!gc_stamp_is_recent(now + 1, now));
+        assert!(gc_stamp_is_recent(now - 1, now));
+
+        assert!(gc_gate_allows_scan(&d3, now), "first write with no stamp scans");
+        for i in 1..WEB_CACHE_GC_BURST_WRITES {
+            assert!(!gc_gate_allows_scan(&d3, now), "write {i} gated");
+        }
+        assert!(gc_gate_allows_scan(&d3, now), "burst-cap write scans");
+
+        let real_now = now_unix_secs();
+        let orphan = d1.join(format!("{:032x}.display.txt", 0xabc123u64));
+        fs::write(&orphan, b"orphan sidecar").unwrap();
+        fs::write(d1.join(WEB_CACHE_GC_STAMP), "1").unwrap();
+        maybe_gc_web_cache(&d1, real_now + 120, None);
+        assert!(!orphan.exists(), "stale stamp must allow the orphan sweep");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dom_walk_is_document_order_and_fuses_depth_and_article_checks() {
+        let converter = html_to_markdown_converter();
+        let tree = converter
+            .html_to_tree("<html><body><div id=a><p>x</p><span>y</span></div><article>short</article><article>This article body is comfortably longer than forty characters.</article></body></html>")
+            .unwrap();
+        let mut tags = Vec::new();
+        walk_dom_preorder(&tree.root(), |n, _| {
+            if let Some(t) = n.tag_name() {
+                tags.push(t.to_string());
+            }
+            DomWalk::Continue
+        });
+        let pos = |t: &str| tags.iter().position(|x| x == t).unwrap();
+        assert!(pos("div") < pos("p") && pos("p") < pos("span") && pos("span") < pos("article"));
+
+        let scan = scan_dom(&tree.root());
+        assert!(!scan.exceeds_max_depth);
+        assert_eq!(scan.substantial_articles, 1);
+        let mut checked = 0;
+        walk_dom_preorder(&tree.root(), |n, _| {
+            if n.tag_name() == Some("article") {
+                assert_eq!(article_is_substantial(n), node_text_preview(n).trim().len() >= 40);
+                checked += 1;
+            }
+            DomWalk::Continue
+        });
+        assert_eq!(checked, 2);
+
+        let deep = format!(
+            "<html><body>{}x{}</body></html>",
+            "<div>".repeat(MAX_DOM_DEPTH + 10),
+            "</div>".repeat(MAX_DOM_DEPTH + 10)
+        );
+        let deep_tree = converter.html_to_tree(&deep).unwrap();
+        assert!(scan_dom(&deep_tree.root()).exceeds_max_depth);
     }
 }

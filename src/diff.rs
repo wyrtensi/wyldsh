@@ -1,8 +1,5 @@
 /// Linear-space Myers diff algorithm for arbitrary-size files without O(M*N) DP memory blowup.
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-};
+use std::{borrow::Cow, collections::HashMap};
 
 const MAX_MYERS_D: usize = 16_380; // 2 * 16_380 + 5 = 32_765 isizes (~256 KiB per buffer)
 
@@ -95,42 +92,46 @@ pub fn compute_diff_ops_with_mode(
 
     let mid_a = &na[prefix..na.len() - suffix];
     let mid_b = &nb[prefix..nb.len() - suffix];
-    if !mid_a.is_empty() || !mid_b.is_empty() {
-        // Disjoint middles have an empty LCS; emit delete-all + insert-all directly in O(N).
-        let disjoint_mid = mid_a.len().saturating_mul(mid_b.len()) > 4096 && {
-            let a_ids: HashSet<u32> = mid_a.iter().copied().collect();
-            mid_b.iter().all(|id| !a_ids.contains(id))
-        };
-        if disjoint_mid {
-            for i in 0..mid_a.len() {
-                ops.push(DiffOp::Delete(prefix + i));
-            }
-            for j in 0..mid_b.len() {
-                ops.push(DiffOp::Insert(prefix + j));
-            }
-        } else {
-            let top_max_d = (mid_a.len() + mid_b.len()).div_ceil(2).min(MAX_MYERS_D);
-            let needs_myers = !mid_a.is_empty()
-                && !mid_b.is_empty()
-                && mid_a.len().saturating_mul(mid_b.len()) > 4096
-                && mid_a.len().abs_diff(mid_b.len()) <= 2 * top_max_d;
-            let (mut vf, mut vb) = if needs_myers {
-                let vec_len = 2 * top_max_d + 5;
-                (vec![-1isize; vec_len], vec![-1isize; vec_len])
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            myers_hirschberg(
-                mid_a,
-                mid_b,
-                prefix,
-                prefix,
-                &mut vf,
-                &mut vb,
-                top_max_d,
-                &mut ops,
-            );
+    // Disjoint middles have an empty LCS, so the only valid edit script is
+    // delete-all + insert-all (the same shape Myers falls back to). Emit it
+    // directly instead of spending quadratic time proving maximal distance.
+    // Interned ids are dense (`0..ids.len()`), so one bitmap pass is O(N).
+    let disjoint_mid = mid_a.len().saturating_mul(mid_b.len()) > 4096 && {
+        let mut in_a = vec![false; ids.len()];
+        for &id in mid_a {
+            in_a[id as usize] = true;
         }
+        mid_b.iter().all(|&id| !in_a[id as usize])
+    };
+    if disjoint_mid {
+        for i in 0..mid_a.len() {
+            ops.push(DiffOp::Delete(prefix + i));
+        }
+        for j in 0..mid_b.len() {
+            ops.push(DiffOp::Insert(prefix + j));
+        }
+    } else if !mid_a.is_empty() || !mid_b.is_empty() {
+        let top_max_d = (mid_a.len() + mid_b.len()).div_ceil(2).min(MAX_MYERS_D);
+        let needs_myers = !mid_a.is_empty()
+            && !mid_b.is_empty()
+            && mid_a.len().saturating_mul(mid_b.len()) > 4096
+            && mid_a.len().abs_diff(mid_b.len()) <= 2 * top_max_d;
+        let (mut vf, mut vb) = if needs_myers {
+            let vec_len = 2 * top_max_d + 5;
+            (vec![-1isize; vec_len], vec![-1isize; vec_len])
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        myers_hirschberg(
+            mid_a,
+            mid_b,
+            prefix,
+            prefix,
+            &mut vf,
+            &mut vb,
+            top_max_d,
+            &mut ops,
+        );
     }
 
     for k in 0..suffix {
@@ -460,6 +461,22 @@ mod tests {
         assert_eq!(ai, a.len(), "did not consume all of a");
         assert_eq!(bi, b.len(), "did not consume all of b");
         out
+    }
+
+    #[test]
+    fn disjoint_middle_keeps_shared_prefix_and_suffix() {
+        let mut a: Vec<String> = vec!["head".to_string()];
+        a.extend((0..100).map(|i| format!("a{i}")));
+        a.push("tail".to_string());
+        let mut b: Vec<String> = vec!["head".to_string()];
+        b.extend((0..80).map(|i| format!("b{i}")));
+        b.push("tail".to_string());
+        let ops = compute_diff_ops(&a, &b, false, false);
+        assert_eq!(apply_ops(&a, &b, &ops), b);
+        assert_eq!(ops.first(), Some(&DiffOp::Equal(0, 0)));
+        assert_eq!(ops.last(), Some(&DiffOp::Equal(101, 81)));
+        assert_eq!(ops.iter().filter(|o| matches!(o, DiffOp::Delete(_))).count(), 100);
+        assert_eq!(ops.iter().filter(|o| matches!(o, DiffOp::Insert(_))).count(), 80);
     }
 
     #[test]

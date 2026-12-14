@@ -5812,4 +5812,185 @@ mod tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn v150_security_heredoc_dev_null_gnu_and_jq_regressions() {
+        let base = std::env::temp_dir().join(format!("wyldsh_v150_integ_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        let outside = base.join("outside");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "TOP_SECRET_150\n").unwrap();
+        fs::write(root.join("sample.txt"), "alpha\nbeta\n").unwrap();
+        fs::write(root.join("data.json"), "{\"id\":7,\"name\":\"wyldsh\"}\n").unwrap();
+        let root_s = root.to_string_lossy().to_string();
+        let out_fwd = outside.to_string_lossy().replace('\\', "/");
+
+        // 1. #99 #1: --root blocks command substitution inside ${...}
+        let r = run_command_with_root(
+            &format!("echo ${{UNSET:-$(cat < \"{out_fwd}/secret.txt\")}}"),
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stdout={:?} stderr={:?}", r.stdout, r.stderr);
+        assert!(!r.stdout.contains("TOP_SECRET_150"), "leaked: {}", r.stdout);
+
+        // 2. #99 #2 + tightened static_prefix: unquoted $VAR globbing blocked for outside, /*, C:/*
+        for pat in [format!("{out_fwd}/*"), "/*".to_string(), "C:/*".to_string()] {
+            let cmd = format!("P='{pat}'; echo $P");
+            let r = run_command_with_root(&cmd, Some(&root_s), Some(5_000), Some(&root))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "pat={pat} stdout={:?} stderr={:?}", r.stdout, r.stderr);
+            assert!(!r.stdout.contains("secret.txt"), "pat={pat} leaked: {}", r.stdout);
+        }
+
+        // 3. #99 #4: output redirects reject ADS, DOS device CON, and trailing dot
+        for bad in ["echo x > file.txt:ads", "echo x > CON", "echo x > \"trailing.\""] {
+            let r = run_command(bad, Some(&root_s), Some(5_000)).await.unwrap();
+            assert_ne!(r.exit_code, 0, "bad redirect `{bad}` unexpectedly succeeded");
+        }
+
+        // 4. #99 #23 & #25: arithmetic short-circuit & 3-arg test precedence
+        let r_arith = run_command(
+            "echo $(( 0 ? 1/0 : 42 )) $(( 0 && 1/0 )) $(( 1 || 1/0 ))",
+            Some(&root_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_arith.exit_code, 0, "stderr={}", r_arith.stderr);
+        assert_eq!(r_arith.stdout.trim(), "42 0 1");
+
+        let r_test = run_command("test \"!\" = \"!\" && echo YES", Some(&root_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
+        assert_eq!(r_test.stdout.trim(), "YES");
+
+        // 5. #94: heredocs emit clear error without false ${...} expansion; << in arith/quotes & <<< unaffected
+        let err_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err_hd.contains("heredocs (<<) are not supported"),
+            "err={err_hd}"
+        );
+        let r_sh = run_command("echo $((1 << 2)) '<<'", Some(&root_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_sh.exit_code, 0, "stderr={}", r_sh.stderr);
+        assert_eq!(r_sh.stdout.trim(), "4 <<");
+
+        // 6. #136: /dev/null works under --root as redirect and across all file builtins
+        let r_redir = run_command_with_root(
+            "echo hi > /dev/null && cat < /dev/null",
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_redir.exit_code, 0, "stderr={}", r_redir.stderr);
+        for cmd in [
+            "sort /dev/null",
+            "sed 's/a/b/' /dev/null",
+            "cut -c1 /dev/null",
+            "awk '{print}' /dev/null",
+            "jq . /dev/null",
+            "diff /dev/null sample.txt",
+        ] {
+            let r = run_command_with_root(cmd, Some(&root_s), Some(5_000), Some(&root))
+                .await
+                .unwrap();
+            let ok = if cmd.starts_with("diff ") {
+                r.exit_code == 1 && r.stdout.contains("--- /dev/null")
+            } else {
+                r.exit_code == 0
+            };
+            assert!(ok, "cmd=`{cmd}` code={} out={:?} err={:?}", r.exit_code, r.stdout, r.stderr);
+        }
+        // #134 + #136: grep -c emits zero counts including /dev/null
+        let r_gc = run_command_with_root(
+            "grep -c nomatch sample.txt /dev/null",
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_gc.exit_code, 1, "stderr={}", r_gc.stderr);
+        assert!(r_gc.stderr.is_empty(), "stderr={}", r_gc.stderr);
+        assert!(r_gc.stdout.contains("sample.txt:0"), "stdout={}", r_gc.stdout);
+        assert!(r_gc.stdout.contains("/dev/null:0"), "stdout={}", r_gc.stdout);
+
+        // 7. #135 + #104: jq interpolation + --arg works; unsupported filter falls back cleanly
+        let r_jq_ok = run_command(
+            r#"jq -r --arg tag v1 '"\($tag):\(.id):\(.name)"' data.json"#,
+            Some(&root_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_ok.exit_code, 0, "stderr={}", r_jq_ok.stderr);
+        assert_eq!(r_jq_ok.stdout.trim(), "v1:7:wyldsh");
+
+        let mock_bin = base.join("mock_jq_bin");
+        fs::create_dir_all(&mock_bin).unwrap();
+        fs::write(mock_bin.join("jq.cmd"), "@echo MOCK_JQ_FALLBACK\r\n").unwrap();
+        let mut env_with_mock = std::collections::HashMap::new();
+        env_with_mock.insert(
+            std::ffi::OsString::from("PATH"),
+            mock_bin.as_os_str().to_os_string(),
+        );
+        let r_jq_fb = exec::run_command_with_root_env_and_files_cancel_opts(
+            "jq 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&root_s),
+            Some(5_000),
+            None,
+            Some(&env_with_mock),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_fb.exit_code, 0, "out={:?} err={:?}", r_jq_fb.stdout, r_jq_fb.stderr);
+        assert!(r_jq_fb.stdout.contains("MOCK_JQ_FALLBACK"), "out={:?}", r_jq_fb.stdout);
+
+        // 8. #82 sibling: uniq same-file in-place refuses lossy non-UTF-8 without corrupting disk
+        let latin_path = root.join("latin.txt");
+        let raw_latin = b"caf\xe9\ncaf\xe9\n";
+        fs::write(&latin_path, raw_latin).unwrap();
+        let mut unset_env = std::collections::HashMap::new();
+        unset_env.insert(
+            std::ffi::OsString::from("WYLDSH_FALLBACK_ENCODING"),
+            std::ffi::OsString::from(""),
+        );
+        unset_env.insert(
+            std::ffi::OsString::from("FASTSH_FALLBACK_ENCODING"),
+            std::ffi::OsString::from(""),
+        );
+        let r_uniq = exec::run_command_with_root_env_and_files_cancel_opts(
+            "uniq latin.txt latin.txt",
+            Some(&root_s),
+            Some(5_000),
+            Some(&root),
+            Some(&unset_env),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_uniq.exit_code, 0, "uniq should refuse lossy in-place write");
+        assert_eq!(fs::read(&latin_path).unwrap(), raw_latin);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

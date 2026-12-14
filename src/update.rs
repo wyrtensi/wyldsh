@@ -144,6 +144,7 @@ fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
 
 /// Best-effort sweep of leftover `wyldsh.exe.old.<pid>` and `wyldsh.exe.tmp.<pid>` artifacts
 /// next to `exe_path` (locked files still held by an older running MCP server are skipped safely).
+/// Only all-digit PID suffixes belong to wyldsh; user backups such as `wyldsh.exe.old.backup` stay.
 pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     let Some(dir) = exe_path.parent() else {
         return;
@@ -158,7 +159,10 @@ pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with(&prefix_old) || name.starts_with(&prefix_tmp) {
+        let suffix = name
+            .strip_prefix(&prefix_old)
+            .or_else(|| name.strip_prefix(&prefix_tmp));
+        if suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -318,7 +322,11 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         .ok_or_else(|| format!("invalid current package version '{current_str}'"))?;
     let exe_path = std::env::current_exe()
         .map_err(|e| format!("failed to locate current wyldsh executable: {e}"))?;
-    cleanup_stale_exe_artifacts(&exe_path);
+    // `--check` and package-managed binaries never touch files next to the executable.
+    let updatable = check_updatable_exe_path(&exe_path);
+    if !check_only && updatable.is_ok() {
+        cleanup_stale_exe_artifacts(&exe_path);
+    }
 
     let asset_name = current_asset_name()?;
 
@@ -357,7 +365,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         ));
     }
 
-    check_updatable_exe_path(&exe_path)?;
+    updatable?;
 
     let sums_asset = release
         .assets
@@ -472,10 +480,14 @@ mod tests {
         let target = dir.join("wyldsh.exe");
         let tmp = dir.join("wyldsh.exe.tmp.999");
         let stale_old = dir.join("wyldsh.exe.old.123");
+        let keep_backup = dir.join("wyldsh.exe.old.backup");
+        let keep_binary = dir.join("wyldsh.exe.tmp.wyldsh.exe");
         let keep_other = dir.join("other.txt");
         fs::write(&target, b"old_bin").unwrap();
         fs::write(&tmp, b"new_bin").unwrap();
         fs::write(&stale_old, b"stale").unwrap();
+        fs::write(&keep_backup, b"backup").unwrap();
+        fs::write(&keep_binary, b"binary").unwrap();
         fs::write(&keep_other, b"keep").unwrap();
 
         replace_exe_atomic(&tmp, &target).unwrap();
@@ -484,6 +496,10 @@ mod tests {
 
         cleanup_stale_exe_artifacts(&target);
         assert!(!stale_old.exists(), "stale .old.* artifact must be swept");
+        assert!(
+            keep_backup.exists() && keep_binary.exists(),
+            "only PID suffixes belong to wyldsh"
+        );
         assert!(keep_other.exists(), "unrelated files must remain untouched");
 
         let _ = fs::remove_dir_all(&dir);

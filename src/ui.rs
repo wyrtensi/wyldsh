@@ -90,6 +90,17 @@ struct LedgerCache {
     len: u64,
     parsed_offset: u64,
     events: Arc<Vec<metrics::MetricEvent>>,
+    /// Identity of `events`' content: replaced with a fresh value from
+    /// `next_ledger_generation` whenever `events` is replaced or mutated.
+    /// Unlike an `Arc` pointer, a monotonic counter is never reused after a
+    /// free, so equal generations always mean identical events.
+    generation: u64,
+}
+
+static LEDGER_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_ledger_generation() -> u64 {
+    LEDGER_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 struct AgentStatusCache {
@@ -97,10 +108,11 @@ struct AgentStatusCache {
     agents: Vec<install::AgentStatus>,
 }
 
+/// Everything a `/api/snapshot` response depends on. `now_bucket` (10 s)
+/// bounds how stale the cached relative-time fields can get.
 #[derive(PartialEq)]
 struct SnapshotCacheKey {
-    events_ptr: usize,
-    events_len: usize,
+    events_generation: u64,
     ledger_len: u64,
     ledger_mtime: Option<SystemTime>,
     window: TimeWindow,
@@ -114,7 +126,7 @@ struct SnapshotCacheKey {
 
 struct SnapshotCacheEntry {
     key: SnapshotCacheKey,
-    json: Vec<u8>,
+    json: Arc<Vec<u8>>,
 }
 
 fn agents_status_hash(agents: &[install::AgentStatus]) -> u64 {
@@ -166,7 +178,31 @@ fn parse_ledger_lines(slice: &[u8], out: &mut Vec<metrics::MetricEvent>) {
     }
 }
 
+#[cfg(test)]
 fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metrics::MetricEvent>> {
+    read_events_cached_gen(path, cache).0
+}
+
+/// Cached incremental ledger read. Returns the events plus a generation that
+/// is equal across calls only when the returned events are identical
+/// (transient and uncached results always get a fresh generation).
+fn read_events_cached_gen(
+    path: &Path,
+    cache: &Mutex<LedgerCache>,
+) -> (Arc<Vec<metrics::MetricEvent>>, u64) {
+    fn reset_events(guard: &mut LedgerCache) {
+        if !guard.events.is_empty() {
+            guard.events = Arc::new(Vec::new());
+            guard.generation = next_ledger_generation();
+        }
+    }
+    fn current(guard: &LedgerCache) -> (Arc<Vec<metrics::MetricEvent>>, u64) {
+        (guard.events.clone(), guard.generation)
+    }
+    fn transient(events: Vec<metrics::MetricEvent>) -> (Arc<Vec<metrics::MetricEvent>>, u64) {
+        (Arc::new(events), next_ledger_generation())
+    }
+
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -175,25 +211,23 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
                 guard.mtime = None;
                 guard.len = 0;
                 guard.parsed_offset = 0;
-                if !guard.events.is_empty() {
-                    guard.events = Arc::new(Vec::new());
-                }
-                return guard.events.clone();
+                reset_events(&mut guard);
+                return current(&guard);
             }
-            return Arc::new(Vec::new());
+            return transient(Vec::new());
         }
-        Err(_) => return Arc::new(Vec::new()),
+        Err(_) => return transient(Vec::new()),
     };
 
     let mtime = meta.modified().ok();
     let len = meta.len();
 
     let Ok(mut guard) = cache.lock() else {
-        return Arc::new(metrics::read_events_from_path(path));
+        return transient(metrics::read_events_from_path(path));
     };
 
     if guard.initialized && guard.len == len && mtime.is_some() && guard.mtime == mtime {
-        return guard.events.clone();
+        return current(&guard);
     }
 
     if len == 0 {
@@ -201,10 +235,8 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
         guard.mtime = mtime;
         guard.len = 0;
         guard.parsed_offset = 0;
-        if !guard.events.is_empty() {
-            guard.events = Arc::new(Vec::new());
-        }
-        return guard.events.clone();
+        reset_events(&mut guard);
+        return current(&guard);
     }
 
     // Incremental tail read only when the file grew strictly past our committed offset;
@@ -213,54 +245,55 @@ fn read_events_cached(path: &Path, cache: &Mutex<LedgerCache>) -> Arc<Vec<metric
     let start_offset = if can_tail {
         guard.parsed_offset
     } else {
-        guard.events = Arc::new(Vec::new());
+        reset_events(&mut guard);
         guard.parsed_offset = 0;
         0
     };
 
     let Ok(mut file) = fs::File::open(path) else {
-        return guard.events.clone();
+        return current(&guard);
     };
     let mut actual_start = if can_tail { start_offset } else { 0 };
     if start_offset > 0 && file.seek(SeekFrom::Start(start_offset)).is_err() {
-        guard.events = Arc::new(Vec::new());
+        reset_events(&mut guard);
         guard.parsed_offset = 0;
         actual_start = 0;
         if file.seek(SeekFrom::Start(0)).is_err() {
-            return guard.events.clone();
+            return current(&guard);
         }
     }
 
     let mut tail_buf = Vec::new();
     if file.read_to_end(&mut tail_buf).is_err() {
-        return guard.events.clone();
+        return current(&guard);
     }
     if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
         let complete = &tail_buf[..=last_nl];
         let trailing = &tail_buf[last_nl + 1..];
         let events_mut = Arc::make_mut(&mut guard.events);
         parse_ledger_lines(complete, events_mut);
+        guard.generation = next_ledger_generation();
         guard.parsed_offset = actual_start + (last_nl + 1) as u64;
         guard.initialized = true;
         guard.mtime = mtime;
 
         if trailing.is_empty() {
             guard.len = len;
-            guard.events.clone()
+            current(&guard)
         } else {
             // Keep `guard.len` behind `len` until the trailing partial line ends with `\n`.
             guard.len = guard.parsed_offset;
-            let mut transient = (*guard.events).clone();
-            parse_ledger_lines(trailing, &mut transient);
-            Arc::new(transient)
+            let mut events = (*guard.events).clone();
+            parse_ledger_lines(trailing, &mut events);
+            transient(events)
         }
     } else {
         guard.initialized = true;
         guard.mtime = mtime;
         guard.len = guard.parsed_offset;
-        let mut transient = (*guard.events).clone();
-        parse_ledger_lines(&tail_buf, &mut transient);
-        Arc::new(transient)
+        let mut events = (*guard.events).clone();
+        parse_ledger_lines(&tail_buf, &mut events);
+        transient(events)
     }
 }
 
@@ -1097,7 +1130,8 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let window = TimeWindow::parse(params.get("window").map(String::as_str).unwrap_or("24h"));
             let client = params.get("client").map(String::as_str);
             let project = params.get("project").map(String::as_str);
-            let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
+            let (events, events_generation) =
+                read_events_cached_gen(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
             let now_ms = metrics::now_unix_ms();
@@ -1106,8 +1140,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 Err(_) => (0, None),
             };
             let key = SnapshotCacheKey {
-                events_ptr: Arc::as_ptr(&events) as usize,
-                events_len: events.len(),
+                events_generation,
                 ledger_len,
                 ledger_mtime,
                 window,
@@ -1118,13 +1151,12 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 agents_hash: agents_status_hash(&agents),
                 now_bucket: now_ms / 10_000,
             };
-            let cached_json = match state.snapshot_cache.lock() {
-                Ok(guard) => match guard.as_ref() {
-                    Some(entry) if entry.key == key => Some(entry.json.clone()),
-                    _ => None,
-                },
-                Err(_) => None,
-            };
+            let cached_json = state.snapshot_cache.lock().ok().and_then(|guard| {
+                guard
+                    .as_ref()
+                    .filter(|entry| entry.key == key)
+                    .map(|entry| Arc::clone(&entry.json))
+            });
             if let Some(json) = cached_json {
                 write_response(stream, 200, "OK", "application/json", &json);
                 return;
@@ -1141,10 +1173,11 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             );
             match serde_json::to_vec(&snap) {
                 Ok(json) => {
+                    let json = Arc::new(json);
                     if let Ok(mut guard) = state.snapshot_cache.lock() {
                         *guard = Some(SnapshotCacheEntry {
                             key,
-                            json: json.clone(),
+                            json: Arc::clone(&json),
                         });
                     }
                     write_response(stream, 200, "OK", "application/json", &json)
@@ -2073,5 +2106,63 @@ mod tests {
 
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn locale_pack_text_is_not_re_substituted_as_savings_placeholder() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh-locales-placeholder-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("fr.json"),
+            r#"{"name":"Placeholder","locale":"fr-FR","strings":{"hdr.share":"__WYLDSH_SAVINGS_CONFIG__"}}"#,
+        )
+        .unwrap();
+
+        let rendered = render_ui_html("tok", &dir);
+        assert!(rendered.contains(r#""hdr.share":"__WYLDSH_SAVINGS_CONFIG__""#));
+        assert_eq!(rendered.matches("\"shell_bytes_per_token\":3.3").count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ledger_generation_changes_exactly_when_events_change() {
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-ledger-gen-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let cache = Mutex::new(LedgerCache::default());
+        let line = |ts: u64| {
+            format!(
+                "{{\"v\":1,\"ts\":{ts},\"client\":\"cli\",\"project\":\"p\",\"tool\":\"run\",\"ops\":[],\"op_sig\":\"s\",\"jobs\":1,\"builtin\":1,\"external\":0,\"failed\":0,\"timed_out\":0,\"reaped\":0,\"dag\":false,\"web_hits\":0,\"web_cached\":0,\"effective_raw_b\":1,\"web_raw_b\":0,\"sent_b\":1,\"spilled\":false,\"host_spill_risk\":false,\"ms\":1,\"slowest_ms\":1}}\n"
+            )
+        };
+
+        fs::write(&tmp, line(1000)).unwrap();
+        let (e1, g1) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(e1.len(), 1, "fixture line must parse as a MetricEvent");
+        let (e2, g2) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(g1, g2, "unchanged ledger keeps its generation");
+        assert!(Arc::ptr_eq(&e1, &e2));
+
+        drop((e1, e2));
+        fs::write(&tmp, format!("{}{}", line(1000), line(2000))).unwrap();
+        let (e3, g3) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(e3.len(), 2);
+        assert!(g3 > g2, "appended events get a new, larger generation");
+
+        let mut f = fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+        f.write_all(b"{\"v\":1,\"ts\":3000").unwrap();
+        drop(f);
+        let (_, g4) = read_events_cached_gen(&tmp, &cache);
+        let (_, g5) = read_events_cached_gen(&tmp, &cache);
+        assert!(g4 != g3 && g5 != g4, "transient results are never cache-equal");
+
+        let _ = fs::remove_file(&tmp);
+        let (e6, g6) = read_events_cached_gen(&tmp, &cache);
+        assert!(e6.is_empty());
+        assert!(g6 > g5);
     }
 }

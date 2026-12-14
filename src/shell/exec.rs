@@ -38,8 +38,9 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, raw_win32_trailing_dot_or_space_segment, resolve_arg_path, resolve_cwd,
+    blocked_root_err, canonicalize_clean, check_path_within_clean_root,
+    check_path_within_root_access, is_null_device, is_reparse_or_symlink, normalize_windows_path,
+    raw_win32_trailing_dot_or_space_segment, resolve_arg_path, resolve_cwd,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
@@ -1692,7 +1693,10 @@ fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
     out
 }
 
-fn expand_unquoted_glob(
+/// Glob-expands one unquoted word. The no-glob fast path stays inline; the
+/// directory walk (and the `--root` checks) run on the blocking pool so the
+/// LocalSet never touches the filesystem.
+async fn expand_unquoted_glob(
     state: &ShellState,
     text_parts: Vec<EvalTextPart>,
     no_glob: bool,
@@ -1735,9 +1739,47 @@ fn expand_unquoted_glob(
         }
     }
 
-    let is_abs = Path::new(&current_text).is_absolute();
-    let cwd = state.cwd();
+    let cwd = state.cwd().clone();
     let options = state.shell_options();
+    let root = root.map(Path::to_path_buf);
+    tokio::task::spawn_blocking(move || {
+        glob_expand_blocking(current_text, &cwd, options, root.as_deref())
+    })
+    .await
+    .map_err(|e| format!("glob: expansion task failed: {e}"))?
+}
+
+/// `--root` pre-check for an unquoted glob pattern: no `..` segment, and the
+/// static directory prefix (everything up to the last separator before the
+/// first glob metachar) must resolve inside the root. The separator is kept,
+/// so `/*` checks the drive root and `C:/*` checks `C:/`, never the cwd or the
+/// drive-relative `C:`. `clean_root` must already be canonical.
+fn check_glob_pattern_within_root(
+    pattern_text: &str,
+    cwd: &Path,
+    clean_root: &Path,
+) -> Result<(), String> {
+    if pattern_text.split(['/', '\\']).any(|seg| seg == "..") {
+        return Err(format!(
+            "[blocked by --root: glob pattern '{pattern_text}' traverses a parent directory]"
+        ));
+    }
+    let first_glob = pattern_text.find(['*', '?', '[']).unwrap_or(pattern_text.len());
+    let static_part = &pattern_text[..first_glob];
+    let base = match static_part.rfind(['/', '\\']) {
+        Some(idx) => resolve_arg_path(cwd, &static_part[..=idx]),
+        None => cwd.to_path_buf(),
+    };
+    check_path_within_clean_root(clean_root, &base, PathAccess::Read).map(|_| ())
+}
+
+fn glob_expand_blocking(
+    current_text: String,
+    cwd: &Path,
+    options: ShellOptions,
+    root: Option<&Path>,
+) -> Result<Vec<OsString>, String> {
+    let is_abs = Path::new(&current_text).is_absolute();
     let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
         let mut res = current_text.clone();
         while res.contains("**") {
@@ -1758,44 +1800,21 @@ fn expand_unquoted_glob(
             }
         }
     }
+    // Canonical root, computed once for the static-prefix check and the
+    // per-match post-filter (a match can still escape via a junction).
+    let clean_root = match root {
+        Some(r) => {
+            let clean = canonicalize_clean(r).map_err(|_| blocked_root_err())?;
+            check_glob_pattern_within_root(&pattern_text, cwd, &clean)?;
+            Some(clean)
+        }
+        None => None,
+    };
     let pattern = if is_abs {
-        pattern_text.clone()
+        pattern_text
     } else {
         format!("{}/{}", cwd.display(), pattern_text)
     };
-    if let Some(r) = root {
-        if pattern_text.split(['/', '\\']).any(|seg| seg == "..") {
-            return Err(format!(
-                "[blocked by --root: glob pattern '{current_text}' traverses parent directory under --root]"
-            ));
-        }
-        let mut static_prefix = String::new();
-        for seg in pattern_text.split(['/', '\\']) {
-            if seg.chars().any(|c| matches!(c, '?' | '*' | '[')) {
-                break;
-            }
-            if !static_prefix.is_empty() && !static_prefix.ends_with('/') {
-                static_prefix.push('/');
-            }
-            static_prefix.push_str(seg);
-        }
-        let base_check = if static_prefix.is_empty() {
-            cwd.to_path_buf()
-        } else {
-            let norm = normalize_windows_path(&static_prefix);
-            if norm.is_absolute()
-                || matches!(
-                    norm.components().next(),
-                    Some(std::path::Component::Prefix(_))
-                )
-            {
-                norm
-            } else {
-                cwd.join(norm)
-            }
-        };
-        check_path_within_root_access(r, &base_check, PathAccess::Read)?;
-    }
     let opts = glob::MatchOptions {
         case_sensitive: false,
         require_literal_separator: true,
@@ -1810,8 +1829,8 @@ fn expand_unquoted_glob(
                 .into_iter()
                 .filter_map(Result::ok)
                 .filter(|p| {
-                    root.is_none_or(|r| {
-                        check_path_within_root_access(r, p, PathAccess::Read).is_ok()
+                    clean_root.as_deref().is_none_or(|cr| {
+                        check_path_within_clean_root(cr, p, PathAccess::Read).is_ok()
                     })
                 })
                 .collect();
@@ -2475,33 +2494,42 @@ fn eval_word_parts_inner_bash<'a>(
                     let (fields, leading_ws, trailing_ws) = split_ifs_fields(&lossy);
                     if fields.is_empty() {
                         if leading_ws && !current_text.is_empty() {
-                            result.extend(expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                                root,
-                            )?);
+                            result.extend(
+                                expand_unquoted_glob(
+                                    state,
+                                    std::mem::take(&mut current_text),
+                                    no_glob,
+                                    root,
+                                )
+                                .await?,
+                            );
                         }
                         continue;
                     }
                     if leading_ws && !current_text.is_empty() {
-                        result.extend(expand_unquoted_glob(
-                            state,
-                            std::mem::take(&mut current_text),
-                            no_glob,
-                            root,
-                        )?);
+                        result.extend(
+                            expand_unquoted_glob(
+                                state,
+                                std::mem::take(&mut current_text),
+                                no_glob,
+                                root,
+                            )
+                            .await?,
+                        );
                     }
                     let n = fields.len();
                     for (idx, f) in fields.into_iter().enumerate() {
                         current_text.push(EvalTextPart::Text(f.into()));
                         if idx + 1 < n || trailing_ws {
-                            result.extend(expand_unquoted_glob(
-                                state,
-                                std::mem::take(&mut current_text),
-                                no_glob,
-                                root,
-                            )?);
+                            result.extend(
+                                expand_unquoted_glob(
+                                    state,
+                                    std::mem::take(&mut current_text),
+                                    no_glob,
+                                    root,
+                                )
+                                .await?,
+                            );
                         }
                     }
                 }
@@ -2511,7 +2539,7 @@ fn eval_word_parts_inner_bash<'a>(
             if in_quotes || no_word_split {
                 result.push(text_parts_concat(current_text));
             } else {
-                result.extend(expand_unquoted_glob(state, current_text, no_glob, root)?);
+                result.extend(expand_unquoted_glob(state, current_text, no_glob, root).await?);
             }
         }
         Ok(result)
@@ -2612,10 +2640,13 @@ async fn open_input_redirect_async(
     allowed_redirects: Vec<PathBuf>,
 ) -> Result<ShellPipeReader, String> {
     tokio::task::spawn_blocking(move || {
+        // `resolve_arg_path` maps every null-device spelling to `NUL`, which
+        // is not a path under any root: read it without the root check.
         let resolved = resolve_arg_path(&cwd, &raw_path);
-        let is_allowed = allowed_redirects
-            .iter()
-            .any(|allowed| crate::shell::paths_equal_ci(&resolved, allowed));
+        let is_allowed = is_null_device(&raw_path)
+            || allowed_redirects
+                .iter()
+                .any(|allowed| crate::shell::paths_equal_ci(&resolved, allowed));
         if !is_allowed {
             if let Some(ref r) = root {
                 check_path_within_root_access(r, &resolved, PathAccess::Read)?;
@@ -2636,7 +2667,7 @@ async fn open_output_redirect_async(
     root: Option<PathBuf>,
     allowed_redirects: Vec<PathBuf>,
 ) -> Result<(ShellPipeWriter, Option<PathBuf>), String> {
-    if raw_path == "/dev/null" || raw_path.eq_ignore_ascii_case("NUL") {
+    if is_null_device(&raw_path) {
         return Ok((ShellPipeWriter::null(), None));
     }
     tokio::task::spawn_blocking(move || {
@@ -5504,6 +5535,141 @@ async fn try_direct_external(
     )))
 }
 
+/// stderr prefix of the built-in jq's "valid jq, but not implemented here"
+/// rejection (exit 3); the direct path retries those on an external `jq`.
+const JQ_UNSUPPORTED_PREFIX: &str = "jq: unsupported in built-in jq:";
+
+/// Runs the external binary a direct-path built-in deferred to and returns
+/// `(exit_code, stdout, stderr)` with the `[wyldsh: ... falling back ...]`
+/// notice prefixed to stderr.
+#[allow(clippy::too_many_arguments)]
+async fn run_direct_external_fallback(
+    lower: &str,
+    exe: PathBuf,
+    args: Vec<String>,
+    reason: &str,
+    cwd: &Path,
+    proc_env: HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    start: Instant,
+    timeout_ms: Option<u64>,
+    cancel: Option<&CancelHandle>,
+) -> anyhow::Result<(i32, String, String)> {
+    let stats = &ctx.stats;
+    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let readonly_ext = is_readonly_external(lower, &os_args);
+    let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
+    let watch = cancel.is_some() || timeout_ms.is_some();
+    let abort_event = match ctx.abort_event.clone() {
+        Some(ev) => Some(ev),
+        None if watch => runner_win::create_manual_reset_event().ok().map(Arc::new),
+        None => None,
+    };
+    let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
+    let cwd_owned = cwd.to_path_buf();
+    let stats_ext = Arc::clone(stats);
+    let event_ext = abort_event.clone();
+    let mut handle = tokio::task::spawn_blocking(move || {
+        runner_win::run_external::<std::io::Empty>(
+            &exe,
+            &os_args,
+            &cwd_owned,
+            &proc_env,
+            None,
+            ext_deadline,
+            &stats_ext.abort_flag,
+            event_ext.as_deref(),
+        )
+    });
+    let ext_res = if !watch {
+        handle
+            .await
+            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+    } else {
+        enum ExtRace {
+            Done(Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>),
+            Cancelled,
+            TimedOut,
+        }
+        let cancel_fut = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let timeout_fut = async {
+            match ext_deadline {
+                Some(dl) => tokio::time::sleep(dl.saturating_duration_since(Instant::now())).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let outcome = tokio::select! {
+            res = &mut handle => ExtRace::Done(res),
+            _ = cancel_fut => ExtRace::Cancelled,
+            _ = timeout_fut => ExtRace::TimedOut,
+        };
+        match outcome {
+            ExtRace::Done(res) => {
+                res.map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
+            }
+            aborted @ (ExtRace::Cancelled | ExtRace::TimedOut) => {
+                let is_timeout = matches!(aborted, ExtRace::TimedOut);
+                if is_timeout {
+                    stats.timed_out.store(true, Ordering::Release);
+                }
+                stats.abort_flag.store(true, Ordering::Release);
+                if let Some(ref ev) = abort_event {
+                    runner_win::signal_event(ev);
+                }
+                match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
+                    Ok(Ok(Ok(mut r))) => {
+                        r.exit_code = 124;
+                        r.timed_out = is_timeout;
+                        Ok(r)
+                    }
+                    Ok(Ok(Err(e))) => Err(e),
+                    Ok(Err(join_err)) => return Err(join_err.into()),
+                    Err(_elapsed) => Ok(runner_win::ExternalResult {
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        exit_code: 124,
+                        reaped_helpers: 0,
+                        timed_out: is_timeout,
+                    }),
+                }
+            }
+        }
+    };
+    if !readonly_ext {
+        workspace_cache::global().invalidate_tree(&invalidate_root);
+    }
+    stats.used_builtin.store(false, Ordering::Relaxed);
+    match ext_res {
+        Ok(ext) => {
+            if ext.reaped_helpers > 0 {
+                stats
+                    .reaped_helpers
+                    .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+            }
+            if ext.timed_out {
+                stats.timed_out.store(true, Ordering::Relaxed);
+            }
+            let dec_out =
+                crate::encoding::decode_vec_smart(ext.stdout, ctx.fallback_preference(), true);
+            let dec_err =
+                crate::encoding::decode_vec_smart(ext.stderr, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+            let ext_err = dec_err.text;
+            Ok((
+                ext.exit_code,
+                dec_out.text,
+                format!("[wyldsh: {reason} — falling back to external '{lower}']\n{ext_err}"),
+            ))
+        }
+        Err(msg) => Ok((1, String::new(), format!("{msg}\n"))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn try_direct_builtin(
     list: &SequentialList,
@@ -5578,24 +5744,42 @@ async fn try_direct_builtin(
     };
     let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
     ctx.set_fallback_pref(live_fallback_pref);
-    // Pre-dispatch whitelist check: known-unsupported features (e.g. jq
-    // `reduce`) must reach the shared external-fallback block below before
-    // the builtin runs. The direct env may lack PATH, so resolution there
-    // (cached_process_env) is what makes external jq findable.
-    let pre_fallback_reason = if is_unsupported_flag_fallback_allowed(&lower, &ctx) {
-        check_unsupported_flag_for_fallback(&lower, &args)
-    } else {
-        None
-    };
     let mut direct_env = if spec.needs_process_env {
         runner_win::cached_process_env()
     } else {
         HashMap::new()
     };
     sync_live_env_var(&mut direct_env, "WYLDSH_FALLBACK_ENCODING");
+    // #112/#135: an invocation the built-in can only reject (unsupported flag,
+    // or a jq construct outside the built-in grammar) goes straight to a safe
+    // external binary when one is on PATH. No binary: fall through and let the
+    // built-in report its clear error (jq: exit 3).
+    let mut pre_fallback = None;
+    if !spec.needs_process_env && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
+        if let Some(reason) = check_unsupported_flag_for_fallback(&lower, &args) {
+            let proc_env = runner_win::cached_process_env();
+            if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+                pre_fallback = Some(
+                    run_direct_external_fallback(
+                        &lower,
+                        exe,
+                        args.clone(),
+                        &reason,
+                        cwd,
+                        proc_env,
+                        &ctx,
+                        start,
+                        timeout_ms,
+                        cancel,
+                    )
+                    .await?,
+                );
+            }
+        }
+    }
     let (mut exit_code, mut stdout, mut stderr, mut used_external) =
-        if let Some(reason) = &pre_fallback_reason {
-            (2, String::new(), format!("{reason}\n"), false)
+        if let Some((code, out, err)) = pre_fallback {
+            (code, out, err, true)
         } else if spec.direct_tier == DirectTier::Instant {
             dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
         } else {
@@ -5663,147 +5847,22 @@ async fn try_direct_builtin(
                 }
             }
         };
+    let builtin_rejected = ((exit_code == 1 || exit_code == 2)
+        && stderr.contains("unsupported flag"))
+        || (lower == "jq" && exit_code == 3 && stderr.starts_with(JQ_UNSUPPORTED_PREFIX));
     if !used_external
-        && (exit_code == 1 || exit_code == 2)
-        && (pre_fallback_reason.is_some() || stderr.contains("unsupported flag"))
+        && builtin_rejected
+        && !stats.abort_flag.load(Ordering::Acquire)
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {
         let proc_env = runner_win::cached_process_env();
         if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
-            let reason = pre_fallback_reason.clone().unwrap_or_else(|| {
-                stderr
-                    .lines()
-                    .next()
-                    .unwrap_or("unsupported flag")
-                    .trim()
-                    .to_string()
-            });
-            let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-            let readonly_ext = is_readonly_external(&lower, &os_args);
-            let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
-            let cwd_owned = cwd.to_path_buf();
-            let ctx_ext = ctx.clone();
-            let lower_owned = lower.clone();
-            let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-            let mut ext_handle = tokio::task::spawn_blocking(move || {
-                runner_win::run_external::<std::io::Empty>(
-                    &exe,
-                    &os_args,
-                    &cwd_owned,
-                    &proc_env,
-                    None,
-                    ext_deadline,
-                    &ctx_ext.stats.abort_flag,
-                    ctx_ext.abort_event.as_deref(),
-                )
-            });
-            let ext_res = if cancel.is_none() && timeout_ms.is_none() {
-                ext_handle
-                    .await
-                    .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
-            } else {
-                enum ExtRaceOutcome {
-                    Done(
-                        Result<Result<runner_win::ExternalResult, String>, tokio::task::JoinError>,
-                    ),
-                    Cancelled,
-                    TimedOut,
-                }
-                let cancel_fut = async {
-                    match cancel {
-                        Some(c) => c.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let timeout_fut = async {
-                    match ext_deadline {
-                        Some(dl) => {
-                            let rem = dl.saturating_duration_since(Instant::now());
-                            tokio::time::sleep(rem).await;
-                        }
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let outcome = tokio::select! {
-                    res = &mut ext_handle => ExtRaceOutcome::Done(res),
-                    _ = cancel_fut => ExtRaceOutcome::Cancelled,
-                    _ = timeout_fut => ExtRaceOutcome::TimedOut,
-                };
-                match outcome {
-                    ExtRaceOutcome::Done(res) => {
-                        res.map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?
-                    }
-                    aborted @ (ExtRaceOutcome::Cancelled | ExtRaceOutcome::TimedOut) => {
-                        let is_timeout = matches!(aborted, ExtRaceOutcome::TimedOut);
-                        if is_timeout {
-                            stats.timed_out.store(true, Ordering::Release);
-                        }
-                        stats.abort_flag.store(true, Ordering::Release);
-                        if let Some(ref ev) = abort_event {
-                            runner_win::signal_event(ev);
-                        }
-                        match tokio::time::timeout(Duration::from_millis(120), &mut ext_handle)
-                            .await
-                        {
-                            Ok(Ok(Ok(mut r))) => {
-                                r.exit_code = 124;
-                                r.timed_out = is_timeout;
-                                Ok(r)
-                            }
-                            Ok(Ok(Err(e))) => Err(e),
-                            Ok(Err(join_err)) => return Err(join_err.into()),
-                            Err(_elapsed) => Ok(runner_win::ExternalResult {
-                                exit_code: 124,
-                                stdout: Vec::new(),
-                                stderr: Vec::new(),
-                                timed_out: is_timeout,
-                                reaped_helpers: 0,
-                            }),
-                        }
-                    }
-                }
-            };
-            if !readonly_ext {
-                workspace_cache::global().invalidate_tree(&invalidate_root);
-            }
-            stats.used_builtin.store(false, Ordering::Relaxed);
+            let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
+            (exit_code, stdout, stderr) = run_direct_external_fallback(
+                &lower, exe, args, &reason, cwd, proc_env, &ctx, start, timeout_ms, cancel,
+            )
+            .await?;
             used_external = true;
-            match ext_res {
-                Ok(ext) => {
-                    if ext.reaped_helpers > 0 {
-                        stats
-                            .reaped_helpers
-                            .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                    }
-                    if ext.timed_out {
-                        stats.timed_out.store(true, Ordering::Relaxed);
-                    }
-                    exit_code = ext.exit_code;
-                    let dec_out = crate::encoding::decode_vec_smart(
-                        ext.stdout,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    let dec_err = crate::encoding::decode_vec_smart(
-                        ext.stderr,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    ctx.record_lossy_replacements(
-                        dec_out.invalid_sequences + dec_err.invalid_sequences,
-                    );
-                    stdout = dec_out.text;
-                    let ext_err = dec_err.text;
-                    stderr = format!(
-                        "[wyldsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
-                    );
-                }
-                Err(msg) => {
-                    exit_code = 1;
-                    stdout = String::new();
-                    stderr = format!("{msg}\n");
-                }
-            }
         }
     }
     if used_external {
@@ -5854,7 +5913,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_command_with_root_env_and_files_cancel_opts(
+pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
@@ -6773,5 +6832,71 @@ mod tests {
         assert_eq!(r3.exit_code, 0, "stderr={}", r3.stderr);
         assert!(r3.stdout.trim().parse::<usize>().unwrap_or(0) >= 9, "{}", r3.stdout);
         crate::sys_ops::mem_rm(&slot);
+    }
+
+    fn plain_ctx(root: Option<PathBuf>) -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    fn strings(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn test_three_args_binary_operator_beats_leading_bang() {
+        let ctx = plain_ctx(None);
+        let cwd = std::env::temp_dir();
+        let code = |args: &[&str], bracket: bool| run_test_sync(&strings(args), &cwd, &ctx, bracket).0;
+        assert_eq!(code(&["!", "=", "!"], false), 0);
+        assert_eq!(code(&["!", "==", "!"], false), 0);
+        assert_eq!(code(&["!", "!=", "!"], false), 1);
+        assert_eq!(code(&["!", "=", "!", "]"], true), 0);
+        assert_eq!(code(&["!", "-eq", "1"], false), 2, "non-integer lhs is still an error");
+        assert_eq!(code(&["!", "-z", "x"], false), 0);
+        assert_eq!(code(&["!", "-n", "x"], false), 1);
+        assert_eq!(code(&["a", "=", "b"], false), 1);
+    }
+
+    #[test]
+    fn glob_root_check_keeps_leading_separator_and_drive() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_glob_root_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let root = canonicalize_clean(&dir).unwrap();
+        for escaping in ["/*", "\\*", "/f*", "C:/*", "C:\\*", "../*", "sub/../../*", "sub/..\\x*"] {
+            assert!(
+                check_glob_pattern_within_root(escaping, &root, &root).is_err(),
+                "{escaping} must be blocked under --root"
+            );
+        }
+        for inside in ["*", "*.txt", "sub/*", "sub/*.rs", "./*", "s?b/*"] {
+            assert!(
+                check_glob_pattern_within_root(inside, &root, &root).is_ok(),
+                "{inside} stays inside --root"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn glob_expansion_post_filters_matches_outside_root() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_glob_filter_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("in")).unwrap();
+        std::fs::write(dir.join("in").join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        let root = canonicalize_clean(&dir.join("in")).unwrap();
+        let outer = canonicalize_clean(&dir).unwrap();
+        let opts = ShellOptions::default();
+        let hits = glob_expand_blocking("*.txt".to_string(), &root, opts, Some(&root)).unwrap();
+        assert_eq!(hits, vec![OsString::from("a.txt")]);
+        let abs = format!("{}/*.txt", outer.display());
+        assert!(glob_expand_blocking(abs.clone(), &root, opts, Some(&root)).is_err());
+        let free = glob_expand_blocking(abs, &root, opts, None).unwrap();
+        assert_eq!(free.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

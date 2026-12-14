@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -422,6 +423,15 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
 }
 
 pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
+    save_overflow_file_with_writer(|w| w.write_all(text.as_bytes()))
+}
+
+/// Creates a unique spill file and streams its content through `write_fn`, so callers with
+/// several pieces (stdout + stderr, batch jobs) never render a full-body copy just to spill it.
+pub fn save_overflow_file_with_writer<F>(write_fn: F) -> Result<PathBuf, std::io::Error>
+where
+    F: FnOnce(&mut dyn Write) -> Result<(), std::io::Error>,
+{
     let temp_dir = std::env::temp_dir();
     let pid = std::process::id();
     let ms = SystemTime::now()
@@ -435,14 +445,14 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     }
 
     let mut last_err = None;
+    let mut opened: Option<(std::fs::File, PathBuf)> = None;
     for _ in 0..8 {
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
         let save_path = temp_dir.join(format!("wyldsh-out-{pid}-{ms}-{seq}.txt"));
         match OpenOptions::new().write(true).create_new(true).open(&save_path) {
-            Ok(mut f) => {
-                f.write_all(text.as_bytes())?;
-                f.flush()?;
-                return Ok(save_path);
+            Ok(f) => {
+                opened = Some((f, save_path));
+                break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_err = Some(e);
@@ -451,12 +461,28 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
         }
     }
 
-    Err(last_err.unwrap_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "failed to create unique overflow file",
-        )
-    }))
+    let Some((f, save_path)) = opened else {
+        return Err(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to create unique overflow file",
+            )
+        }));
+    };
+    let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+    write_fn(&mut w)?;
+    w.flush()?;
+    Ok(save_path)
+}
+
+fn has_bare_cr(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\r' && bytes.get(idx + 1) != Some(&b'\n') {
+            return true;
+        }
+    }
+    false
 }
 
 /// Collapses intra-line `\r` carriage-return progress overwrites while preserving `\r\n` and `\n`.
@@ -513,7 +539,15 @@ pub fn collapse_carriage_returns(input: &str) -> String {
 /// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences while preserving
 /// plain UTF-8 text and raw carriage returns (`\r`).
 pub fn strip_ansi_only(input: &str) -> String {
-    strip_ansi_only_with_offset(input, 0).0
+    strip_ansi_only_cow(input).into_owned()
+}
+
+/// `Cow` variant of [`strip_ansi_only`]: borrows `input` unchanged when it contains no ESC byte.
+pub fn strip_ansi_only_cow(input: &str) -> Cow<'_, str> {
+    if !input.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(input);
+    }
+    Cow::Owned(strip_ansi_only_with_offset(input, 0).0)
 }
 
 /// Strips ANSI/VT escape sequences while preserving bare `\r` bytes and mapping `split_byte`
@@ -630,8 +664,26 @@ pub(crate) fn strip_ansi_only_with_offset(input: &str, split_byte: usize) -> (St
 /// Strips ANSI/VT escape sequences and collapses intra-line `\r` progress overwrites while
 /// preserving plain UTF-8 text and `\r\n`.
 pub fn strip_ansi(input: &str) -> String {
-    let plain = strip_ansi_only(input);
-    collapse_carriage_returns(&plain)
+    strip_ansi_cow(input).into_owned()
+}
+
+/// `Cow` variant of [`strip_ansi`]: borrows `input` unchanged when it contains neither ESC nor
+/// bare `\r` progress overwrites, avoiding a full copy on the common plain-text path.
+pub fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
+    let has_esc = input.as_bytes().contains(&0x1b);
+    if !has_esc && !has_bare_cr(input) {
+        return Cow::Borrowed(input);
+    }
+    let plain = if has_esc {
+        Cow::Owned(strip_ansi_only_with_offset(input, 0).0)
+    } else {
+        Cow::Borrowed(input)
+    };
+    if has_bare_cr(&plain) {
+        Cow::Owned(collapse_carriage_returns(&plain))
+    } else {
+        plain
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -1600,7 +1652,12 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
 }
 
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
-    let cleaned = strip_ansi(&text);
+    // No ESC byte or bare `\r`: reuse the owned input instead of copying it.
+    let cleaned = if text.as_bytes().contains(&0x1b) || has_bare_cr(&text) {
+        strip_ansi(&text)
+    } else {
+        text
+    };
     if max_bytes == 0 || cleaned.len() <= max_bytes {
         return cleaned;
     }
@@ -2185,10 +2242,12 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     }
 }
 
+/// Cleaned stdout/stderr of one run. Plain (ANSI-free, unfolded, unredacted) streams borrow
+/// straight from the `RunOutput` so formatting never copies a multi-MB body just to inspect it.
 #[derive(Debug, Clone)]
-pub(crate) struct StreamBody {
-    pub stdout: String,
-    pub stderr: String,
+pub(crate) struct StreamBody<'a> {
+    pub stdout: Cow<'a, str>,
+    pub stderr: Cow<'a, str>,
 }
 
 fn should_fold_git_diff_locks(cmd: Option<&str>, compact_opt: Option<bool>, codec: &OutputCodec) -> bool {
@@ -2238,14 +2297,14 @@ fn should_fold_git_diff_locks(cmd: Option<&str>, compact_opt: Option<bool>, code
     }
 }
 
-impl StreamBody {
+impl<'a> StreamBody<'a> {
     #[cfg(test)]
-    pub(crate) fn from_run_for_codec(out: &RunOutput, compact: bool, codec: &OutputCodec) -> Self {
+    pub(crate) fn from_run_for_codec(out: &'a RunOutput, compact: bool, codec: &OutputCodec) -> Self {
         Self::from_run_for_codec_ex(out, Some(compact), None, codec)
     }
 
     pub(crate) fn from_run_for_codec_ex(
-        out: &RunOutput,
+        out: &'a RunOutput,
         compact_opt: Option<bool>,
         cmd: Option<&str>,
         codec: &OutputCodec,
@@ -2255,24 +2314,24 @@ impl StreamBody {
         let fold_stdout = compact && !is_exact;
         let fold_diff_locks = should_fold_git_diff_locks(cmd, compact_opt, codec);
         let redact = redaction_enabled();
-        let clean_stream = |raw: &str, do_fold: bool, preserve_cr: bool, fold_locks: bool| -> String {
+        let clean_stream = |raw: &'a str, do_fold: bool, preserve_cr: bool, fold_locks: bool| -> Cow<'a, str> {
             if raw.is_empty() {
-                return String::new();
+                return Cow::Borrowed("");
             }
             let cleaned = if preserve_cr {
-                strip_ansi_only(raw)
+                strip_ansi_only_cow(raw)
             } else {
-                strip_ansi(raw)
+                strip_ansi_cow(raw)
             };
             let folded = if do_fold {
-                fold_compact(&cleaned)
+                Cow::Owned(fold_compact(&cleaned))
             } else if fold_locks {
-                fold_noisy_git_diff(&cleaned)
+                Cow::Owned(fold_noisy_git_diff(&cleaned))
             } else {
                 cleaned
             };
             if redact {
-                redact_secrets(&folded)
+                Cow::Owned(redact_secrets(&folded))
             } else {
                 folded
             }
@@ -2285,8 +2344,54 @@ impl StreamBody {
 
     pub(crate) fn from_error(err: &str) -> Self {
         Self {
-            stdout: format!("{err}\n"),
-            stderr: String::new(),
+            stdout: Cow::Owned(format!("{err}\n")),
+            stderr: Cow::Borrowed(""),
+        }
+    }
+
+    /// Visits the exact pieces of the combined `stdout` / `[stderr]` / `stderr` rendering in
+    /// order and returns its line count (the number of `\n` bytes emitted).
+    fn try_for_each_combined_piece<E>(
+        &self,
+        mut emit: impl FnMut(&str) -> Result<(), E>,
+    ) -> Result<usize, E> {
+        let mut lines = 0usize;
+        let mut piece = |s: &str| -> Result<(), E> {
+            lines += s.bytes().filter(|&b| b == b'\n').count();
+            emit(s)
+        };
+        if !self.stdout.is_empty() {
+            piece(&self.stdout)?;
+            if !self.stdout.ends_with('\n') {
+                piece("\n")?;
+            }
+        }
+        if !self.stderr.is_empty() {
+            if !self.stdout.is_empty() {
+                piece("[stderr]\n")?;
+            }
+            piece(&self.stderr)?;
+            if !self.stderr.ends_with('\n') {
+                piece("\n")?;
+            }
+        }
+        Ok(lines)
+    }
+
+    /// Streams the combined rendering (same bytes as [`Self::render_combined`]) into `out`,
+    /// returning its line count.
+    pub(crate) fn write_combined_to<W: Write + ?Sized>(
+        &self,
+        out: &mut W,
+    ) -> Result<usize, std::io::Error> {
+        self.try_for_each_combined_piece(|s| out.write_all(s.as_bytes()))
+    }
+
+    /// Line count of the combined rendering without building it.
+    pub(crate) fn combined_line_count(&self) -> usize {
+        match self.try_for_each_combined_piece(|_| Ok::<(), std::convert::Infallible>(())) {
+            Ok(lines) => lines,
+            Err(never) => match never {},
         }
     }
 
@@ -2323,28 +2428,13 @@ impl StreamBody {
     }
 
     pub(crate) fn push_combined_into(&self, out: &mut String) -> usize {
-        let mut lines = 0usize;
-        if !self.stdout.is_empty() {
-            out.push_str(&self.stdout);
-            lines += self.stdout.bytes().filter(|&b| b == b'\n').count();
-            if !self.stdout.ends_with('\n') {
-                out.push('\n');
-                lines += 1;
-            }
+        match self.try_for_each_combined_piece(|s| {
+            out.push_str(s);
+            Ok::<(), std::convert::Infallible>(())
+        }) {
+            Ok(lines) => lines,
+            Err(never) => match never {},
         }
-        if !self.stderr.is_empty() {
-            if !self.stdout.is_empty() {
-                out.push_str("[stderr]\n");
-                lines += 1;
-            }
-            out.push_str(&self.stderr);
-            lines += self.stderr.bytes().filter(|&b| b == b'\n').count();
-            if !self.stderr.ends_with('\n') {
-                out.push('\n');
-                lines += 1;
-            }
-        }
-        lines
     }
 
     pub(crate) fn render_combined(&self) -> String {
@@ -2748,28 +2838,40 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         }
         let (kept_raw, mut body) = take_lossless_line_prefix(&lines, body_cap);
         let (eff_kept, mut cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
-        if eff_kept == 0
-            && kept_raw == 1
-            && !sections.is_empty()
-            && !sections[0].past_eof
-            && sections[0].body_start_idx < lines.len()
-            && body_cap > lines[0].len() + 17
-        {
-            let line_cap = body_cap.saturating_sub(lines[0].len() + 1);
-            let clipped = fit_head_utf8_fence_safe(lines[sections[0].body_start_idx], line_cap);
-            if !clipped.is_empty() {
-                body = format!("{}\n{}", lines[0], clipped);
+        // A section header fit but its first body line alone exceeds the budget (e.g. a minified
+        // 10 KB line 1): dropping the orphan header would emit 0 body bytes plus a self-referential
+        // `continue: slice file:1-N` cursor that can never make progress. Clip that line instead
+        // and point the cursor past it.
+        let clipped_first = sections
+            .iter()
+            .find(|s| {
+                eff_kept == s.header_idx
+                    && kept_raw == s.body_start_idx
+                    && !s.past_eof
+                    && s.body_end_idx > s.body_start_idx
+                    && s.body_start_idx < lines.len()
+            })
+            .and_then(|sec| {
+                let prefix = lines[..sec.body_start_idx].join("\n");
+                let line_cap = body_cap.checked_sub(prefix.len() + 1)?;
+                if line_cap < 16 {
+                    return None;
+                }
+                let clipped = fit_head_utf8_fence_safe(lines[sec.body_start_idx], line_cap);
+                if clipped.is_empty() {
+                    return None;
+                }
                 let (_, next_cursor) =
-                    build_slice_cursor(&sections, sections[0].body_start_idx + 1, cursor_cap);
-                cursor = if next_cursor.is_empty() {
-                    format!(
-                        "[truncated mid-line at {}:L{}]",
-                        sections[0].file, sections[0].start_line
-                    )
-                } else {
-                    next_cursor
+                    build_slice_cursor(&sections, sec.body_start_idx + 1, cursor_cap);
+                let next_cursor = match next_cursor.strip_prefix('[') {
+                    Some(rest) => format!("[L{} clipped mid-line; {rest}", sec.start_line),
+                    None => format!("[truncated mid-line at {}:L{}]", sec.file, sec.start_line),
                 };
-            }
+                Some((format!("{prefix}\n{clipped}"), next_cursor))
+            });
+        if let Some((clipped_body, next_cursor)) = clipped_first {
+            body = clipped_body;
+            cursor = next_cursor;
         } else if eff_kept < kept_raw {
             // Trim orphan trailing header & preceding blank separator line.
             let mut trimmed_kept = eff_kept;
@@ -3174,8 +3276,8 @@ fn digest_local_output_with_codec(
     // Exact-read / search / slice commands NEVER pass stdout through `BuildLog` or middle-folding.
     if codec.is_exact() {
         let mut rendered = if streams.has_both_streams() && budget >= MIN_SPLIT_STREAM_BYTES {
-            let stdout_part = streams.stdout.as_str();
-            let stderr_part = streams.stderr.as_str();
+            let stdout_part: &str = &streams.stdout;
+            let stderr_part: &str = &streams.stderr;
             let marker = "\n[stderr]\n";
             let stderr_cap = (budget / 4).min(stderr_part.len() + 24).max(80).min(budget / 3);
             let stderr_rendered = if stderr_part.len() <= stderr_cap {
@@ -3225,8 +3327,8 @@ fn digest_local_output_with_codec(
     };
 
     let mut rendered = if streams.has_both_streams() && budget >= MIN_SPLIT_STREAM_BYTES {
-        let stdout_part = streams.stdout.as_str();
-        let stderr_part = streams.stderr.as_str();
+        let stdout_part: &str = &streams.stdout;
+        let stderr_part: &str = &streams.stderr;
         let marker = "\n[stderr]\n";
         let stdout_newlines = stdout_part.bytes().filter(|&b| b == b'\n').count()
             + usize::from(!stdout_part.ends_with('\n'));
@@ -3379,7 +3481,21 @@ fn digest_local_output_with_codec(
             }
         }
     } else {
-        let combined = streams.render_combined();
+        // Single stream: digest it in place (same text `render_combined` would build) and only
+        // copy when a trailing newline must be added. Both stream shapes keep the same
+        // failure-first `log_policy` (e.g. `-D warnings` keeps warnings inline).
+        let single: &str = if streams.stdout.is_empty() {
+            &streams.stderr
+        } else {
+            &streams.stdout
+        };
+        let combined: Cow<'_, str> = if !streams.has_both_streams()
+            && (single.is_empty() || single.ends_with('\n'))
+        {
+            Cow::Borrowed(single)
+        } else {
+            Cow::Owned(streams.render_combined())
+        };
         if is_build_log_cmd {
             digest::digest_build_log_strict(&combined, budget, line_offset, hint, log_policy)
         } else {
@@ -3434,8 +3550,11 @@ fn digest_for_run_with_codec(
         let body = streams.render_combined();
         render_source_ref(src, &body, body_budget)
     } else {
-        let full = streams.render_combined();
-        let hint = match save_overflow_file(&full) {
+        // Stream stdout/stderr straight into the spill file (no full-body render copy).
+        let hint = match save_overflow_file_with_writer(|w| {
+            streams.write_combined_to(w)?;
+            Ok(())
+        }) {
             Ok(p) => JumpHint::SpillFile {
                 path: p.display().to_string(),
                 is_batch: false,
@@ -3754,8 +3873,18 @@ pub fn format_budgeted_batch_measured_opt(
     };
 
     if total_budget == 0 || raw_len <= total_budget {
-        let bodies: Vec<String> = streams_list.iter().map(|s| s.render_combined()).collect();
-        let text = assemble_with(&headers, &bodies, None);
+        // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
+        // (combined bodies always end with `\n` when non-empty).
+        let mut text = String::with_capacity(raw_len);
+        for i in 0..jobs.len() {
+            if i > 0 {
+                text.push_str("\n\n");
+            }
+            text.push_str(&headers[i]);
+            streams_list[i].push_combined_into(&mut text);
+            text.push_str(&footers[i]);
+        }
+        text.push_str(&batch_footer);
         let len = text.len();
         return FormattedOutput {
             text,
@@ -3765,32 +3894,46 @@ pub fn format_budgeted_batch_measured_opt(
         };
     }
 
-    // Build complete raw output once AND record exact 0-based line offset for each job body
-    let mut raw_full = String::with_capacity(raw_len);
+    // Record exact 0-based line offset of each job body, then stream raw output straight
+    // into the spill file (no full-batch render copy). Redacts headers when secret redaction is on.
+    let redact_spill = redaction_enabled();
+    let spill_headers: Vec<Cow<'_, str>> = headers
+        .iter()
+        .map(|h| {
+            if redact_spill {
+                Cow::Owned(redact_secrets(h))
+            } else {
+                Cow::Borrowed(h.as_str())
+            }
+        })
+        .collect();
     let mut job_line_offsets = Vec::with_capacity(jobs.len());
     let mut cur_lines = 0usize;
-    let redact_spill = redaction_enabled();
     for i in 0..jobs.len() {
         if i > 0 {
-            raw_full.push_str("\n\n");
             cur_lines += 2;
         }
-        let hdr_text = if redact_spill {
-            std::borrow::Cow::Owned(redact_secrets(&headers[i]))
-        } else {
-            std::borrow::Cow::Borrowed(headers[i].as_str())
-        };
-        raw_full.push_str(&hdr_text);
-        cur_lines += hdr_text.bytes().filter(|&c| c == b'\n').count();
+        cur_lines += spill_headers[i].bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
-        cur_lines += streams_list[i].push_combined_into(&mut raw_full);
-        raw_full.push_str(&footers[i]);
+        cur_lines += streams_list[i].combined_line_count();
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
-    raw_full.push_str(&batch_footer);
-
-    let raw_full_bytes = raw_full.len();
-    let spill_path = save_overflow_file(&raw_full);
+    let raw_full_bytes = spill_headers.iter().map(|h| h.len()).sum::<usize>()
+        + body_lens.iter().sum::<usize>()
+        + footers.iter().map(|f| f.len()).sum::<usize>()
+        + jobs.len().saturating_sub(1) * 2
+        + batch_footer.len();
+    let spill_path = save_overflow_file_with_writer(|w| {
+        for i in 0..jobs.len() {
+            if i > 0 {
+                w.write_all(b"\n\n")?;
+            }
+            w.write_all(spill_headers[i].as_bytes())?;
+            streams_list[i].write_combined_to(&mut *w)?;
+            w.write_all(footers[i].as_bytes())?;
+        }
+        w.write_all(batch_footer.as_bytes())
+    });
     let (spill_path_str, spill_note) = match &spill_path {
         Ok(p) => {
             let s = p.display().to_string();
@@ -5901,5 +6044,69 @@ error[E0425]: cannot find value `x`
         );
         assert_eq!(folded.matches("error[E0425]: cannot find value `x`").count(), 1, "{folded}");
         assert!(folded.contains("[deduplicated 1 repeated compiler/lint diagnostics]"), "{folded}");
+    }
+
+    #[test]
+    fn zero_copy_stream_body_matches_rendered_bytes_and_streams_spill() {
+        assert!(matches!(strip_ansi_cow("plain text"), Cow::Borrowed("plain text")));
+        assert!(matches!(strip_ansi_cow("\x1b[31mred\x1b[0m"), Cow::Owned(ref s) if s == "red"));
+        assert_eq!(cap_mcp_output("\x1b[1mbold\x1b[0m".to_string(), 0), "bold");
+
+        let mut out = mk_run("line one\nno trailing newline");
+        out.stderr = "\x1b[33mwarn\x1b[0m".to_string();
+        let streams = StreamBody::from_run_for_codec(&out, false, &OutputCodec::Auto);
+        assert!(matches!(streams.stdout, Cow::Borrowed(_)), "plain stdout must borrow");
+        assert!(matches!(streams.stderr, Cow::Owned(_)), "ANSI stderr must be stripped");
+
+        let rendered = streams.render_combined();
+        assert_eq!(rendered, "line one\nno trailing newline\n[stderr]\nwarn\n");
+        assert_eq!(rendered.len(), streams.combined_len());
+        let mut written = Vec::new();
+        let lines = streams.write_combined_to(&mut written).unwrap();
+        assert_eq!(written, rendered.as_bytes());
+        assert_eq!(lines, rendered.matches('\n').count());
+        assert_eq!(streams.combined_line_count(), lines);
+        let mut pushed = String::new();
+        assert_eq!(streams.push_combined_into(&mut pushed), lines);
+        assert_eq!(pushed, rendered);
+
+        let path = save_overflow_file_with_writer(|w| {
+            streams.write_combined_to(w)?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), rendered);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn single_stream_buildlog_preserve_warnings_keeps_warnings_inline() {
+        let codec = OutputCodec::BuildLog {
+            preserve_warnings: true,
+        };
+        let mut stderr = String::from("error[E0308]: mismatched types\n  --> src/lib.rs:1:1\n");
+        for i in 0..120 {
+            if i == 17 {
+                stderr.push_str("warning: SENTINEL_WARN_17 unused variable\n");
+            } else {
+                stderr.push_str(&format!("warning: unused variable `v{i}` padding text\n"));
+            }
+            stderr.push_str(&format!("  --> src/lib.rs:{}:5\n", i + 2));
+        }
+        assert!(stderr.len() > 3000, "stderr {} bytes", stderr.len());
+        let mut out = mk_run("");
+        out.stderr = stderr;
+        let streams = StreamBody::from_run_for_codec(&out, false, &codec);
+        assert!(!streams.has_both_streams());
+        let rendered =
+            digest_local_output_with_codec(&streams, &codec, false, 3000, 0, &JumpHint::None);
+        assert!(
+            rendered.contains("SENTINEL_WARN_17"),
+            "preserved warning dropped:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("warning(s) folded"),
+            "warnings folded despite preserve_warnings:\n{rendered}"
+        );
     }
 }
