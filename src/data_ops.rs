@@ -1015,6 +1015,7 @@ fn load_data_input(
             );
             Ok(dec.text.strip_prefix('\u{feff}').unwrap_or(&dec.text).to_string())
         }
+        Some(path_raw) if crate::shell::fence::is_null_device(path_raw) => Ok(String::new()),
         Some(path_raw) => {
             let resolved = ctx.resolve_path(cwd, path_raw, PathAccess::Read)?;
             let bytes = workspace_cache::global()
@@ -1066,9 +1067,10 @@ pub(crate) fn run_dataq_sync(
             let p0 = &pos[0];
             let looks_like_filter = p0.starts_with('.') || p0.starts_with('[') || p0.starts_with('{');
             let treat_as_file = !looks_like_filter
-                && ctx
-                    .resolve_path(cwd, p0, PathAccess::Read)
-                    .is_ok_and(|p| p.is_file());
+                && (crate::shell::fence::is_null_device(p0)
+                    || ctx
+                        .resolve_path(cwd, p0, PathAccess::Read)
+                        .is_ok_and(|p| p.is_file()));
             if treat_as_file {
                 (".".to_string(), Some(p0.clone()))
             } else {
@@ -1094,6 +1096,9 @@ pub(crate) fn run_dataq_sync(
         },
         DataFormat::Jsonc => {
             let cleaned = strip_jsonc(&text);
+            if cleaned.trim().is_empty() {
+                return (0, String::new(), String::new());
+            }
             match serde_json::from_str::<Value>(&cleaned) {
                 Ok(v) => v,
                 Err(e) => return (4, String::new(), format!("{cmd_name}: JSONC parse error: {e}\n")),

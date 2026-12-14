@@ -5850,8 +5850,10 @@ async fn try_direct_builtin(
     let builtin_rejected = ((exit_code == 1 || exit_code == 2)
         && stderr.contains("unsupported flag"))
         || (lower == "jq" && exit_code == 3 && stderr.starts_with(JQ_UNSUPPORTED_PREFIX));
+    let jq_wyldsh_only = lower == "jq" && crate::builtins_code::jq_has_wyldsh_only_flag(&args);
     if !used_external
         && builtin_rejected
+        && !jq_wyldsh_only
         && !stats.abort_flag.load(Ordering::Acquire)
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {

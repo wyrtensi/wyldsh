@@ -1607,22 +1607,29 @@ pub(crate) fn run_iconv_sync(
         }
     };
 
+    let out_to_null = output_path
+        .as_deref()
+        .is_some_and(crate::shell::fence::is_null_device);
     let out_resolved = if let Some(ref out_arg) = output_path {
         if out_arg.is_empty() {
             let _ = stderr.write_line("iconv: -o requires a non-empty file path");
             return 1;
         }
-        match ctx.resolve_path(cwd, out_arg, PathAccess::Write) {
-            Ok(p) => {
-                if is_raw_dir_suffix(out_arg) {
-                    let _ = stderr.write_line(&format!("iconv: {out_arg}: target is a directory"));
+        if out_to_null {
+            None
+        } else {
+            match ctx.resolve_path(cwd, out_arg, PathAccess::Write) {
+                Ok(p) => {
+                    if is_raw_dir_suffix(out_arg) {
+                        let _ = stderr.write_line(&format!("iconv: {out_arg}: target is a directory"));
+                        return 1;
+                    }
+                    Some(p)
+                }
+                Err(e) => {
+                    let _ = stderr.write_line(&format!("iconv: {e}"));
                     return 1;
                 }
-                Some(p)
-            }
-            Err(e) => {
-                let _ = stderr.write_line(&format!("iconv: {e}"));
-                return 1;
             }
         }
     } else {
@@ -1643,6 +1650,8 @@ pub(crate) fn run_iconv_sync(
         for f in &files {
             if f == "-" {
                 transcode(Box::new(PipeReaderAdapter(stdin.clone())))?;
+            } else if crate::shell::fence::is_null_device(f) {
+                transcode(Box::new(std::io::empty()))?;
             } else {
                 let resolved = ctx.resolve_path(cwd, f, PathAccess::Read)?;
                 let file = File::open(&resolved).map_err(|e| format!("iconv: {f}: {e}"))?;
@@ -1651,6 +1660,15 @@ pub(crate) fn run_iconv_sync(
         }
         Ok(())
     };
+
+    if out_to_null {
+        let mut sink = std::io::sink();
+        if let Err(e) = run_inputs(&mut sink) {
+            let _ = stderr.write_line(&e);
+            return 1;
+        }
+        return 0;
+    }
 
     if let Some(out_path) = out_resolved {
         let out_arg = output_path.as_deref().unwrap_or("");

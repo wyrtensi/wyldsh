@@ -893,7 +893,9 @@ fn preprocess_command_full(cmd: &str) -> String {
                 }
 
                 if matches!(bytes[i - 1], b'"' | b'=') && !path_policy.suppress_msys() {
-                    if bytes[i..].starts_with(b"/dev/null") {
+                    if bytes[i..].starts_with(b"/dev/null")
+                        && (state.expect_redirect_target || !state.preserves_dev_null_operand)
+                    {
                         let after = bytes.get(i + 9).copied();
                         if matches!(after, None | Some(b'"' | b' ' | b'\t' | b'\n' | b'\r')) {
                             out.push_str("NUL");

@@ -1153,8 +1153,8 @@ struct MetricEventShape<'a> {
     project: std::borrow::Cow<'a, str>,
     #[serde(borrow)]
     tool: std::borrow::Cow<'a, str>,
-    #[serde(default)]
-    ops: Vec<String>,
+    #[serde(default, borrow)]
+    ops: Vec<std::borrow::Cow<'a, str>>,
     #[serde(borrow)]
     op_sig: std::borrow::Cow<'a, str>,
     jobs: u32,
@@ -1173,8 +1173,8 @@ struct MetricEventShape<'a> {
     host_spill_risk: bool,
     ms: u64,
     slowest_ms: u64,
-    #[serde(default)]
-    slowest_op: Option<String>,
+    #[serde(default, borrow)]
+    slowest_op: Option<std::borrow::Cow<'a, str>>,
     #[serde(default)]
     ext: Option<ExternalSummary>,
 }

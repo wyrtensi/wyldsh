@@ -683,6 +683,8 @@ pub(crate) fn run_jsonl_sync(
                 return 1;
             }
             b
+        } else if crate::shell::fence::is_null_device(&t) {
+            Vec::new()
         } else {
             let full = match ctx.resolve_path(cwd, &t, PathAccess::Read) {
                 Ok(p) => p,

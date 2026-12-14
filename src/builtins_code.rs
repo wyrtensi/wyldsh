@@ -367,6 +367,29 @@ fn is_valid_jq_var_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
+/// Returns `true` when `args` (before `--`) include a wyldsh-only `jq` flag
+/// (`--jsonc`, `--schema`) that an external `jq` binary cannot understand.
+pub(crate) fn jq_has_wyldsh_only_flag(args: &[String]) -> bool {
+    let mut skip = 0usize;
+    for arg in args {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg.as_str(), "--arg" | "--argjson") {
+            skip = 2;
+            continue;
+        }
+        if matches!(arg.as_str(), "--jsonc" | "--schema") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Pre-execution probe for the safe external fallback: a filter that uses jq features
 /// outside the built-in subset (`. as $x`, `reduce`, `def`, `@csv`, `$ENV`, `|=`, ...)
 /// or unsupported flags (`--slurpfile`, `-j`, ...) is handed to a real `jq` on `PATH`
@@ -375,11 +398,14 @@ fn is_valid_jq_var_name(name: &str) -> bool {
 /// depth-limit rejections, and wyldsh-specific flags (`--jsonc`, `--schema`) stay
 /// fail-closed in the built-in `jq`.
 pub(crate) fn check_jq_unsupported_expr(args: &[String]) -> Option<String> {
+    if jq_has_wyldsh_only_flag(args) {
+        return None;
+    }
     let parsed = match PosixArgParser::parse("jq", JQ_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(e) => return e.contains("unsupported flag").then_some(e),
     };
-    if parsed.has("help") || parsed.has("jsonc") || parsed.has("schema") {
+    if parsed.has("help") {
         return None;
     }
     let mut vars: HashMap<String, Value> = HashMap::new();

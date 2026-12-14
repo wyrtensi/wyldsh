@@ -470,8 +470,11 @@ where
         }));
     };
     let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
-    write_fn(&mut w)?;
-    w.flush()?;
+    if let Err(e) = write_fn(&mut w).and_then(|()| w.flush()) {
+        drop(w);
+        let _ = std::fs::remove_file(&save_path);
+        return Err(e);
+    }
     Ok(save_path)
 }
 

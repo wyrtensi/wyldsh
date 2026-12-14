@@ -679,6 +679,9 @@ pub(crate) fn run_tee_sync(
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
+        if crate::shell::fence::is_null_device(&f) {
+            continue;
+        }
         if raw_implies_dir_target(&f) {
             let _ = stderr.write_line(&format!("tee: {f}: Is a directory"));
             code = 1;

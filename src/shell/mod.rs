@@ -5903,7 +5903,15 @@ mod tests {
             "cut -c1 /dev/null",
             "awk '{print}' /dev/null",
             "jq . /dev/null",
+            "yq /dev/null",
+            "tomlq /dev/null",
+            "jsoncq /dev/null",
+            "csv /dev/null",
+            "jsonl /dev/null",
+            "echo hi | tee /dev/null",
+            "iconv -f utf-8 -t utf-8 -o /dev/null sample.txt",
             "diff /dev/null sample.txt",
+            "diff -u \"/dev/null\" sample.txt",
         ] {
             let r = run_command_with_root(cmd, Some(&root_s), Some(5_000), Some(&root))
                 .await
@@ -5915,9 +5923,9 @@ mod tests {
             };
             assert!(ok, "cmd=`{cmd}` code={} out={:?} err={:?}", r.exit_code, r.stdout, r.stderr);
         }
-        // #134 + #136: grep -c emits zero counts including /dev/null
+        // #134 + #136: grep -c emits zero counts including unquoted and double-quoted /dev/null
         let r_gc = run_command_with_root(
-            "grep -c nomatch sample.txt /dev/null",
+            "grep -c nomatch sample.txt \"/dev/null\"",
             Some(&root_s),
             Some(5_000),
             Some(&root),
@@ -5962,6 +5970,38 @@ mod tests {
         .unwrap();
         assert_eq!(r_jq_fb.exit_code, 0, "out={:?} err={:?}", r_jq_fb.stdout, r_jq_fb.stderr);
         assert!(r_jq_fb.stdout.contains("MOCK_JQ_FALLBACK"), "out={:?}", r_jq_fb.stdout);
+
+        // wyldsh-only jq flags (--jsonc / --schema) must stay fail-closed even when external jq is on PATH.
+        let r_jq_jsonc = exec::run_command_with_root_env_and_files_cancel_opts(
+            "jq --jsonc 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&root_s),
+            Some(5_000),
+            None,
+            Some(&env_with_mock),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_jsonc.exit_code, 3, "out={:?} err={:?}", r_jq_jsonc.stdout, r_jq_jsonc.stderr);
+        assert!(!r_jq_jsonc.stdout.contains("MOCK_JQ_FALLBACK"), "must not fall back with --jsonc");
+        assert!(r_jq_jsonc.stderr.contains("jq: unsupported in built-in jq:"), "err={:?}", r_jq_jsonc.stderr);
+
+        let r_jq_schema_bad = exec::run_command_with_root_env_and_files_cancel_opts(
+            "jq --schema --badflag . data.json",
+            Some(&root_s),
+            Some(5_000),
+            None,
+            Some(&env_with_mock),
+            Vec::new(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_jq_schema_bad.exit_code, 2, "out={:?} err={:?}", r_jq_schema_bad.stdout, r_jq_schema_bad.stderr);
+        assert!(!r_jq_schema_bad.stdout.contains("MOCK_JQ_FALLBACK"), "must not fall back with --schema");
 
         // 8. #82 sibling: uniq same-file in-place refuses lossy non-UTF-8 without corrupting disk
         let latin_path = root.join("latin.txt");
