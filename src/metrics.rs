@@ -1137,11 +1137,33 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         .collect()
 }
 
+/// Zero-allocation JSON string validator for `MetricEventShape` fields that
+/// are only schema-checked and never read. Accepts the exact same JSON strings
+/// as `String` (including escaped strings) and rejects non-strings; because it
+/// is a zero-sized type, `Vec<StrShape>` also performs zero heap allocations.
+struct StrShape;
+
+impl<'de> serde::Deserialize<'de> for StrShape {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct StrShapeVisitor;
+        impl serde::de::Visitor<'_> for StrShapeVisitor {
+            type Value = StrShape;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E: serde::de::Error>(self, _v: &str) -> Result<Self::Value, E> {
+                Ok(StrShape)
+            }
+        }
+        deserializer.deserialize_str(StrShapeVisitor)
+    }
+}
+
 /// Borrowing mirror of `MetricEvent`'s schema: the same fields with the same
 /// scalar types and the same defaults, so it accepts exactly the lines
-/// `MetricEvent` accepts (pinned by a parity test) while borrowing the
-/// unescaped top-level strings instead of allocating owned events. Used to
-/// count and attribute ledger lines that fall outside a snapshot window.
+/// `MetricEvent` accepts (pinned by a parity test) while borrowing `client`
+/// and validating the remaining unread string fields without allocating. Used
+/// to count and attribute ledger lines that fall outside a snapshot window.
 #[derive(Deserialize)]
 #[allow(dead_code)] // fields exist for schema validation; only ts/client are read
 struct MetricEventShape<'a> {
@@ -1149,14 +1171,11 @@ struct MetricEventShape<'a> {
     ts: u64,
     #[serde(borrow)]
     client: std::borrow::Cow<'a, str>,
-    #[serde(borrow)]
-    project: std::borrow::Cow<'a, str>,
-    #[serde(borrow)]
-    tool: std::borrow::Cow<'a, str>,
-    #[serde(default, borrow)]
-    ops: Vec<std::borrow::Cow<'a, str>>,
-    #[serde(borrow)]
-    op_sig: std::borrow::Cow<'a, str>,
+    project: StrShape,
+    tool: StrShape,
+    #[serde(default)]
+    ops: Vec<StrShape>,
+    op_sig: StrShape,
     jobs: u32,
     builtin: u32,
     external: u32,
@@ -1173,8 +1192,8 @@ struct MetricEventShape<'a> {
     host_spill_risk: bool,
     ms: u64,
     slowest_ms: u64,
-    #[serde(default, borrow)]
-    slowest_op: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default)]
+    slowest_op: Option<StrShape>,
     #[serde(default)]
     ext: Option<ExternalSummary>,
 }
@@ -6034,6 +6053,9 @@ mod tests {
                 m.insert("ops".into(), serde_json::json!([1, 2]));
             }),
             variant(&|m| {
+                m.insert("ops".into(), serde_json::json!(["rg", "esc\"aped\\op"]));
+            }),
+            variant(&|m| {
                 m.insert("ext".into(), serde_json::json!({ "repl": { "curl:fetch": 2 } }));
             }),
             variant(&|m| {
@@ -6041,6 +6063,12 @@ mod tests {
             }),
             variant(&|m| {
                 m.insert("slowest_op".into(), serde_json::json!(null));
+            }),
+            variant(&|m| {
+                m.insert("slowest_op".into(), serde_json::json!("rg\"esc"));
+            }),
+            variant(&|m| {
+                m.insert("slowest_op".into(), serde_json::json!(42));
             }),
             variant(&|m| {
                 m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
