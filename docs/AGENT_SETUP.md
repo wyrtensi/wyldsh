@@ -40,11 +40,11 @@ Paste into rules/instructions for Antigravity, Cursor, Windsurf, Codex CLI, Clau
 
 - Default to `wyldsh` MCP (`run`, `run_batch`, `session`) over raw terminal spawns for searches, file counts, log/JSON inspection, multi-step checks, warm PowerShell cmdlets, and web docs.
 - Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"], reserve_output_bytes: 1200}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
-- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq` (`--jsonc`, `--schema`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`.
+- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq` (`--jsonc`, `--schema`, `--arg`, `--argjson`, `"\(...)"`, `tojson`, `fromjson`, `ltrimstr`, `rtrimstr`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`.
 - PowerShell cmdlets (`Get-*`, `Invoke-*`, `$env:`, or explicit `ps:`) run through the warm PowerShell 5.1 worker pool (~20-30 ms warm).
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read` (`peek`, `tail_lines`, `max_output_bytes`, `match`, `exclude`), `write` (FIFO consumer queue; `write(wait_for)` excludes complete pre-write markers), `restart`, `list`, `kill`.
-- Subset POSIX parser (no `if`/`for`/`while`/`case` loops or shell functions; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. If `wyldsh` returns `shell parse error` or `unsupported flag`, fall back to the native shell or bypass a specific built-in with `WYLDSH_NO_BUILTIN=<tool>`.
+- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")` (multiline `wait_for` regexes must start within the last 16 KiB before new output), then `read` (`peek`, `tail_lines`, `max_output_bytes`, `match`, `exclude`), `write` (FIFO consumer queue; `write(wait_for)` excludes complete pre-write markers), `restart`, `list`, `kill`.
+- Subset POSIX parser (no `if`/`for`/`while`/`case` loops or shell functions; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. Use POSIX single quotes (`'...'`) for raw literal arguments (`'C:\dir path\'`, `'func\('`) and native `Start-Process` for persistent desktop GUI apps. If `wyldsh` returns `shell parse error`, `unsupported flag`, or `jq: unsupported in built-in jq:`, fall back to the native shell or bypass a specific built-in with `WYLDSH_NO_BUILTIN=<tool>` (ignored under `--root`).
 ```
 
 ---
@@ -88,7 +88,7 @@ Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`,
 }
 ```
 
-> **Antigravity note:** Keep `wyldsh` in default lazy mode (no `"tools": { "...": { "eager": true } }` block). On Antigravity Desktop `v2.40+`, marking tools `"eager": true` suppresses `call_mcp_tool` lazy registration without exposing native `mcp_wyldsh_*` declarations, leaving all tools unreachable. Re-running `wyldsh install` automatically heals legacy v1.1.0 `"eager": true` entries.
+> **Antigravity note & upstream `fastsh` differences:** Keep `wyldsh` in default lazy mode (no `"tools": { "...": { "eager": true } }` block). On Antigravity Desktop `v2.40+`, marking tools `"eager": true` (upstream `fastsh` `#130`) suppresses `call_mcp_tool` lazy registration without exposing native `mcp_wyldsh_*` declarations, leaving all tools unreachable. Re-running `wyldsh install` automatically heals legacy v1.1.0 `"eager": true` entries. Package-manager install flags (`--no-copy` / `--binary`) and AtomCode are also intentionally excluded; see [`README.md`](../README.md#differences-from-upstream-fastsh--deliberately-excluded-features).
 
 Oh-My-Pi (`%USERPROFILE%\.omp\agent\mcp.json`):
 
