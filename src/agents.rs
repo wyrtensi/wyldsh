@@ -12,9 +12,11 @@ pub enum JsonServerShape {
     /// `{ "type": "local", "command": "<exe>", "args": [...], "tools": ["*"] }`.
     /// An existing user-customized `tools` array is preserved on re-install.
     CopilotLocal,
-    /// `{ "command": "<exe>", "args": [...], "tools": { "run": {"eager": true}, "run_batch": {"eager": true}, "session": {"eager": true} } }`.
-    /// Existing user-configured entries in `tools` are preserved on re-install.
-    AntigravityEager,
+    /// `{ "command": "<exe>", "args": [...] }` for Antigravity (lazy loading by default).
+    /// Clears `"disabled": true` and strips legacy v1.1.0 auto-injected `"eager": true` flags
+    /// on `run`/`run_batch`/`session` (which hide tools on Antigravity Desktop 2.40+), while
+    /// preserving any other user-configured `tools` keys.
+    Antigravity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,8 +124,8 @@ pub enum RuntimeEnvRule {
 /// Tool-name style used when rendering wyldsh usage rules for a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleNaming {
-    /// Antigravity 2.0 eager MCP tools surfaced directly as `mcp_wyldsh_run`, `mcp_wyldsh_run_batch`, `mcp_wyldsh_session`.
-    AntigravityEager,
+    /// Antigravity 2.0 MCP tools: lazy `call_mcp_tool(ServerName="wyldsh", ToolName="run"|"run_batch"|"session")` by default (or direct `mcp_wyldsh_*` when eager).
+    Antigravity,
     /// Host surfaces wyldsh tools as `mcp__wyldsh__run` (Claude Code, DSH, Pi).
     DoubleUnderscore,
     /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__wyldsh_run`).
@@ -231,7 +233,7 @@ pub const AGENTS: &[AgentSpec] = &[
             detect_mode: DetectMode::AntigravityDual,
             kind: ConfigKindSpec::JsonServers {
                 path: MCP_SERVERS_PATH,
-                shape: JsonServerShape::AntigravityEager,
+                shape: JsonServerShape::Antigravity,
                 ensure_schema_version: None,
             },
         },
@@ -241,7 +243,7 @@ pub const AGENTS: &[AgentSpec] = &[
                 rel_path: &[".gemini", "config", "rules", "wyldsh.md"],
                 format: RuleFormat::OwnedFile {
                     always_on_frontmatter: true,
-                    naming: RuleNaming::AntigravityEager,
+                    naming: RuleNaming::Antigravity,
                 },
                 requires_dir: None,
             },
@@ -249,7 +251,7 @@ pub const AGENTS: &[AgentSpec] = &[
                 base: HomeBase::UserProfile,
                 rel_path: &[".gemini", "config", "skills", "wyldsh", "SKILL.md"],
                 format: RuleFormat::SkillFile {
-                    naming: RuleNaming::AntigravityEager,
+                    naming: RuleNaming::Antigravity,
                 },
                 requires_dir: None,
             },

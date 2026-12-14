@@ -55,7 +55,7 @@ Print `<WYLDSH_EXE>` first (`$env:LOCALAPPDATA\wyldsh\wyldsh.exe` — clients do
 
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
-| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary for Antigravity App `.gemini\antigravity`, `agy` CLI `.gemini\antigravity-cli`, and Antigravity IDE `.gemini\antigravity-ide`; existing legacy `.gemini\antigravity\mcp_config.json` preserved/updated)* | `%USERPROFILE%\.gemini\config\rules\wyldsh.md` (`always_on`) + `%USERPROFILE%\.gemini\config\skills\wyldsh\SKILL.md` (`/wyldsh`; `uninstall` also removes legacy `.gemini\antigravity\global_workflows\wyldsh.md`) |
+| **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` *(primary for Antigravity App `.gemini\antigravity`, `agy` CLI `.gemini\antigravity-cli`, and Antigravity IDE `.gemini\antigravity-ide`; legacy `.gemini\antigravity\mcp_config.json` used only when unified config does not exist yet)* | `%USERPROFILE%\.gemini\config\rules\wyldsh.md` (`always_on`) + `%USERPROFILE%\.gemini\config\skills\wyldsh\SKILL.md` (`/wyldsh`; `uninstall` also removes legacy `.gemini\antigravity\global_workflows\wyldsh.md`) |
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add wyldsh -- "<WYLDSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\wyldsh.md` or `CLAUDE.md` (`CLAUDE_CONFIG_DIR` moves all of these) |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/wyldsh.mdc` or `AGENTS.md` |
@@ -78,7 +78,7 @@ Print `<WYLDSH_EXE>` first (`$env:LOCALAPPDATA\wyldsh\wyldsh.exe` — clients do
 | **Qoder CLI** | `%QODER_CONFIG_DIR%\settings.json` *(default `%USERPROFILE%\.qoder\settings.json`)* | `%QODER_CONFIG_DIR%\AGENTS.md` |
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 
-Standard JSON clients (`Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
+Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
 ```json
 {
@@ -88,23 +88,7 @@ Standard JSON clients (`Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Wind
 }
 ```
 
-Antigravity 2.0 (`%USERPROFILE%\.gemini\config\mcp_config.json`; `"tools"` sets `"eager": true` on `run`, `run_batch`, and `session` so `mcp_wyldsh_*` tools load directly instead of lazy-loading via `call_mcp_tool`):
-
-```json
-{
-  "mcpServers": {
-    "wyldsh": {
-      "command": "<WYLDSH_EXE>",
-      "args": ["mcp"],
-      "tools": {
-        "run": { "eager": true },
-        "run_batch": { "eager": true },
-        "session": { "eager": true }
-      }
-    }
-  }
-}
-```
+> **Antigravity note:** Keep `wyldsh` in default lazy mode (no `"tools": { "...": { "eager": true } }` block). On Antigravity Desktop `v2.40+`, marking tools `"eager": true` suppresses `call_mcp_tool` lazy registration without exposing native `mcp_wyldsh_*` declarations, leaving all tools unreachable. Re-running `wyldsh install` automatically heals legacy v1.1.0 `"eager": true` entries.
 
 Oh-My-Pi (`%USERPROFILE%\.omp\agent\mcp.json`):
 

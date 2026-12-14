@@ -526,7 +526,8 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
         match cfg.detect_mode {
             DetectMode::AntigravityDual => {
                 // Antigravity 2.0 unified config (~/.gemini/config/mcp_config.json), plus
-                // legacy IDE fallback (~/.gemini/antigravity/mcp_config.json) if that file already exists.
+                // legacy IDE fallback (~/.gemini/antigravity/mcp_config.json) when no unified
+                // config exists yet (or during uninstall so stale legacy entries are cleaned).
                 let gemini_dir = homes.user_profile.join(".gemini");
                 let agy_cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
                 let agy_cfg_file = agy_cfg_dir.join(cfg.file_name);
@@ -547,11 +548,11 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     canonical_name: spec.display_name,
                     name: Cow::Borrowed(cfg.label),
                     default_preset: spec.default_preset,
-                    config_path: agy_cfg_file,
+                    config_path: agy_cfg_file.clone(),
                     detected,
                     kind: cfg.kind,
                 });
-                if agy_ide_file.is_file() {
+                if agy_ide_file.is_file() && (!agy_cfg_file.is_file() || !honor_pinned_profile) {
                     targets.push(AgentTarget {
                         id: spec.id,
                         canonical_name: spec.display_name,
@@ -645,10 +646,10 @@ fn render_antigravity_always_on_rule(
     }
     out.push_str("# wyldsh Usage (Windows)\n");
     out.push_str(
-        "- Use `mcp_wyldsh_run`, `mcp_wyldsh_run_batch`, and `mcp_wyldsh_session` instead of `run_command` for local searches, file/log inspection, git/build/test runs, warm PowerShell cmdlets (`Get-ChildItem`, `$env:`, `ps:`), and web doc fetches.\n",
+        "- Use `wyldsh` MCP (`run`, `run_batch`, `session` via `call_mcp_tool` with `ServerName: \"wyldsh\"`, or direct `mcp_wyldsh_*` when eager) instead of `run_command` for local searches, file/log inspection, git/build/test runs, warm PowerShell cmdlets (`Get-ChildItem`, `$env:`, `ps:`), and web doc fetches.\n",
     );
     out.push_str(
-        "- Batch independent lookups in 1 `mcp_wyldsh_run_batch` call; pass `compact: true`, `max_output_bytes`, or `outline`/`slice`/`rg --counts` to stay within context budgets.\n",
+        "- Batch independent lookups in 1 `run_batch` call; pass `compact: true`, `max_output_bytes`, or `outline`/`slice`/`rg --counts` to stay within context budgets.\n",
     );
     out.push_str(
         "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"wyldsh\"`); without MCP tools, run `wyldsh run \"<cmd>\"` or `wyldsh batch --stdin` via CLI.\n",
@@ -669,10 +670,10 @@ fn render_antigravity_always_on_rule(
 
 fn render_antigravity_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String {
     let (run_tool, batch_tool, session_tool) = match naming {
-        RuleNaming::AntigravityEager => (
-            "mcp_wyldsh_run",
-            "mcp_wyldsh_run_batch",
-            "mcp_wyldsh_session",
+        RuleNaming::Antigravity => (
+            "run` (`call_mcp_tool` `ServerName: \"wyldsh\"` / `mcp_wyldsh_run`)",
+            "run_batch",
+            "session",
         ),
         RuleNaming::DoubleUnderscore => (
             "mcp__wyldsh__run",
@@ -693,9 +694,18 @@ fn render_antigravity_skill_content(naming: RuleNaming, include_allow_shell: boo
     );
     out.push_str("# wyldsh Skill (Windows)\n\n");
     out.push_str("## MCP Tools\n");
-    out.push_str(&format!(
-        "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
-    ));
+    if naming == RuleNaming::Antigravity {
+        out.push_str(
+            "- Invoke via `call_mcp_tool` (`ServerName: \"wyldsh\"`, `ToolName: \"run\"|\"run_batch\"|\"session\"`) in default lazy mode, or directly as `mcp_wyldsh_run` / `mcp_wyldsh_run_batch` / `mcp_wyldsh_session` when eager.\n",
+        );
+        out.push_str(
+            "- `run`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n",
+        );
+    } else {
+        out.push_str(&format!(
+            "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
+        ));
+    }
     out.push_str(&format!(
         "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`, optional `reserve_output_bytes`).\n"
     ));
@@ -745,13 +755,13 @@ fn render_rule_content(
     include_allow_shell: bool,
 ) -> String {
     let mut out = String::new();
-    if always_on_frontmatter && naming != RuleNaming::AntigravityEager {
+    if always_on_frontmatter && naming != RuleNaming::Antigravity {
         out.push_str(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via wyldsh MCP.\"\n---\n\n",
         );
     }
     let (tools_list, batch_name, session_name, native_list) = match naming {
-        RuleNaming::AntigravityEager => {
+        RuleNaming::Antigravity => {
             return render_antigravity_always_on_rule(always_on_frontmatter, include_allow_shell);
         }
         RuleNaming::DoubleUnderscore => (
@@ -3375,7 +3385,7 @@ fn json_servers_has_wyldsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
         JsonServerShape::TypedStdio | JsonServerShape::StandardEnabled => {
             entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
         }
-        JsonServerShape::LocalArgv | JsonServerShape::AntigravityEager => {
+        JsonServerShape::LocalArgv | JsonServerShape::Antigravity => {
             entry.get("disabled").and_then(|b| b.as_bool()) != Some(true)
         }
     }
@@ -3477,7 +3487,7 @@ fn upsert_json_servers(
                 entry.insert("tools".to_string(), json!(["*"]));
             }
         }
-        JsonServerShape::AntigravityEager => {
+        JsonServerShape::Antigravity => {
             entry.insert(
                 "command".to_string(),
                 Value::String(command.to_string_lossy().into_owned()),
@@ -3489,17 +3499,30 @@ fn upsert_json_servers(
             if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
                 entry.remove("disabled");
             }
-            let mut tools = entry
-                .get("tools")
-                .and_then(|v| v.as_object())
-                .cloned()
-                .unwrap_or_default();
-            for tool_name in ["run", "run_batch", "session"] {
-                tools
-                    .entry(tool_name.to_string())
-                    .or_insert_with(|| json!({ "eager": true }));
+            // Auto-heal v1.1.0 configs: Antigravity Desktop 2.40+ suppresses lazy tool
+            // registration for entries marked `"eager": true` without exposing native
+            // `mcp_wyldsh_*` declarations, leaving tools unreachable. Strip `"eager": true`
+            // on wyldsh's built-in tools while preserving any other user customizations.
+            if let Some(tools) = entry.get_mut("tools").and_then(Value::as_object_mut) {
+                for tool_name in ["run", "run_batch", "session"] {
+                    let remove_tool = if let Some(tool_obj) =
+                        tools.get_mut(tool_name).and_then(Value::as_object_mut)
+                    {
+                        if tool_obj.get("eager").and_then(Value::as_bool) == Some(true) {
+                            tool_obj.remove("eager");
+                        }
+                        tool_obj.is_empty()
+                    } else {
+                        false
+                    };
+                    if remove_tool {
+                        tools.remove(tool_name);
+                    }
+                }
+                if tools.is_empty() {
+                    entry.remove("tools");
+                }
             }
-            entry.insert("tools".to_string(), Value::Object(tools));
         }
     }
     let wyldsh_val = Value::Object(entry);
@@ -5454,10 +5477,12 @@ mod tests {
             "Antigravity 2.0 must install canonical ~/.gemini/config/mcp_config.json"
         );
         let agy_val: Value = serde_json::from_str(&fs::read_to_string(&agy_cfg).unwrap()).unwrap();
-        assert_eq!(agy_val["mcpServers"]["wyldsh"]["tools"]["run"]["eager"], true);
+        assert!(agy_val["mcpServers"]["wyldsh"]["command"].is_string());
+        assert!(agy_val["mcpServers"]["wyldsh"].get("tools").is_none());
         let agy_ide_val: Value =
             serde_json::from_str(&fs::read_to_string(&agy_ide_cfg).unwrap()).unwrap();
-        assert_eq!(agy_ide_val["mcpServers"]["wyldsh"]["tools"]["run"]["eager"], true);
+        assert!(agy_ide_val["mcpServers"]["wyldsh"]["command"].is_string());
+        assert!(agy_ide_val["mcpServers"]["wyldsh"].get("tools").is_none());
 
         let codex_after_inst = fs::read_to_string(&codex_cfg).unwrap();
         assert!(!codex_after_inst.contains("root-old.exe"));
@@ -6890,13 +6915,12 @@ model:
 
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_wyldsh_cli_fallback() {
-        let agy_rule = render_rule_content(true, RuleNaming::AntigravityEager, true);
+        let agy_rule = render_rule_content(true, RuleNaming::Antigravity, true);
         assert!(agy_rule.starts_with("---\ntrigger: always_on\n"), "{agy_rule}");
-        assert!(agy_rule.contains("mcp_wyldsh_run"), "{agy_rule}");
-        assert!(agy_rule.contains("mcp_wyldsh_run_batch"), "{agy_rule}");
-        assert!(agy_rule.contains("mcp_wyldsh_session"), "{agy_rule}");
-        assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
+        assert!(agy_rule.contains("ServerName: \"wyldsh\""), "{agy_rule}");
+        assert!(agy_rule.contains("run_batch"), "{agy_rule}");
+        assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("wyldsh run"), "{agy_rule}");
         assert!(agy_rule.contains("wyldsh batch"), "{agy_rule}");
         assert!(agy_rule.contains("--stdin"), "{agy_rule}");
@@ -6908,16 +6932,15 @@ model:
             agy_rule.len()
         );
 
-        let agy_rule_no_hooks = render_rule_content(false, RuleNaming::AntigravityEager, false);
+        let agy_rule_no_hooks = render_rule_content(false, RuleNaming::Antigravity, false);
         assert!(!agy_rule_no_hooks.contains("trigger: always_on"), "{agy_rule_no_hooks}");
         assert!(!agy_rule_no_hooks.contains("# allow-shell"), "{agy_rule_no_hooks}");
-        assert!(agy_rule_no_hooks.contains("mcp_wyldsh_run"), "{agy_rule_no_hooks}");
+        assert!(agy_rule_no_hooks.contains("call_mcp_tool"), "{agy_rule_no_hooks}");
 
-        let agy_skill = render_antigravity_skill_content(RuleNaming::AntigravityEager, true);
+        let agy_skill = render_antigravity_skill_content(RuleNaming::Antigravity, true);
         assert!(agy_skill.starts_with("---\nname: wyldsh\ndescription:"), "{agy_skill}");
-        assert!(agy_skill.contains("mcp_wyldsh_run"), "{agy_skill}");
+        assert!(agy_skill.contains("call_mcp_tool"), "{agy_skill}");
         assert!(agy_skill.contains("mcp_wyldsh_run_batch"), "{agy_skill}");
-        assert!(agy_skill.contains("mcp_wyldsh_session"), "{agy_skill}");
         assert!(agy_skill.contains("jobs:"), "{agy_skill}");
         assert!(agy_skill.contains("$OUT_a"), "{agy_skill}");
         assert!(agy_skill.contains("outline"), "{agy_skill}");
@@ -6929,7 +6952,7 @@ model:
         assert!(agy_skill.contains("max_output_bytes"), "{agy_skill}");
         assert!(agy_skill.contains("# allow-shell"), "{agy_skill}");
         let agy_skill_no_hooks =
-            render_antigravity_skill_content(RuleNaming::AntigravityEager, false);
+            render_antigravity_skill_content(RuleNaming::Antigravity, false);
         assert!(!agy_skill_no_hooks.contains("# allow-shell"), "{agy_skill_no_hooks}");
 
         let claude_rule = render_rule_content(false, RuleNaming::DoubleUnderscore, true);
@@ -7628,6 +7651,25 @@ model:
         assert_eq!(agy_both[1].name, "Antigravity IDE");
         assert_eq!(agy_both[1].config_path, agy_ide_cfg);
 
+        // Once unified ~/.gemini/config/mcp_config.json exists, install targets only unified
+        // (avoiding duplicate entries), while uninstall (honor_pinned_profile=false) still sees both.
+        let unified_cfg = homes.user_profile.join(".gemini").join("config").join("mcp_config.json");
+        fs::create_dir_all(unified_cfg.parent().unwrap()).unwrap();
+        fs::write(&unified_cfg, "{}").unwrap();
+        let targets_unified_only = detect_targets(&homes);
+        let agy_unified: Vec<_> = targets_unified_only
+            .iter()
+            .filter(|t| t.id == "antigravity")
+            .collect();
+        assert_eq!(agy_unified.len(), 1);
+        assert_eq!(agy_unified[0].config_path, unified_cfg);
+        let targets_uninstall = detect_targets_with_opts(&homes, false);
+        let agy_uninstall: Vec<_> = targets_uninstall
+            .iter()
+            .filter(|t| t.id == "antigravity")
+            .collect();
+        assert_eq!(agy_uninstall.len(), 2);
+
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -7671,8 +7713,8 @@ model:
     }
 
     #[test]
-    fn antigravity_eager_preserves_jsonc_comments_and_user_tool_customizations_and_clears_disabled() {
-        let (base, homes) = temp_homes("agy_eager_jsonc");
+    fn antigravity_heals_v110_eager_tools_preserves_jsonc_and_custom_keys_and_clears_disabled() {
+        let (base, homes) = temp_homes("agy_lazy_heal_jsonc");
         let cfg_dir = homes.user_profile.join(".gemini").join("config");
         fs::create_dir_all(&cfg_dir).unwrap();
         let cfg_path = cfg_dir.join("mcp_config.json");
@@ -7688,6 +7730,8 @@ model:
             "      \"disabled\": true,\n",
             "      \"tools\": {\n",
             "        \"run\": { \"eager\": false, \"background\": true },\n",
+            "        \"run_batch\": { \"eager\": true },\n",
+            "        \"session\": { \"eager\": true, \"background\": \"off\" },\n",
             "        \"custom_tool\": { \"eager\": true }\n",
             "      }\n",
             "    },\n",
@@ -7697,14 +7741,14 @@ model:
         );
         fs::write(&cfg_path, initial).unwrap();
         assert!(
-            !json_servers_has_wyldsh(initial, &["mcpServers"], JsonServerShape::AntigravityEager),
+            !json_servers_has_wyldsh(initial, &["mcpServers"], JsonServerShape::Antigravity),
             "disabled: true must be treated as not configured"
         );
 
         upsert_json_servers(
             &cfg_path,
             &["mcpServers"],
-            JsonServerShape::AntigravityEager,
+            JsonServerShape::Antigravity,
             None,
             exe,
             &["mcp".into()],
@@ -7714,17 +7758,33 @@ model:
         let after_raw = fs::read_to_string(&cfg_path).unwrap();
         assert!(after_raw.contains("// Keep user comment"), "{after_raw}");
         assert!(
-            json_servers_has_wyldsh(&after_raw, &["mcpServers"], JsonServerShape::AntigravityEager)
+            json_servers_has_wyldsh(&after_raw, &["mcpServers"], JsonServerShape::Antigravity)
         );
         let val = parse_json_str(&after_raw).unwrap();
         let wyldsh = &val["mcpServers"]["wyldsh"];
         assert!(wyldsh.get("disabled").is_none());
         assert_eq!(wyldsh["tools"]["run"]["eager"], false);
         assert_eq!(wyldsh["tools"]["run"]["background"], true);
+        assert!(wyldsh["tools"].get("run_batch").is_none());
+        assert!(wyldsh["tools"]["session"].get("eager").is_none());
+        assert_eq!(wyldsh["tools"]["session"]["background"], "off");
         assert_eq!(wyldsh["tools"]["custom_tool"]["eager"], true);
-        assert_eq!(wyldsh["tools"]["run_batch"]["eager"], true);
-        assert_eq!(wyldsh["tools"]["session"]["eager"], true);
         assert_eq!(val["mcpServers"]["other"]["command"], "other.exe");
+
+        // Pure v1.1.0 auto-injected eager block should be stripped completely (no empty `tools`).
+        let v110 = r#"{"mcpServers":{"wyldsh":{"command":"old.exe","args":["mcp"],"tools":{"run":{"eager":true},"run_batch":{"eager":true},"session":{"eager":true}}}}}"#;
+        fs::write(&cfg_path, v110).unwrap();
+        upsert_json_servers(
+            &cfg_path,
+            &["mcpServers"],
+            JsonServerShape::Antigravity,
+            None,
+            exe,
+            &["mcp".into()],
+        )
+        .unwrap();
+        let healed = parse_json_str(&fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert!(healed["mcpServers"]["wyldsh"].get("tools").is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

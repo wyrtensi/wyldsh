@@ -15,7 +15,7 @@
 - `wyldsh run <cmd> [--cwd <dir>] [--timeout-ms <ms>]`: Run a single command in-process, via warm PowerShell 5.1, or externally
 - `wyldsh batch [cmds...] [--cwd <dir>] [--max-concurrency <n>] [--timeout-ms <ms>] [--stdin]`: Run parallel commands
 - `wyldsh doctor`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
-- `wyldsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>]`: Install binary + Start Menu `wyldsh.lnk`, patch MCP configs (`.wyldsh.bak`; Antigravity 2.0 detects App/CLI/IDE via `~/.gemini/config/mcp_config.json` with `tools.*.eager: true`), and optionally add `always_on` rules, `~/.gemini/config/skills/wyldsh/SKILL.md`, + `PreToolUse` hooks
+- `wyldsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>]`: Install binary + Start Menu `wyldsh.lnk`, patch MCP configs (`.wyldsh.bak`; Antigravity 2.0 detects App/CLI/IDE via `~/.gemini/config/mcp_config.json` in lazy mode and auto-heals legacy `tools.*.eager: true`), and optionally add `always_on` rules, `~/.gemini/config/skills/wyldsh/SKILL.md`, + `PreToolUse` hooks
 - `wyldsh uninstall [--dry-run]`: Remove MCP entries, rules, skills (including legacy Antigravity `global_workflows/wyldsh.md`), `wyldsh` hooks, and `wyldsh.lnk`
 - `wyldsh update [--check]`: Explicitly check for and apply SHA-256-verified GitHub release updates (never runs automatically)
 - `wyldsh hook <antigravity|claude-code|zcode>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `WYLDSH_DISABLE_HOOK=1` bypasses)
