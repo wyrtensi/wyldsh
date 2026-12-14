@@ -367,198 +367,41 @@ fn is_valid_jq_var_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
-const JQ_UNSUPPORTED_IDENTS: &[&str] = &[
-    "reduce", "foreach", "try", "catch", "def", "as", "label", "break", "import", "include",
-    "module", "sub", "gsub", "match", "capture", "scan", "splits", "walk", "while", "until",
-    "recurse", "paths", "leaf_paths", "getpath", "setpath", "delpaths", "del", "range", "limit",
-    "isempty", "indices", "index", "rindex", "ltrimstr", "rtrimstr", "tojson", "fromjson",
-    "transpose", "combinations", "floor", "ceil", "round", "fabs", "sqrt", "pow", "env", "input",
-    "inputs", "debug", "error", "builtins", "nth", "in",
-];
-
-const JQ_UNSUPPORTED_FORMATTERS: &[&str] = &[
-    "base64", "base64d", "uri", "csv", "tsv", "sh", "html", "text", "json",
-];
-
-fn jq_scan_string_unsupported(
-    src: &[u8],
-    i: &mut usize,
-    depth: usize,
-    bound_vars: &std::collections::HashSet<String>,
-) -> Option<String> {
-    *i += 1; // opening quote
-    while *i < src.len() {
-        match src[*i] {
-            b'"' => {
-                *i += 1;
-                return None;
-            }
-            b'\\' if src.get(*i + 1) == Some(&b'(') => {
-                *i += 2;
-                if let Some(f) = jq_scan_unsupported_range(src, i, depth + 1, true, bound_vars) {
-                    return Some(f);
-                }
-            }
-            b'\\' => *i += 2,
-            _ => *i += 1,
-        }
-    }
-    None
-}
-
-fn jq_scan_unsupported_range(
-    src: &[u8],
-    i: &mut usize,
-    depth: usize,
-    in_interp: bool,
-    bound_vars: &std::collections::HashSet<String>,
-) -> Option<String> {
-    if depth > MAX_JQ_DEPTH {
-        return None;
-    }
-    let mut paren_depth = usize::from(in_interp);
-    while *i < src.len() {
-        let c = src[*i];
-        match c {
-            b'#' => {
-                while *i < src.len() && src[*i] != b'\n' {
-                    *i += 1;
-                }
-            }
-            b'"' => {
-                if let Some(f) = jq_scan_string_unsupported(src, i, depth, bound_vars) {
-                    return Some(f);
-                }
-            }
-            b'(' if in_interp => {
-                paren_depth += 1;
-                *i += 1;
-            }
-            b')' if in_interp => {
-                paren_depth -= 1;
-                *i += 1;
-                if paren_depth == 0 {
-                    return None;
-                }
-            }
-            b'@' => {
-                let start = *i + 1;
-                let mut j = start;
-                while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'_') {
-                    j += 1;
-                }
-                if j > start {
-                    if let Ok(name) = std::str::from_utf8(&src[start..j]) {
-                        if JQ_UNSUPPORTED_FORMATTERS.contains(&name) {
-                            return Some(format!("@{name}"));
-                        }
-                    }
-                    *i = j;
-                } else {
-                    *i += 1;
-                }
-            }
-            b'$' => {
-                let start = *i + 1;
-                if src
-                    .get(start)
-                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-                {
-                    let mut j = start;
-                    while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'_') {
-                        j += 1;
-                    }
-                    if let Ok(name) = std::str::from_utf8(&src[start..j]) {
-                        if !bound_vars.contains(name) {
-                            return Some(format!("${name}"));
-                        }
-                    }
-                    *i = j;
-                } else {
-                    *i += 1;
-                }
-            }
-            b';' => return Some(";".into()),
-            b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'!' | b'<' | b'>' => {
-                if src[*i..].starts_with(b"//=") {
-                    return Some("//=".into());
-                }
-                match src.get(*i + 1) {
-                    Some(b'=') if matches!(c, b'|' | b'+' | b'-' | b'*' | b'/' | b'%') => {
-                        return Some(
-                            std::str::from_utf8(&src[*i..*i + 2])
-                                .unwrap_or("=")
-                                .to_string(),
-                        );
-                    }
-                    Some(b'=') if matches!(c, b'=' | b'!' | b'<' | b'>') => {
-                        *i += 2;
-                    }
-                    _ => {
-                        if c == b'=' {
-                            return Some("=".into());
-                        }
-                        *i += 1;
-                    }
-                }
-            }
-            _ if c.is_ascii_alphabetic() || c == b'_' => {
-                let start = *i;
-                while *i < src.len() && (src[*i].is_ascii_alphanumeric() || src[*i] == b'_') {
-                    *i += 1;
-                }
-                if let Ok(ident) = std::str::from_utf8(&src[start..*i]) {
-                    let prev = if start > 0 { Some(src[start - 1]) } else { None };
-                    let mut k = *i;
-                    while k < src.len() && src[k].is_ascii_whitespace() {
-                        k += 1;
-                    }
-                    let next = src.get(k).copied();
-                    if prev != Some(b'.')
-                        && next != Some(b':')
-                        && JQ_UNSUPPORTED_IDENTS.contains(&ident)
-                    {
-                        return Some(ident.to_string());
-                    }
-                }
-            }
-            _ => *i += 1,
-        }
-    }
-    None
-}
-
-/// Returns `Some(reason)` only for flags/features the builtin jq does not
-/// support but external jq handles. User syntax errors must return `None`
-/// so they surface as builtin errors (exit 3), never as external fallback.
+/// Pre-execution probe for the safe external fallback: a filter that uses jq features
+/// outside the built-in subset (`. as $x`, `reduce`, `def`, `@csv`, `$ENV`, `|=`, ...)
+/// or unsupported flags (`--slurpfile`, `-j`, ...) is handed to a real `jq` on `PATH`
+/// instead of failing. Runs before any input is read, so piped stdin stays unconsumed.
+/// Only unsupported flags and [`JqParseErrorKind::Unsupported`] qualify: syntax typos,
+/// depth-limit rejections, and wyldsh-specific flags (`--jsonc`, `--schema`) stay
+/// fail-closed in the built-in `jq`.
 pub(crate) fn check_jq_unsupported_expr(args: &[String]) -> Option<String> {
     let parsed = match PosixArgParser::parse("jq", JQ_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
-        Err(e) => {
-            return if e.contains("unsupported flag") {
-                Some(e)
-            } else {
-                None
-            };
-        }
+        Err(e) => return e.contains("unsupported flag").then_some(e),
     };
-    if parsed.has("help") {
+    if parsed.has("help") || parsed.has("jsonc") || parsed.has("schema") {
         return None;
     }
-    let mut bound_vars = std::collections::HashSet::new();
-    bound_vars.insert("ARGS".to_string());
-    for (_, val) in parsed.occurrences() {
-        if let ParsedValue::Pair(name, _) = val {
-            if is_valid_jq_var_name(name) {
-                bound_vars.insert(name.clone());
+    let mut vars: HashMap<String, Value> = HashMap::new();
+    vars.insert("ARGS".to_string(), Value::Null);
+    for (id, val) in parsed.occurrences() {
+        if matches!(id, "arg" | "argjson") {
+            if let ParsedValue::Pair(name, _) = val {
+                if is_valid_jq_var_name(name) && name != "ARGS" {
+                    vars.entry(name.clone()).or_insert(Value::Null);
+                }
             }
         }
     }
     let filter = parsed.positionals().first().map_or(".", String::as_str);
-    let bytes = filter.as_bytes();
-    let mut i = 0;
-    jq_scan_unsupported_range(bytes, &mut i, 0, false, &bound_vars)
-        .map(|feat| format!("unsupported jq filter ('{feat}')"))
+    let err = match parse_jq_expr(filter) {
+        Ok(ast) => validate_jq_vars(&ast, &vars).err()?,
+        Err(e) => e,
+    };
+    match err.kind() {
+        JqParseErrorKind::Unsupported(what) => Some(format!("unsupported jq filter ({what})")),
+        JqParseErrorKind::Syntax(_) => None,
+    }
 }
 
 pub(crate) fn run_jq_sync(
@@ -641,15 +484,17 @@ pub(crate) fn run_jq_sync(
         let f = if pos.len() > 1 { pos[1..].to_vec() } else { Vec::new() };
         (e, f)
     };
+    // Both error kinds exit 3; `Unsupported` renders with the
+    // `jq: unsupported in built-in jq:` prefix.
     let ast = match parse_jq_expr(&expr_str) {
         Ok(a) => a,
         Err(e) => {
-            let _ = stderr.write_line(&e);
+            let _ = stderr.write_line(&e.to_string());
             return 3;
         }
     };
     if let Err(e) = validate_jq_vars(&ast, &vars) {
-        let _ = stderr.write_line(&e);
+        let _ = stderr.write_line(&e.to_string());
         return 3;
     }
 
@@ -675,6 +520,9 @@ pub(crate) fn run_jq_sync(
                     return 2;
                 }
                 b
+            } else if crate::shell::fence::is_null_device(&t) {
+                // `/dev/null` / `NUL`: an empty input file, never a path lookup.
+                Vec::new()
             } else {
                 let full = match ctx.resolve_path(cwd, &t, PathAccess::Read) {
                     Ok(p) => p,
@@ -807,6 +655,8 @@ enum JqExpr {
     Comma(Box<JqExpr>, Box<JqExpr>),
     Field(String, bool),
     Index(Box<JqExpr>, bool),
+    /// `target[key]` or `target."k_\(.id)"`: evaluates both `target` and `key` against the same input.
+    Lookup(Box<(JqExpr, JqExpr)>, bool),
     Slice(Option<Box<JqExpr>>, Option<Box<JqExpr>>, bool),
     Iter(bool),
     Builtin(String, Option<Box<JqExpr>>),
@@ -815,19 +665,20 @@ enum JqExpr {
     ArrayCtor(Option<Box<JqExpr>>),
     ObjCtor(Vec<(JqKey, JqExpr)>),
     IfElse(Box<JqExpr>, Box<JqExpr>, Box<JqExpr>),
-    StrInterp(Vec<JqStrPart>),
+    /// `"text \(expr) text"`: string interpolation (each `Expr` part renders like `tostring`).
+    StrInterp(Box<[JqStrPart]>),
 }
 
 #[derive(Clone, Debug)]
 enum JqStrPart {
     Lit(String),
-    Expr(JqExpr),
+    Expr(Box<JqExpr>),
 }
 
 #[derive(Clone, Debug)]
 enum JqKey {
     Static(String),
-    Dynamic(JqExpr),
+    Dynamic(Box<JqExpr>),
 }
 
 impl Drop for JqExpr {
@@ -847,6 +698,10 @@ impl Drop for JqExpr {
                 JqExpr::Index(a, _) | JqExpr::Neg(a) => {
                     stack.push(std::mem::replace(a.as_mut(), JqExpr::Empty));
                 }
+                JqExpr::Lookup(pair, _) => {
+                    stack.push(std::mem::replace(&mut pair.0, JqExpr::Empty));
+                    stack.push(std::mem::replace(&mut pair.1, JqExpr::Empty));
+                }
                 JqExpr::Slice(a, b, _) => {
                     if let Some(x) = a {
                         stack.push(std::mem::replace(x.as_mut(), JqExpr::Empty));
@@ -863,7 +718,7 @@ impl Drop for JqExpr {
                 JqExpr::ObjCtor(entries) => {
                     for (k, v) in std::mem::take(entries) {
                         if let JqKey::Dynamic(ke) = k {
-                            stack.push(ke);
+                            stack.push(*ke);
                         }
                         stack.push(v);
                     }
@@ -874,9 +729,9 @@ impl Drop for JqExpr {
                     stack.push(std::mem::replace(e.as_mut(), JqExpr::Empty));
                 }
                 JqExpr::StrInterp(parts) => {
-                    for p in std::mem::take(parts) {
+                    for p in std::mem::take(parts).into_vec() {
                         if let JqStrPart::Expr(e) = p {
-                            stack.push(e);
+                            stack.push(*e);
                         }
                     }
                 }
@@ -889,6 +744,55 @@ impl Drop for JqExpr {
         }
     }
 }
+
+/// Why a jq filter failed to compile. Boxed to 8 bytes so deep recursive
+/// `Result<(JqExpr, usize), JqParseError>` debug stack frames fit inside tight
+/// 512 KiB / Windows ARM64 stacks.
+#[derive(Clone, Debug, PartialEq)]
+enum JqParseErrorKind {
+    Syntax(String),
+    Unsupported(&'static str),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct JqParseError(Box<JqParseErrorKind>);
+
+impl JqParseError {
+    #[allow(non_snake_case)]
+    fn Unsupported(what: &'static str) -> Self {
+        Self(Box::new(JqParseErrorKind::Unsupported(what)))
+    }
+
+    fn kind(&self) -> &JqParseErrorKind {
+        &self.0
+    }
+}
+
+impl From<String> for JqParseError {
+    fn from(msg: String) -> Self {
+        Self(Box::new(JqParseErrorKind::Syntax(msg)))
+    }
+}
+
+impl From<&str> for JqParseError {
+    fn from(msg: &str) -> Self {
+        Self(Box::new(JqParseErrorKind::Syntax(msg.to_string())))
+    }
+}
+
+impl std::fmt::Display for JqParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.kind() {
+            JqParseErrorKind::Syntax(msg) => f.write_str(msg),
+            JqParseErrorKind::Unsupported(what) => {
+                write!(f, "jq: unsupported in built-in jq: {what}")
+            }
+        }
+    }
+}
+
+const JQ_UNSUPPORTED_UPDATE: &str = "assignment/update operators (=, |=, +=, -=, *=, /=, %=, //=)";
+const JQ_UNSUPPORTED_FUNCTION: &str = "a function outside the built-in jq subset";
 
 #[derive(Clone, Debug, PartialEq)]
 enum JqStrPartRaw {
@@ -905,7 +809,7 @@ enum JqTokKind {
     UInt(u64),
     Float(f64),
     Str(String),
-    StrInterp(Vec<JqStrPartRaw>),
+    StrInterp(Box<[JqStrPartRaw]>),
     Pipe,
     Comma,
     Colon,
@@ -996,7 +900,7 @@ fn scan_jq_string_literal(src: &str, start: usize, depth: usize) -> Result<(JqTo
                     if chunk_start < i {
                         parts.push(JqStrPartRaw::Lit(decode_jq_str_chunk(&src[chunk_start..i])?));
                     }
-                    return Ok((JqTokKind::StrInterp(parts), i + 1));
+                    return Ok((JqTokKind::StrInterp(parts.into_boxed_slice()), i + 1));
                 }
                 let s = serde_json::from_str::<String>(&src[start..=i])
                     .map_err(|e| format!("jq: invalid string literal: {e}"))?;
@@ -1019,7 +923,7 @@ fn scan_jq_string_literal(src: &str, start: usize, depth: usize) -> Result<(JqTo
     Err("jq: unterminated string literal".into())
 }
 
-fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
+fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
     let mut toks = Vec::new();
     let bytes = src.as_bytes();
     let mut i = 0;
@@ -1077,7 +981,7 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
                     i += 1;
                 }
                 if i >= bytes.len() || !bytes[i].is_ascii_digit() {
-                    return Err(format!("jq: invalid number literal '{}'", &src[start..i]));
+                    return Err(format!("jq: invalid number literal '{}'", &src[start..i]).into());
                 }
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
@@ -1089,7 +993,7 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
                     .parse::<f64>()
                     .map_err(|_| format!("jq: invalid number '{num_str}'"))?;
                 if !f.is_finite() {
-                    return Err(format!("jq: non-finite number '{num_str}'"));
+                    return Err(format!("jq: non-finite number '{num_str}'").into());
                 }
                 JqTokKind::Float(f)
             } else if let Ok(v) = num_str.parse::<i64>() {
@@ -1101,7 +1005,7 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
                     .parse::<f64>()
                     .map_err(|_| format!("jq: invalid number '{num_str}'"))?;
                 if !f.is_finite() {
-                    return Err(format!("jq: non-finite number '{num_str}'"));
+                    return Err(format!("jq: non-finite number '{num_str}'").into());
                 }
                 JqTokKind::Float(f)
             };
@@ -1141,7 +1045,27 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
             continue;
         }
 
+        // Real jq syntax outside the built-in subset is `Unsupported` (host-`jq`
+        // fallback eligible), never a syntax error.
         let two = src.get(i..i + 2).unwrap_or("");
+        if src[i..].starts_with("//=") || matches!(two, "|=" | "+=" | "-=" | "*=" | "/=" | "%=") {
+            return Err(JqParseError::Unsupported(JQ_UNSUPPORTED_UPDATE));
+        }
+        match ch {
+            '=' if two != "==" => return Err(JqParseError::Unsupported(JQ_UNSUPPORTED_UPDATE)),
+            '.' if two == ".." => {
+                return Err(JqParseError::Unsupported("recursive descent `..`"));
+            }
+            ';' => {
+                return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
+            }
+            '@' => {
+                return Err(JqParseError::Unsupported(
+                    "`@format` strings (@csv, @tsv, @json, @base64, @uri, @html, @sh, ...)",
+                ));
+            }
+            _ => {}
+        }
         let kind = match two {
             "//" => {
                 i += 2;
@@ -1184,7 +1108,7 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
                     '*' => JqTokKind::Star,
                     '/' => JqTokKind::Slash,
                     '%' => JqTokKind::Percent,
-                    other => return Err(format!("jq: unexpected character '{other}'")),
+                    other => return Err(format!("jq: unexpected character '{other}'").into()),
                 }
             }
         };
@@ -1244,7 +1168,7 @@ impl JqParser {
         min_bp: u8,
         allow_comma: bool,
         depth: usize,
-    ) -> Result<(JqExpr, usize), String> {
+    ) -> Result<(JqExpr, usize), JqParseError> {
         if depth > MAX_JQ_DEPTH {
             return Err("jq: filter nesting exceeds maximum depth".into());
         }
@@ -1268,6 +1192,9 @@ impl JqParser {
                 JqTokKind::Star => (15, 16, "*"),
                 JqTokKind::Slash => (15, 16, "/"),
                 JqTokKind::Percent => (15, 16, "%"),
+                JqTokKind::Ident(id) if id == "as" => {
+                    return Err(JqParseError::Unsupported("`as` variable bindings / destructuring"));
+                }
                 _ => break,
             };
             if l_bp < min_bp {
@@ -1288,70 +1215,72 @@ impl JqParser {
     #[inline(never)]
     fn parse_str_interp(
         &mut self,
-        parts: Vec<JqStrPartRaw>,
+        parts: Box<[JqStrPartRaw]>,
         depth: usize,
-    ) -> Result<(JqExpr, usize), String> {
+    ) -> Result<(JqExpr, usize), JqParseError> {
+        if depth > MAX_JQ_DEPTH {
+            return Err("jq: filter nesting exceeds maximum depth".into());
+        }
         let mut out = Vec::with_capacity(parts.len());
         let mut max_child_h = 0usize;
-        for part in parts {
+        for part in parts.into_vec() {
             match part {
                 JqStrPartRaw::Lit(s) => out.push(JqStrPart::Lit(s)),
                 JqStrPartRaw::Expr(raw) => {
-                    if raw.trim().is_empty() {
-                        return Err("jq: empty interpolation expression".into());
-                    }
                     let toks = tokenize_jq(&raw)?;
                     if toks.is_empty() {
-                        return Err("jq: empty interpolation expression".into());
+                        return Err("jq: empty string interpolation".into());
                     }
                     let mut sub = JqParser { toks, pos: 0 };
                     let (expr, h) = sub.parse_expr(0, true, depth + 1)?;
                     if sub.pos != sub.toks.len() {
-                        return Err("jq: syntax error in filter".into());
+                        return Err("jq: syntax error in string interpolation".into());
                     }
                     max_child_h = max_child_h.max(h);
-                    out.push(JqStrPart::Expr(expr));
+                    out.push(JqStrPart::Expr(Box::new(expr)));
                 }
             }
         }
         Ok((
-            JqExpr::StrInterp(out),
+            JqExpr::StrInterp(out.into_boxed_slice()),
             Self::check_height(1 + max_child_h)?,
         ))
     }
 
-    #[inline(never)]
-    fn parse_dot(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
-        let (node, height) = if let Some(next_tok) = self.peek() {
-            if !next_tok.ws_before {
-                match &next_tok.kind {
-                    JqTokKind::Ident(name) | JqTokKind::Str(name) => {
-                        let name = name.clone();
-                        self.pos += 1;
-                        let opt = self.eat(&JqTokKind::Question);
-                        (JqExpr::Field(name, opt), 1)
-                    }
-                    JqTokKind::StrInterp(parts) => {
-                        let parts = parts.clone();
-                        self.pos += 1;
-                        let (expr, h) = self.parse_str_interp(parts, depth)?;
-                        let opt = self.eat(&JqTokKind::Question);
-                        let h = Self::check_height(1 + h)?;
-                        (JqExpr::Index(Box::new(expr), opt), h)
-                    }
-                    _ => (JqExpr::Identity, 1),
-                }
-            } else {
-                (JqExpr::Identity, 1)
-            }
-        } else {
-            (JqExpr::Identity, 1)
-        };
-        Ok((node, height))
+    /// `."k_\(.id)"` / `.a."k_\(.id)"`: an interpolated key is a dynamic index.
+    fn interp_index(
+        &mut self,
+        parts: Box<[JqStrPartRaw]>,
+        depth: usize,
+    ) -> Result<(JqExpr, usize), JqParseError> {
+        let (key, key_h) = self.parse_str_interp(parts, depth)?;
+        let opt = self.eat(&JqTokKind::Question);
+        Ok((JqExpr::Index(Box::new(key), opt), Self::check_height(1 + key_h)?))
     }
 
     #[inline(never)]
-    fn parse_neg(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_dot(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
+        let Some(next_tok) = self.peek().filter(|t| !t.ws_before) else {
+            return Ok((JqExpr::Identity, 1));
+        };
+        match &next_tok.kind {
+            JqTokKind::Ident(name) | JqTokKind::Str(name) => {
+                let name = name.clone();
+                self.pos += 1;
+                let opt = self.eat(&JqTokKind::Question);
+                Ok((JqExpr::Field(name, opt), 1))
+            }
+            JqTokKind::StrInterp(parts) => {
+                let parts = parts.clone();
+                self.pos += 1;
+                self.interp_index(parts, depth)
+            }
+            _ => Ok((JqExpr::Identity, 1)),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_neg(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         let (rhs, rhs_h) = self.parse_expr(17, true, depth + 1)?;
         match rhs {
             JqExpr::Literal(Value::Number(ref n)) => {
@@ -1370,7 +1299,7 @@ impl JqParser {
     }
 
     #[inline(never)]
-    fn parse_array_ctor(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_array_ctor(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         if self.eat(&JqTokKind::RBrack) {
             Ok((JqExpr::ArrayCtor(None), 1))
         } else {
@@ -1387,14 +1316,14 @@ impl JqParser {
     fn parse_obj_key(
         &mut self,
         depth: usize,
-    ) -> Result<(JqKey, usize, Option<JqExpr>), String> {
+    ) -> Result<(JqKey, usize, Option<JqExpr>), JqParseError> {
         let key_tok = self.next().ok_or_else(|| "jq: unmatched '{'".to_string())?;
         match key_tok.kind {
             JqTokKind::LParen => {
                 let (k_expr, k_h) = self.parse_expr(0, true, depth + 1)?;
                 self.expect(&JqTokKind::RParen, "jq: unmatched '(' in object key")?;
                 self.expect(&JqTokKind::Colon, "jq: expected ':' after dynamic object key")?;
-                Ok((JqKey::Dynamic(k_expr), k_h, None))
+                Ok((JqKey::Dynamic(Box::new(k_expr)), k_h, None))
             }
             JqTokKind::Ident(name) | JqTokKind::Str(name) => {
                 if self.eat(&JqTokKind::Colon) {
@@ -1406,25 +1335,25 @@ impl JqParser {
             JqTokKind::Var(name) => {
                 if self.eat(&JqTokKind::Colon) {
                     // `{$k: v}`: the key is the value of `$k` (must be a string at runtime)
-                    Ok((JqKey::Dynamic(JqExpr::Var(name)), 0, None))
+                    Ok((JqKey::Dynamic(Box::new(JqExpr::Var(name))), 0, None))
                 } else {
                     Ok((JqKey::Static(name.clone()), 1, Some(JqExpr::Var(name))))
                 }
             }
             JqTokKind::StrInterp(parts) => {
-                let (k_expr, k_h) = self.parse_str_interp(parts, depth)?;
+                let (k_expr, k_h) = self.parse_str_interp(parts, depth + 1)?;
                 self.expect(
                     &JqTokKind::Colon,
                     "jq: expected ':' after interpolated object key",
                 )?;
-                Ok((JqKey::Dynamic(k_expr), k_h, None))
+                Ok((JqKey::Dynamic(Box::new(k_expr)), k_h, None))
             }
             _ => Err("jq: expected object key".into()),
         }
     }
 
     #[inline(never)]
-    fn parse_obj_ctor(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_obj_ctor(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         let mut entries = Vec::new();
         let mut max_child_h = 0usize;
         if !self.eat(&JqTokKind::RBrace) {
@@ -1455,7 +1384,7 @@ impl JqParser {
     }
 
     #[inline(never)]
-    fn parse_if_expr(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_if_expr(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         let mut branches: Vec<(JqExpr, usize, JqExpr, usize)> = Vec::new();
         loop {
             if branches.len() >= MAX_JQ_DEPTH {
@@ -1464,7 +1393,7 @@ impl JqParser {
             let (cond, c_h) = self.parse_expr(0, true, depth + 1)?;
             match self.next() {
                 Some(t) if matches!(&t.kind, JqTokKind::Ident(s) if s == "then") => {}
-                _ => return Err("jq: expected 'then' in if expression".to_string()),
+                _ => return Err("jq: expected 'then' in if expression".into()),
             }
             let (then_br, t_h) = self.parse_expr(0, true, depth + 1)?;
             branches.push((cond, c_h, then_br, t_h));
@@ -1485,7 +1414,7 @@ impl JqParser {
         };
         match self.next() {
             Some(t) if matches!(&t.kind, JqTokKind::Ident(s) if s == "end") => {}
-            _ => return Err("jq: expected 'end' to close if expression".to_string()),
+            _ => return Err("jq: expected 'end' to close if expression".into()),
         }
         for (c, c_h, t, t_h) in branches.into_iter().rev() {
             acc_h = Self::check_height(1 + c_h.max(t_h).max(acc_h))?;
@@ -1495,7 +1424,7 @@ impl JqParser {
     }
 
     #[inline(never)]
-    fn parse_ident_expr(&mut self, name: String, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_ident_expr(&mut self, name: String, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         match name.as_str() {
             "null" => Ok((JqExpr::Literal(Value::Null), 1)),
             "true" => Ok((JqExpr::Literal(Value::Bool(true)), 1)),
@@ -1503,7 +1432,7 @@ impl JqParser {
             "empty" => Ok((JqExpr::Empty, 1)),
             "if" => self.parse_if_expr(depth),
             "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
-            | "add" | "min" | "max" | "to_entries" | "from_entries"
+            | "add" | "min" | "max" | "to_entries" | "from_entries" | "tojson" | "fromjson"
             | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase" | "ascii_upcase" => {
                 Ok((JqExpr::Builtin(name, None), 1))
             }
@@ -1520,7 +1449,7 @@ impl JqParser {
                 }
             }
             "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
-            | "startswith" | "endswith" | "test" | "split" | "join" => {
+            | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr" | "rtrimstr" => {
                 self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
                 self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
@@ -1529,12 +1458,21 @@ impl JqParser {
                     Self::check_height(1 + arg_h)?,
                 ))
             }
-            other => Err(format!("jq: unsupported filter '{other}'")),
+            "reduce" | "foreach" => Err(JqParseError::Unsupported("`reduce` / `foreach`")),
+            "try" | "catch" => Err(JqParseError::Unsupported("`try` / `catch`")),
+            "def" => Err(JqParseError::Unsupported("function definitions (`def`)")),
+            "label" | "break" | "import" | "include" | "module" => Err(JqParseError::Unsupported(
+                "`label` / `break` / `import` / `include` / `module`",
+            )),
+            "then" | "elif" | "else" | "end" | "as" | "and" | "or" => {
+                Err(format!("jq: syntax error: unexpected keyword '{name}'").into())
+            }
+            _ => Err(JqParseError::Unsupported(JQ_UNSUPPORTED_FUNCTION)),
         }
     }
 
     #[inline(never)]
-    fn parse_postfix_brack(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_postfix_brack(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         if self.eat(&JqTokKind::RBrack) {
             let opt = self.eat(&JqTokKind::Question);
             Ok((JqExpr::Iter(opt), 1))
@@ -1572,7 +1510,7 @@ impl JqParser {
     }
 
     #[inline(never)]
-    fn parse_postfix_dot(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_postfix_dot(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         let field_tok = self.next().ok_or_else(|| "jq: trailing '.' in path".to_string())?;
         if field_tok.ws_before {
             return Err("jq: unexpected whitespace after '.'".into());
@@ -1582,18 +1520,13 @@ impl JqParser {
                 let opt = self.eat(&JqTokKind::Question);
                 Ok((JqExpr::Field(n, opt), 1))
             }
-            JqTokKind::StrInterp(parts) => {
-                let (expr, h) = self.parse_str_interp(parts, depth)?;
-                let opt = self.eat(&JqTokKind::Question);
-                let h = Self::check_height(1 + h)?;
-                Ok((JqExpr::Index(Box::new(expr), opt), h))
-            }
+            JqTokKind::StrInterp(parts) => self.interp_index(parts, depth),
             _ => Err("jq: expected field name after '.'".into()),
         }
     }
 
     #[inline(never)]
-    fn parse_non_paren(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_non_paren(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         let tok = self.next().ok_or_else(|| "jq: unexpected end of filter".to_string())?;
         match tok.kind {
             JqTokKind::Dot => self.parse_dot(depth),
@@ -1625,30 +1558,40 @@ impl JqParser {
         mut expr: JqExpr,
         mut expr_h: usize,
         depth: usize,
-    ) -> Result<(JqExpr, usize), String> {
+    ) -> Result<(JqExpr, usize), JqParseError> {
         // Postfix chaining: `[...]`, `.field`, `.field?`, `[]?`
         while let Some(next_tok) = self.peek() {
             match &next_tok.kind {
                 JqTokKind::LBrack => {
                     self.pos += 1;
-                    let (stage, stage_h) = self.parse_postfix_brack(depth)?;
+                    let (mut stage, stage_h) = self.parse_postfix_brack(depth)?;
                     if matches!(expr, JqExpr::Identity) {
                         expr = stage;
                         expr_h = stage_h;
                     } else {
                         expr_h = Self::check_height(1 + expr_h.max(stage_h))?;
-                        expr = JqExpr::Pipe(Box::new(expr), Box::new(stage));
+                        expr = if let JqExpr::Index(ref mut key, opt) = stage {
+                            let k = std::mem::replace(key.as_mut(), JqExpr::Empty);
+                            JqExpr::Lookup(Box::new((expr, k)), opt)
+                        } else {
+                            JqExpr::Pipe(Box::new(expr), Box::new(stage))
+                        };
                     }
                 }
                 JqTokKind::Dot if !next_tok.ws_before => {
                     self.pos += 1;
-                    let (stage, stage_h) = self.parse_postfix_dot(depth)?;
+                    let (mut stage, stage_h) = self.parse_postfix_dot(depth)?;
                     if matches!(expr, JqExpr::Identity) {
                         expr = stage;
                         expr_h = stage_h;
                     } else {
                         expr_h = Self::check_height(1 + expr_h.max(stage_h))?;
-                        expr = JqExpr::Pipe(Box::new(expr), Box::new(stage));
+                        expr = if let JqExpr::Index(ref mut key, opt) = stage {
+                            let k = std::mem::replace(key.as_mut(), JqExpr::Empty);
+                            JqExpr::Lookup(Box::new((expr, k)), opt)
+                        } else {
+                            JqExpr::Pipe(Box::new(expr), Box::new(stage))
+                        };
                     }
                 }
                 _ => break,
@@ -1657,7 +1600,7 @@ impl JqParser {
         Ok((expr, expr_h))
     }
 
-    fn parse_prefix(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+    fn parse_prefix(&mut self, depth: usize) -> Result<(JqExpr, usize), JqParseError> {
         if depth > MAX_JQ_DEPTH {
             return Err("jq: filter nesting exceeds maximum depth".into());
         }
@@ -1668,18 +1611,26 @@ impl JqParser {
         } else {
             self.parse_non_paren(depth)?
         };
-        if matches!(
+        let (expr, expr_h) = if matches!(
             self.peek(),
             Some(t) if t.kind == JqTokKind::LBrack || (t.kind == JqTokKind::Dot && !t.ws_before)
         ) {
-            self.parse_postfix_loop(expr, expr_h, depth)
+            self.parse_postfix_loop(expr, expr_h, depth)?
         } else {
-            Ok((expr, expr_h))
+            (expr, expr_h)
+        };
+        // `.a?`, `.[]?`, `.[0]?` and `$x?` consume their own `?`; one left over is jq's
+        // generic error-suppression postfix (`keys?`, `(.a | tonumber)?`).
+        if self.peek().is_some_and(|t| t.kind == JqTokKind::Question) {
+            return Err(JqParseError::Unsupported(
+                "postfix `?` error suppression on expressions",
+            ));
         }
+        Ok((expr, expr_h))
     }
 }
 
-fn parse_jq_expr(raw: &str) -> Result<JqExpr, String> {
+fn parse_jq_expr(raw: &str) -> Result<JqExpr, JqParseError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("jq: empty filter".into());
@@ -2011,13 +1962,17 @@ fn jq_eval_binop(op: &str, lv: &Value, rv: &Value) -> Result<Value, String> {
     }
 }
 
-fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), String> {
+fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), JqParseError> {
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
         match node {
             JqExpr::Var(name) => {
                 if !vars.contains_key(name) {
-                    return Err(format!("jq: ${name} is not defined"));
+                    // jq's own predefined variables are features, not typos.
+                    if matches!(name.as_str(), "ENV" | "__loc__" | "__prog_args") {
+                        return Err(JqParseError::Unsupported("`$ENV` / `$__loc__` built-in variables"));
+                    }
+                    return Err(format!("jq: ${name} is not defined").into());
                 }
             }
             JqExpr::Identity
@@ -2030,6 +1985,10 @@ fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), 
                 stack.push(a);
             }
             JqExpr::Index(a, _) | JqExpr::Neg(a) => stack.push(a),
+            JqExpr::Lookup(pair, _) => {
+                stack.push(&pair.1);
+                stack.push(&pair.0);
+            }
             JqExpr::Slice(a, b, _) => {
                 if let Some(x) = b {
                     stack.push(x);
@@ -2080,7 +2039,7 @@ pub(crate) fn eval_jq_json_str(
     compact_output: bool,
     abort: &AtomicBool,
 ) -> Result<String, String> {
-    let expr = parse_jq_expr(filter)?;
+    let expr = parse_jq_expr(filter).map_err(|e| e.to_string())?;
     let input: Value =
         serde_json::from_str(json_str).map_err(|e| format!("JSON parse error: {e}"))?;
     let vals = eval_jq_with_vars(&expr, &input, &HashMap::new(), abort)?;
@@ -2113,6 +2072,44 @@ fn eval_jq_with_vars(
     eval_jq_depth(expr, input, 0, vars, abort)
 }
 
+fn jq_index_into(
+    target: &Value,
+    key: &Value,
+    opt: bool,
+    out: &mut Vec<Value>,
+) -> Result<(), String> {
+    match (target, key) {
+        (Value::Array(arr), Value::Number(n)) => {
+            let Some(idx) = n.as_i64().map(|x| x as isize) else {
+                if opt {
+                    return Ok(());
+                }
+                return Err("jq: invalid array index".into());
+            };
+            let len = arr.len() as isize;
+            let norm = if idx < 0 { len + idx } else { idx };
+            if norm >= 0 && (norm as usize) < arr.len() {
+                out.push(arr[norm as usize].clone());
+            } else {
+                out.push(Value::Null);
+            }
+        }
+        (Value::Object(m), Value::String(s)) => {
+            out.push(m.get(s).cloned().unwrap_or(Value::Null));
+        }
+        (Value::Null, _) => out.push(Value::Null),
+        _ if opt => {}
+        _ => {
+            return Err(format!(
+                "jq: cannot index {} with {}",
+                jq_type_name(target),
+                jq_type_name(key)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn eval_jq_depth(
     expr: &JqExpr,
     input: &Value,
@@ -2137,7 +2134,7 @@ fn eval_jq_depth(
             .ok_or_else(|| format!("jq: ${name} is not defined")),
         JqExpr::StrInterp(parts) => {
             let mut acc = vec![String::new()];
-            for part in parts {
+            for part in parts.as_ref() {
                 match part {
                     JqStrPart::Lit(s) => {
                         for a in &mut acc {
@@ -2149,20 +2146,22 @@ fn eval_jq_depth(
                         if vals.is_empty() {
                             return Ok(Vec::new());
                         }
-                        if vals.len() == 1 {
-                            let s = jq_value_to_string(&vals[0]);
+                        if let [only] = vals.as_slice() {
+                            let s = jq_value_to_string(only);
                             for a in &mut acc {
                                 a.push_str(&s);
                             }
                         } else {
-                            let mut next = Vec::with_capacity(acc.len() * vals.len());
+                            let rendered: Vec<String> = vals.iter().map(jq_value_to_string).collect();
+                            let mut next = Vec::with_capacity(acc.len().saturating_mul(rendered.len()));
                             for a in &acc {
-                                for v in &vals {
-                                    if abort.load(Ordering::Relaxed) {
-                                        return Err("jq: aborted".into());
-                                    }
-                                    let mut s = a.clone();
-                                    s.push_str(&jq_value_to_string(v));
+                                if abort.load(Ordering::Relaxed) {
+                                    return Err("jq: aborted".into());
+                                }
+                                for r in &rendered {
+                                    let mut s = String::with_capacity(a.len() + r.len());
+                                    s.push_str(a);
+                                    s.push_str(r);
                                     next.push(s);
                                 }
                             }
@@ -2224,35 +2223,19 @@ fn eval_jq_depth(
         JqExpr::Index(idx_expr, opt) => {
             let idxs = eval_jq_depth(idx_expr, input, depth + 1, vars, abort)?;
             let mut out = Vec::with_capacity(idxs.len());
-            for k in idxs {
-                match (input, &k) {
-                    (Value::Array(arr), Value::Number(n)) => {
-                        let Some(idx) = n.as_i64().map(|x| x as isize) else {
-                            if *opt {
-                                continue;
-                            }
-                            return Err("jq: invalid array index".into());
-                        };
-                        let len = arr.len() as isize;
-                        let norm = if idx < 0 { len + idx } else { idx };
-                        if norm >= 0 && (norm as usize) < arr.len() {
-                            out.push(arr[norm as usize].clone());
-                        } else {
-                            out.push(Value::Null);
-                        }
-                    }
-                    (Value::Object(m), Value::String(s)) => {
-                        out.push(m.get(s).cloned().unwrap_or(Value::Null));
-                    }
-                    (Value::Null, _) => out.push(Value::Null),
-                    _ if *opt => {}
-                    _ => {
-                        return Err(format!(
-                            "jq: cannot index {} with {}",
-                            jq_type_name(input),
-                            jq_type_name(&k)
-                        ));
-                    }
+            for k in &idxs {
+                jq_index_into(input, k, *opt, &mut out)?;
+            }
+            Ok(out)
+        }
+        JqExpr::Lookup(pair, opt) => {
+            let (target_expr, key_expr) = pair.as_ref();
+            let targets = eval_jq_depth(target_expr, input, depth + 1, vars, abort)?;
+            let keys = eval_jq_depth(key_expr, input, depth + 1, vars, abort)?;
+            let mut out = Vec::with_capacity(targets.len().saturating_mul(keys.len()));
+            for t in &targets {
+                for k in &keys {
+                    jq_index_into(t, k, *opt, &mut out)?;
                 }
             }
             Ok(out)
@@ -2466,6 +2449,13 @@ fn eval_jq_depth(
             "type" => Ok(vec![Value::String(jq_type_name(input).into())]),
             "not" => Ok(vec![Value::Bool(!jq_truthy(input))]),
             "tostring" => Ok(vec![Value::String(jq_value_to_string(input))]),
+            "tojson" => Ok(vec![Value::String(serde_json::to_string(input).unwrap_or_default())]),
+            "fromjson" => match input {
+                Value::String(s) => serde_json::from_str::<Value>(s)
+                    .map(|v| vec![v])
+                    .map_err(|e| format!("jq: fromjson: cannot parse {s:?} as JSON: {e}")),
+                _ => Err(format!("jq: fromjson requires string, got {}", jq_type_name(input))),
+            },
             "tonumber" => match input {
                 Value::Number(_) => Ok(vec![input.clone()]),
                 Value::String(s) => {
@@ -2750,6 +2740,27 @@ fn eval_jq_depth(
                     out.push(Value::Bool(ok));
                 }
                 Ok(out)
+            }
+            "ltrimstr" | "rtrimstr" => {
+                let Some(sub) = arg else {
+                    return Ok(vec![input.clone()]);
+                };
+                let affixes = eval_jq_depth(sub, input, depth + 1, vars, abort)?;
+                Ok(affixes
+                    .iter()
+                    .map(|affix| match (input, affix) {
+                        (Value::String(s), Value::String(a)) => {
+                            let trimmed = if name == "ltrimstr" {
+                                s.strip_prefix(a.as_str())
+                            } else {
+                                s.strip_suffix(a.as_str())
+                            };
+                            trimmed.map_or_else(|| input.clone(), |t| Value::String(t.to_string()))
+                        }
+                        // jq: non-string input or affix passes the input through unchanged
+                        _ => input.clone(),
+                    })
+                    .collect())
             }
             "ascii_downcase" | "ascii_upcase" => match input {
                 Value::String(s) => Ok(vec![Value::String(if name == "ascii_downcase" {
@@ -3390,6 +3401,10 @@ pub(crate) fn run_outline_sync(
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (124, String::new(), String::new());
         }
+        if crate::shell::fence::is_null_device(t) {
+            // `/dev/null` / `NUL`: an empty file has no declarations to outline.
+            continue;
+        }
         let full = match ctx.resolve_path(cwd, t, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -3674,15 +3689,21 @@ pub(crate) fn run_slice_sync(
             code = 1;
             continue;
         };
-        let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
-            Ok(p) => p,
-            Err(msg) => {
-                err.push_str(&format!("{msg}\n"));
-                code = 1;
-                continue;
-            }
+        let read = if crate::shell::fence::is_null_device(file_str) {
+            // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
+            Ok(std::sync::Arc::new(Vec::new()))
+        } else {
+            let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
+                Ok(p) => p,
+                Err(msg) => {
+                    err.push_str(&format!("{msg}\n"));
+                    code = 1;
+                    continue;
+                }
+            };
+            workspace_cache::global().read_file_verified(&full)
         };
-        match workspace_cache::global().read_file_verified(&full) {
+        match read {
             Ok(bytes) => {
                 if idx > 0 {
                     out.push('\n');
@@ -3770,7 +3791,7 @@ mod tests {
         let ev = |filter: &str, doc: &Value| {
             eval_jq(&parse_jq_expr(filter).unwrap(), doc, &no_abort).unwrap()
         };
-        let doc: Value = serde_json::json!({"a": 5, "b": "x", "id": 7, "v": "ok", "x": {"y": 9}, "obj": {"k_7": 1, "id": 7}, "k_7": "dyn"}).into();
+        let doc: Value = serde_json::json!({"a": 5, "b": "x", "id": 7, "v": "ok", "x": {"y": 9}, "obj": {"k_7": 1}, "k_7": "dyn"}).into();
 
         // Basic and multi-part interpolation.
         assert_eq!(ev(r#""v=\(.a)""#, &doc), vec![serde_json::json!("v=5")]);
@@ -3869,6 +3890,37 @@ mod tests {
         assert!(validate_jq_vars(&ast_unbound, &vars).is_err());
     }
 
+    fn test_ctx() -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Runs the built-in jq directly (no host-`jq` fallback) with an empty stdin.
+    fn run_jq_direct(args: &[&str], cwd: &Path) -> (i32, String, String) {
+        let ctx = test_ctx();
+        let (stdin_r, stdin_w) = deno_task_shell::pipe();
+        drop(stdin_w);
+        let (out_r, mut out_w) = deno_task_shell::pipe();
+        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let code = run_jq_sync(&args, cwd, &ctx, stdin_r, &mut out_w, &mut err_w);
+        drop(out_w);
+        drop(err_w);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        out_r.pipe_to(&mut out).unwrap();
+        err_r.pipe_to(&mut err).unwrap();
+        (
+            code,
+            String::from_utf8_lossy(&out).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&err).into_owned(),
+        )
+    }
+
     #[test]
     fn jq_unsupported_expr_whitelist() {
         let has = |args: &[&str]| {
@@ -3884,25 +3936,241 @@ mod tests {
         assert!(has(&["try .a catch .b"]));
         assert!(has(&[r#"sub("a"; "b")"#]));
         assert!(has(&["@csv"]));
-        assert!(has(&["$x"]));
+        assert!(has(&["$ENV.PATH"]));
+        assert!(has(&["$__loc__"]));
         assert!(has(&[".a |= . + 1"]));
         assert!(has(&[".a = 1"]));
+        assert!(has(&[".."]));
+        assert!(has(&["keys?"]));
+        assert!(has(&["(.a | tonumber)?"]));
+        assert!(has(&["unique_by(.a)"]));
         assert!(has(&[r#""\(.a | @csv)""#]));
-        // Misses: bound --arg/--argjson vars, field lookalikes, interpolation bodies, syntax errors.
+        // Misses: bound --arg/--argjson vars, field lookalikes, interpolation bodies, syntax errors,
+        // undefined user vars (typo), wyldsh-only flags (--jsonc/--schema).
         assert!(!has(&["--arg", "x", "1", "$x"]));
         assert!(!has(&["--argjson", "x", "1", r#""val=\($x)""#]));
+        assert!(!has(&["--arg", "ENV", "x", "$ENV"]));
         assert!(!has(&["$ARGS.named"]));
+        assert!(!has(&["$x"]));
         assert!(!has(&[".try"]));
         assert!(!has(&[".sub"]));
         assert!(!has(&["{reduce: 1}"]));
         assert!(!has(&["{ reduce : .reduce }"]));
+        assert!(!has(&["{try}"]));
         assert!(!has(&[r#""\(.a)""#]));
         assert!(!has(&[".a +"]));
         assert!(!has(&["\"\\(.a"]));
-        assert!(!has(&["totally_bogus_fn"]));
         assert!(!has(&["--help"]));
+        assert!(!has(&["--jsonc", "."]));
+        assert!(!has(&["--schema", "."]));
         assert!(!has(&[".a == 1"]));
-        assert!(!has(&[".a | tostring"]));
+        assert!(!has(&[".a | tostring | ltrimstr(\"x\")"]));
+    }
+
+    #[test]
+    fn jq_parse_errors_split_unsupported_features_from_syntax_typos() {
+        let reason = |args: &[&str]| {
+            check_jq_unsupported_expr(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        };
+        let mut base_vars: HashMap<String, Value> = HashMap::new();
+        base_vars.insert("ARGS".to_string(), Value::Null);
+        let compile = |f: &str| {
+            parse_jq_expr(f).and_then(|ast| validate_jq_vars(&ast, &base_vars).map(|()| ast))
+        };
+
+        for f in [
+            ". as $v | $v",
+            "reduce .[] as $x (0; . + $x)",
+            "foreach .[] as $x (0; .)",
+            "try .a catch .b",
+            "def f: .; f",
+            "label $out | 1",
+            ".[] | @csv",
+            "@base64",
+            ".a |= 1",
+            ".a += 1",
+            ".a -= 1",
+            ".a *= 2",
+            ".a /= 2",
+            ".a %= 2",
+            ".a //= 3",
+            ".a = 1",
+            "..",
+            ".. | numbers",
+            "keys?",
+            "(.a | tonumber)?",
+            "$ENV.PATH",
+            "$__loc__",
+            "env",
+            r#"sub("a"; "b")"#,
+            r#"test("a"; "i")"#,
+            "unique_by(.a)",
+            "lenght",
+            r#""\(.a | @csv)""#,
+            r#""\(. as $x | $x)""#,
+        ] {
+            let r = reason(&[f]);
+            assert!(
+                r.as_deref().is_some_and(|s| s.starts_with("unsupported jq filter (")),
+                "filter `{f}` -> {r:?}"
+            );
+            match compile(f) {
+                Err(e) if matches!(e.kind(), JqParseErrorKind::Unsupported(_)) => assert!(
+                    e.to_string().starts_with("jq: unsupported in built-in jq: "),
+                    "{e}"
+                ),
+                other => panic!("filter `{f}`: expected Unsupported, got {other:?}"),
+            }
+        }
+
+        for f in [
+            ".a +",
+            ".[",
+            "[1, 2",
+            "{a: 1",
+            "\"unterminated",
+            "select()",
+            ".a ]",
+            "1 +* 2",
+            "!true",
+            "if . then 1",
+            ". then",
+            "$",
+            r#""\(.a""#,
+            r#""\()""#,
+            r#""\(.a +)""#,
+        ] {
+            assert_eq!(reason(&[f]), None, "filter `{f}` must not fall back");
+            assert!(
+                matches!(
+                    compile(f).as_ref().map_err(|e| e.kind()),
+                    Err(JqParseErrorKind::Syntax(_))
+                ),
+                "filter `{f}`"
+            );
+        }
+
+        let mut nested = ".a".to_string();
+        for _ in 0..80 {
+            nested = format!("\"\\({nested})\"");
+        }
+        assert_eq!(reason(&[nested.as_str()]), None);
+        assert!(matches!(
+            parse_jq_expr(&nested).as_ref().map_err(|e| e.kind()),
+            Err(JqParseErrorKind::Syntax(m)) if m.contains("maximum depth")
+        ));
+    }
+
+    #[test]
+    fn jq_tojson_fromjson_and_trimstr_builtins() {
+        let no_abort = AtomicBool::new(false);
+        let ev = |filter: &str, doc: &Value| {
+            eval_jq(&parse_jq_expr(filter).unwrap(), doc, &no_abort)
+        };
+        let doc: Value =
+            serde_json::json!({"s": "foobar", "j": "{\"a\":[1,2]}", "n": 3, "bad": "{x"}).into();
+        assert_eq!(ev(".n | tojson", &doc).unwrap(), vec![serde_json::json!("3")]);
+        assert_eq!(ev(".s | tojson", &doc).unwrap(), vec![serde_json::json!("\"foobar\"")]);
+        assert_eq!(
+            ev(r#"{a: [1, "x"]} | tojson"#, &doc).unwrap(),
+            vec![serde_json::json!("{\"a\":[1,\"x\"]}")]
+        );
+        assert_eq!(ev(".j | fromjson | .a[1]", &doc).unwrap(), vec![serde_json::json!(2)]);
+        assert_eq!(
+            ev(r#"[1, "x", null] | tojson | fromjson"#, &doc).unwrap(),
+            vec![serde_json::json!([1, "x", null])]
+        );
+        assert!(ev(".bad | fromjson", &doc).is_err());
+        assert!(ev(".n | fromjson", &doc).is_err());
+        assert_eq!(
+            ev(
+                r#".s | ltrimstr("foo"), rtrimstr("bar"), ltrimstr("bar"), rtrimstr("foo"), ltrimstr(1)"#,
+                &doc
+            )
+            .unwrap(),
+            vec![
+                serde_json::json!("bar"),
+                serde_json::json!("foo"),
+                serde_json::json!("foobar"),
+                serde_json::json!("foobar"),
+                serde_json::json!("foobar"),
+            ]
+        );
+        assert_eq!(ev(r#".n | ltrimstr("3")"#, &doc).unwrap(), vec![serde_json::json!(3)]);
+        assert!(parse_jq_expr("ltrimstr").is_err(), "ltrimstr requires an argument");
+    }
+
+    #[test]
+    fn jq_cli_interpolates_vars_reads_dev_null_and_labels_unsupported() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_jq_interp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("rows.json"), "{\"id\":7}\n{\"id\":8}\n").unwrap();
+
+        let (code, out, err) =
+            run_jq_direct(&["-r", "--arg", "x", "hi", r#""\($x)\t\(.id)""#, "rows.json"], &dir);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "hi\t7\nhi\t8\n");
+
+        let (code, out, err) =
+            run_jq_direct(&["-c", "--arg", "k", "name", r#"{"\($k)_\(.id)": .id}"#, "rows.json"], &dir);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(out, "{\"name_7\":7}\n{\"name_8\":8}\n");
+
+        for null_dev in ["/dev/null", "NUL"] {
+            let (code, out, err) = run_jq_direct(&[".", null_dev], &dir);
+            assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "{null_dev}");
+            let (code, out, err) = run_jq_direct(&["-c", "-s", ".", null_dev], &dir);
+            assert_eq!((code, out.as_str()), (0, "[]\n"), "{null_dev} err={err}");
+        }
+        let (code, out, err) = run_jq_direct(&["-r", ".id", "rows.json", "/dev/null"], &dir);
+        assert_eq!((code, out.as_str()), (0, "7\n8\n"), "err={err}");
+
+        let (code, _, err) = run_jq_direct(&["-n", "[1,2] | @csv"], &dir);
+        assert_eq!(code, 3);
+        assert!(err.starts_with("jq: unsupported in built-in jq:"), "err={err}");
+        let (code, _, err) = run_jq_direct(&["-n", "$ENV.PATH"], &dir);
+        assert_eq!(code, 3);
+        assert!(err.starts_with("jq: unsupported in built-in jq:"), "err={err}");
+        let (code, _, err) = run_jq_direct(&["-n", "1 +"], &dir);
+        assert_eq!(code, 3);
+        assert!(!err.contains("unsupported in built-in jq"), "err={err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outline_and_slice_treat_dev_null_as_empty_and_markdown_uses_shared_fences() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_outline_devnull_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("doc.md"),
+            "# Intro\n```code``` inline span\n\t# tab indented not heading\n## Section Two\n```\n# in fence\n```\n### After\n",
+        )
+        .unwrap();
+        let ctx = test_ctx();
+
+        let (code, out, err) = run_outline_sync(&["doc.md".into()], &dir, &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert!(out.contains("doc.md:1: # Intro"), "out={out}");
+        assert!(out.contains("doc.md:4: ## Section Two"), "out={out}");
+        assert!(out.contains("doc.md:8: ### After"), "out={out}");
+        assert!(!out.contains("tab indented"), "out={out}");
+        assert!(!out.contains("in fence"), "out={out}");
+        assert!(is_markdown_heading("   # three spaces"));
+        assert!(!is_markdown_heading("\t# tab"));
+        assert!(!is_markdown_heading("    # four spaces"));
+
+        for null_dev in ["/dev/null", "NUL"] {
+            let (code, out, err) = run_outline_sync(&[null_dev.into()], &dir, &ctx);
+            assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""), "outline {null_dev}");
+            let (code, out, err) = run_slice_sync(&[format!("{null_dev}:1-5")], &dir, &ctx);
+            assert_eq!(code, 0, "slice {null_dev} err={err}");
+            assert!(out.contains("(of 0, past EOF)"), "slice {null_dev} out={out}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

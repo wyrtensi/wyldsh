@@ -18,8 +18,8 @@ use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root, check_path_within_root,
-    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
-    raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
+    is_null_device, is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci,
+    paths_equal_ci, raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 use super::ExecStats;
@@ -230,6 +230,8 @@ pub(crate) fn read_text_inputs(
                 return Err(2);
             }
             Arc::new(buf)
+        } else if is_null_device(&f) {
+            Arc::new(Vec::new())
         } else {
             let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
                 Ok(p) => p,
@@ -404,10 +406,11 @@ pub(super) fn run_ls_sync(
         }
     }
 
+    let fmt = LsFmt::new();
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
         for (name, _path, meta, is_sym) in &files {
-            format_ls_entry(&mut out, name, meta, *is_sym, opts);
+            format_ls_entry(&mut out, name, meta, *is_sym, opts, &fmt);
         }
     }
 
@@ -427,10 +430,32 @@ pub(super) fn run_ls_sync(
             show_headers,
             &mut visited,
             ctx,
+            &fmt,
         );
     }
 
     Ok((exit_code, out, err))
+}
+
+/// Per-invocation `ls -l` constants, computed once instead of per entry.
+struct LsFmt {
+    owner: String,
+    now_secs: i64,
+}
+
+impl LsFmt {
+    fn new() -> Self {
+        let owner = std::env::var("USERNAME")
+            .ok()
+            .map(|u| u.trim().replace(char::is_whitespace, "_"))
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "user".to_string());
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        Self { owner, now_secs }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -444,6 +469,7 @@ fn list_dir_recursive(
     show_header: bool,
     visited: &mut HashSet<PathBuf>,
     ctx: &ExecCtx,
+    fmt: &LsFmt,
 ) {
     if opts.recursive {
         if let Ok(canon) = canonicalize_clean(dir_path) {
@@ -497,9 +523,9 @@ fn list_dir_recursive(
     sort_ls_entries(&mut entries, opts);
     let mut subdirs = Vec::new();
     for (name, path, meta, is_sym) in &entries {
-        format_ls_entry(out, name, meta, *is_sym, opts);
+        format_ls_entry(out, name, meta, *is_sym, opts, fmt);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
-            if is_reparse_or_symlink(meta) {
+            if *is_sym {
                 continue;
             }
             if let Some(ref root_dir) = ctx.root {
@@ -528,6 +554,7 @@ fn list_dir_recursive(
             true,
             visited,
             ctx,
+            fmt,
         );
     }
 }
@@ -589,6 +616,7 @@ fn format_ls_entry(
     meta: &fs::Metadata,
     entry_is_sym: bool,
     opts: LsOpts,
+    fmt: &LsFmt,
 ) {
     let is_sym = (opts.long || opts.classify) && entry_is_sym;
     let suffix = if opts.classify {
@@ -631,9 +659,14 @@ fn format_ls_entry(
     let mtime = meta
         .modified()
         .ok()
-        .map(format_system_time)
-        .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
+        .map(|st| format_ls_mtime(st, fmt.now_secs))
+        .unwrap_or_else(|| "??? ?? ??:??".to_string());
+    // GNU field order: perms, links, owner, group, size, mtime, name — so
+    // `awk '{print $5}'` reads the size exactly like on Linux.
+    let owner = &fmt.owner;
+    out.push_str(&format!(
+        "{kind}{ro}{ro}{ro} 1 {owner} group {size_str:>8} {mtime} {name}{suffix}\n"
+    ));
 }
 
 fn format_human_size(bytes: u64) -> String {
@@ -672,10 +705,25 @@ pub(crate) fn utc_ymdhms_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) 
     (y, m, d, hour, min, sec)
 }
 
-fn format_system_time(st: SystemTime) -> String {
-    let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-    let (y, m, d, hour, min, _) = utc_ymdhms_from_secs(secs);
-    format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
+const MONTH_ABBR: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+
+/// GNU `ls -l` local mtime: `Mon DD HH:MM` within the last ~6 months,
+/// otherwise `Mon DD  YYYY` (also for timestamps in the future).
+fn format_ls_mtime(st: SystemTime, now_secs: i64) -> String {
+    let secs = match st.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    let (y, m, d, hour, min, ..) = crate::builtins_text::local_ymdhms_from_secs(secs);
+    let mon = MONTH_ABBR[(m as usize).clamp(1, 12) - 1];
+    const SIX_MONTHS_SECS: i64 = 31_556_952 / 2;
+    if secs <= now_secs && now_secs - secs < SIX_MONTHS_SECS {
+        format!("{mon} {d:>2} {hour:02}:{min:02}")
+    } else {
+        format!("{mon} {d:>2} {y:>5}")
+    }
 }
 
 // ============================================================================
@@ -741,6 +789,9 @@ pub(super) fn run_cat_sync(
     let mut prev_blank = false;
 
     for path_str in files {
+        if is_null_device(&path_str) {
+            continue;
+        }
         if !number_all && !number_nonblank && !squeeze_blank {
             if path_str == "-" {
                 if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
@@ -1099,6 +1150,8 @@ pub(super) fn run_head_or_tail_sync(
         let mut wrote_header = false;
         let mut reader: Box<dyn BufRead> = if path_str == "-" {
             Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        } else if is_null_device(path_str) {
+            Box::new(io::empty())
         } else {
             let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -1396,6 +1449,9 @@ pub(super) fn run_wc_sync(
                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                 return Err("wc: aborted".to_string());
                             }
+                            if is_null_device(f) {
+                                return Ok(WcCounts::default());
+                            }
                             let full = ctx.resolve_path(cwd, f, PathAccess::Read)?;
                             count_wc_file(
                                 &full,
@@ -1458,6 +1514,8 @@ pub(super) fn run_wc_sync(
                         continue;
                     }
                 }
+            } else if is_null_device(f) {
+                WcCounts::default()
             } else {
                 let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
                     Ok(p) => p,
@@ -3068,5 +3126,102 @@ mod safe_rm_tests {
         assert!(outside_secret.exists(), "outside file must never be deleted by purge");
 
         let _ = fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn ls_mtime_uses_gnu_recent_and_old_layouts() {
+        let now = 1_800_000_000i64;
+        let recent = UNIX_EPOCH + std::time::Duration::from_secs((now - 3_600) as u64);
+        let s = format_ls_mtime(recent, now);
+        let parts: Vec<&str> = s.split_whitespace().collect();
+        assert_eq!(parts.len(), 3, "{s}");
+        assert!(MONTH_ABBR.contains(&parts[0]), "{s}");
+        assert!(parts[2].contains(':'), "recent mtime shows HH:MM: {s}");
+
+        let old = UNIX_EPOCH + std::time::Duration::from_secs((now - 400 * 86_400) as u64);
+        let s_old = format_ls_mtime(old, now);
+        let parts_old: Vec<&str> = s_old.split_whitespace().collect();
+        assert_eq!(parts_old.len(), 3, "{s_old}");
+        assert_eq!(parts_old[2].len(), 4, "old mtime shows year: {s_old}");
+        assert!(parts_old[2].chars().all(|c| c.is_ascii_digit()), "{s_old}");
+
+        let future = UNIX_EPOCH + std::time::Duration::from_secs((now + 86_400) as u64);
+        assert!(!format_ls_mtime(future, now).contains(':'));
+    }
+
+    #[tokio::test]
+    async fn ls_long_puts_size_in_gnu_field_five() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_fsops_ls_long_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("sized.txt"), "12345").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("ls -l sized.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let fields: Vec<&str> = r.stdout.split_whitespace().collect();
+        assert_eq!(fields.len(), 9, "GNU 9-column layout: {}", r.stdout);
+        assert!(fields[0].starts_with('-'), "{}", r.stdout);
+        assert_eq!(fields[1], "1");
+        assert_eq!(fields[3], "group");
+        assert_eq!(fields[4], "5", "size column: {}", r.stdout);
+        assert_eq!(fields[8], "sized.txt");
+
+        let r_awk = crate::shell::run_command("ls -l sized.txt | awk '{print $5}'", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_awk.stdout.trim(), "5", "{}", r_awk.stderr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn text_inputs_treat_dev_null_as_empty_file() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_fsops_devnull_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "b\na\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r_wc = crate::shell::run_command("wc -l /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_wc.exit_code, 0, "{}", r_wc.stderr);
+        assert_eq!(r_wc.stdout.split_whitespace().next(), Some("0"), "{}", r_wc.stdout);
+        let r_wc2 = crate::shell::run_command("wc -l f.txt NUL", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_wc2.exit_code, 0, "{}", r_wc2.stderr);
+        assert!(r_wc2.stdout.contains("NUL"), "{}", r_wc2.stdout);
+        let r_cat = crate::shell::run_command("cat f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cat.exit_code, 0, "{}", r_cat.stderr);
+        assert_eq!(r_cat.stdout, "b\na\n");
+        for cmd in [
+            "sort /dev/null",
+            "sort NUL",
+            "uniq /dev/null",
+            "sed -n p /dev/null",
+            "cat /dev/null",
+            "cat -n /dev/null",
+            "head -n 1 /dev/null",
+            "tail -n 1 /dev/null",
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd_s), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        let r = crate::shell::run_command("sort f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "a\nb\n");
+        let r_root =
+            crate::shell::run_command_with_root("sort /dev/null", Some(&cwd_s), None, Some(&dir))
+                .await
+                .unwrap();
+        assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
