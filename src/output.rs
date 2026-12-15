@@ -12,6 +12,8 @@ use crate::web;
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
 pub const DEFAULT_CONSERVATIVE_MCP_MTU_BYTES: usize = 8_800;
+pub const ANTIGRAVITY_RUN_MTU_BYTES: usize = 7_500;
+pub const ANTIGRAVITY_BATCH_MTU_BYTES: usize = 7_200;
 const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
@@ -351,13 +353,23 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
 }
 
 /// Returns the default MCP wire MTU for a normalized client slug.
-/// Confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
-/// get `16,384 B`; Antigravity and unknown/unidentified clients default conservatively
-/// to `8,800 B` so Antigravity's 10 KB inline spill cliff is never crossed accidentally.
+/// Antigravity gets `7,500 B` so JSON-RPC escaping overhead never crosses its ~8–10 KB inline
+/// spill cliff; confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
+/// get `16,384 B`; other conservative/unknown clients keep `8,800 B`.
 pub fn host_default_run_mtu(client: &str) -> usize {
     match client {
+        "antigravity" => ANTIGRAVITY_RUN_MTU_BYTES,
         "claude-code" | "claude-desktop" | "codex" | "cursor" => DEFAULT_RUN_MAX_OUTPUT_BYTES,
         _ => DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+    }
+}
+
+/// Returns the default `run_batch` wire MTU for a normalized client slug.
+/// Only Antigravity is tightened to `7,200 B`; all other hosts keep `8,800 B`.
+pub fn host_default_batch_mtu(client: &str) -> usize {
+    match client {
+        "antigravity" => ANTIGRAVITY_BATCH_MTU_BYTES,
+        _ => DEFAULT_BATCH_MAX_OUTPUT_BYTES,
     }
 }
 
@@ -3132,7 +3144,7 @@ fn format_exact_read_overflow(
     let spill_footer = spill_footer_for_hint(hint);
     let mut reserve = spill_footer.len() + 140;
 
-    for _ in 0..2 {
+    for _ in 0..3 {
         let body_cap = budget.saturating_sub(reserve);
         if body_cap < 24 {
             break;
@@ -3145,44 +3157,30 @@ fn format_exact_read_overflow(
             match (kind, single_file) {
                 (ExactReadKind::Cat, Some(file)) if kept > 0 => {
                     let target = shell_quote_slice_target(file, kept + 1, total_lines);
-                    format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                    let base = format!(
+                        "[truncated at L{kept}/{total_lines} — continue: slice {target}]"
+                    );
+                    let outline_cap = (budget / 5).min(420);
+                    if let Some(outline) = crate::output_summary::summarize_omitted_code_outline(
+                        &lines[kept..],
+                        file,
+                        kept + 1,
+                        outline_cap,
+                    ) {
+                        format!("{base}\n{outline}")
+                    } else {
+                        base
+                    }
                 }
                 (ExactReadKind::Diff, _) => {
-                    let mut rem_files: Vec<&str> = Vec::new();
-                    for l in &lines[kept..] {
-                        if let Some(rest) = l.strip_prefix("diff --git ") {
-                            let f = rest
-                                .split_whitespace()
-                                .nth(1)
-                                .unwrap_or(rest)
-                                .trim_start_matches("b/");
-                            if !rem_files.contains(&f) {
-                                rem_files.push(f);
-                            }
-                        } else if let Some(f) = l.strip_prefix("+++ b/") {
-                            if !rem_files.contains(&f) {
-                                rem_files.push(f);
-                            }
-                        }
-                    }
-                    if rem_files.is_empty() {
-                        format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]")
+                    let base = format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]");
+                    let diff_cap = (budget / 5).min(420);
+                    if let Some(summary) =
+                        crate::output_summary::summarize_omitted_diff(&lines[kept..], diff_cap)
+                    {
+                        format!("{base}\n{summary}")
                     } else {
-                        let shown: Vec<&str> = rem_files.iter().copied().take(6).collect();
-                        let extra = rem_files.len().saturating_sub(shown.len());
-                        if extra > 0 {
-                            format!(
-                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}, +{extra} more]",
-                                rem_files.len(),
-                                shown.join(", ")
-                            )
-                        } else {
-                            format!(
-                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}]",
-                                rem_files.len(),
-                                shown.join(", ")
-                            )
-                        }
+                        base
                     }
                 }
                 _ => format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]"),
@@ -3801,7 +3799,10 @@ pub fn format_budgeted_batch_measured_opt(
                 } else {
                     builtin_count += 1;
                 }
-                let failed = run.exit_code != 0 || run.timed_out;
+                let failed = jobs
+                    .get(idx)
+                    .map(|j| crate::metrics::is_command_failure(&j.cmd, run))
+                    .unwrap_or_else(|| run.exit_code != 0 || run.timed_out);
                 if failed {
                     error_count += 1;
                 }
@@ -4980,7 +4981,7 @@ mod tests {
 
     #[test]
     fn host_default_run_mtu_negotiates_conservative_8800_vs_16384_large_hosts() {
-        assert_eq!(host_default_run_mtu("antigravity"), 8_800);
+        assert_eq!(host_default_run_mtu("antigravity"), 7_500);
         assert_eq!(host_default_run_mtu("other"), 8_800);
         assert_eq!(host_default_run_mtu(""), 8_800);
         assert_eq!(host_default_run_mtu("windsurf"), 8_800);
@@ -4988,6 +4989,12 @@ mod tests {
         assert_eq!(host_default_run_mtu("claude-desktop"), 16_384);
         assert_eq!(host_default_run_mtu("codex"), 16_384);
         assert_eq!(host_default_run_mtu("cursor"), 16_384);
+
+        assert_eq!(host_default_batch_mtu("antigravity"), 7_200);
+        assert_eq!(host_default_batch_mtu("windsurf"), 8_800);
+        assert_eq!(host_default_batch_mtu("other"), 8_800);
+        assert_eq!(host_default_batch_mtu("claude-code"), 8_800);
+        assert_eq!(host_default_batch_mtu("codex"), 8_800);
     }
 
     #[test]

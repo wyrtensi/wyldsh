@@ -680,6 +680,7 @@ enum JqExpr {
     Pipe(Box<JqExpr>, Box<JqExpr>),
     Comma(Box<JqExpr>, Box<JqExpr>),
     Field(String, bool),
+    Delete(Vec<Value>),
     Index(Box<JqExpr>, bool),
     /// `target[key]` or `target."k_\(.id)"`: evaluates both `target` and `key` against the same input.
     Lookup(Box<(JqExpr, JqExpr)>, bool),
@@ -716,6 +717,7 @@ impl Drop for JqExpr {
                 | JqExpr::Literal(_)
                 | JqExpr::Var(_)
                 | JqExpr::Field(_, _)
+                | JqExpr::Delete(_)
                 | JqExpr::Iter(_) => {}
                 JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
                     stack.push(std::mem::replace(a.as_mut(), JqExpr::Empty));
@@ -1474,11 +1476,16 @@ impl JqParser {
                     Ok((JqExpr::Builtin(name, None), 1))
                 }
             }
-            "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
+            "del" | "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
             | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr" | "rtrimstr" => {
                 self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
                 self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
+                if name == "del" {
+                    let mut path = Vec::new();
+                    collect_delete_path(&arg, &mut path)?;
+                    return Ok((JqExpr::Delete(path), 1));
+                }
                 Ok((
                     JqExpr::Builtin(name, Some(Box::new(arg))),
                     Self::check_height(1 + arg_h)?,
@@ -1671,6 +1678,33 @@ fn parse_jq_expr(raw: &str) -> Result<JqExpr, JqParseError> {
         return Err("jq: unexpected trailing tokens in filter".into());
     }
     Ok(expr)
+}
+
+// Reject dynamic paths at parse time so the host jq can still handle them.
+fn collect_delete_path(expr: &JqExpr, path: &mut Vec<Value>) -> Result<(), JqParseError> {
+    let unsupported = || JqParseError::Unsupported("del with a non-literal path");
+    let index = match expr {
+        JqExpr::Field(name, false) => {
+            path.push(Value::String(name.clone()));
+            return Ok(());
+        }
+        JqExpr::Pipe(left, right) => {
+            collect_delete_path(left, path)?;
+            return collect_delete_path(right, path);
+        }
+        JqExpr::Index(key, false) => key.as_ref(),
+        JqExpr::Lookup(pair, false) => {
+            collect_delete_path(&pair.0, path)?;
+            &pair.1
+        }
+        _ => return Err(unsupported()),
+    };
+    match index {
+        JqExpr::Literal(Value::String(s)) => path.push(Value::String(s.clone())),
+        JqExpr::Literal(Value::Number(n)) if n.is_i64() => path.push(Value::Number(n.clone())),
+        _ => return Err(unsupported()),
+    }
+    Ok(())
 }
 
 fn jq_truthy(v: &Value) -> bool {
@@ -2005,6 +2039,7 @@ fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), 
             | JqExpr::Empty
             | JqExpr::Literal(_)
             | JqExpr::Field(_, _)
+            | JqExpr::Delete(_)
             | JqExpr::Iter(_) => {}
             JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
                 stack.push(b);
@@ -2098,6 +2133,57 @@ fn eval_jq_with_vars(
     eval_jq_depth(expr, input, 0, vars, abort)
 }
 
+fn jq_delete(mut target: &mut Value, path: &[Value]) -> Result<(), String> {
+    for (i, key) in path.iter().enumerate() {
+        let last = i + 1 == path.len();
+        match (target, key) {
+            (Value::Null, _) => break,
+            (Value::Object(map), Value::String(name)) => {
+                let Some(pos) = map.entries.iter().position(|(k, _)| k == name) else {
+                    break;
+                };
+                if last {
+                    map.entries.remove(pos);
+                    map.index = None;
+                    map.ensure_index();
+                    break;
+                }
+                target = &mut map.entries[pos].1;
+            }
+            (Value::Array(items), Value::Number(n)) => {
+                let Some(idx) = n.as_i64() else {
+                    break;
+                };
+                let Some(pos) = (if idx < 0 {
+                    usize::try_from(idx.unsigned_abs())
+                        .ok()
+                        .and_then(|d| items.len().checked_sub(d))
+                } else {
+                    usize::try_from(idx).ok()
+                }) else {
+                    break;
+                };
+                if pos >= items.len() {
+                    break;
+                }
+                if last {
+                    items.remove(pos);
+                    break;
+                }
+                target = &mut items[pos];
+            }
+            (value, _) => {
+                return Err(format!(
+                    "jq: cannot index {} with {}",
+                    jq_type_name(value),
+                    jq_type_name(key)
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn jq_index_into(
     target: &Value,
     key: &Value,
@@ -2151,6 +2237,11 @@ fn eval_jq_depth(
     }
     match expr {
         JqExpr::Identity => Ok(vec![input.clone()]),
+        JqExpr::Delete(path) => {
+            let mut result = input.clone();
+            jq_delete(&mut result, path)?;
+            Ok(vec![result])
+        }
         JqExpr::Empty => Ok(Vec::new()),
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
         JqExpr::Var(name) => vars
@@ -2960,7 +3051,7 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
-fn has_outline_rules(ext: &str) -> bool {
+pub(crate) fn has_outline_rules(ext: &str) -> bool {
     matches!(
         ext,
         "rs" | "py"
@@ -3639,32 +3730,6 @@ impl ShellCommand for SliceCommand {
     }
 }
 
-fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usize)> {
-    // Handles Windows paths like `C:/foo/bar.rs:10-20` by scanning from the right!
-    let colon = spec.rfind(':')?;
-    let path_part = &spec[..colon];
-    let range_part = &spec[colon + 1..];
-    if range_part.is_empty() || path_part.is_empty() {
-        return None;
-    }
-    if let Some((a, b)) = range_part.split_once('-') {
-        let s = a.trim().parse::<usize>().ok()?.max(1);
-        let e = if b.trim().is_empty() {
-            s.saturating_add(50)
-        } else {
-            b.trim().parse::<usize>().ok()?.max(s)
-        };
-        Some((path_part, s, e))
-    } else {
-        let center = range_part.trim().parse::<usize>().ok()?.max(1);
-        Some((
-            path_part,
-            center.saturating_sub(default_ctx).max(1),
-            center.saturating_add(default_ctx),
-        ))
-    }
-}
-
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
@@ -3685,8 +3750,8 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end | file:line> [...]",
-                "View line ranges from one or more files.",
+                "[OPTIONS] <file:start-end[,s2-e2] | file:line | file#symbol[,sym2]> [...]",
+                "View line ranges or symbol definitions from one or more files.",
                 SLICE_SPECS,
             ),
             String::new(),
@@ -3700,21 +3765,24 @@ pub(crate) fn run_slice_sync(
         return (
             1,
             String::new(),
-            "slice: usage: slice <file:start-end | file:line> [...]\n".to_string(),
+            "slice: usage: slice <file:start-end[,s2-e2] | file:line | file#symbol> [...]\n"
+                .to_string(),
         );
     }
 
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
-    for (idx, raw) in specs.iter().enumerate() {
-        let Some((file_str, start_l, end_l)) = parse_slice_spec(raw, context) else {
+    let mut emitted_sections = 0usize;
+    for raw in &specs {
+        let Some(target) = crate::slice_symbol::parse_slice_target(raw, context) else {
             err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end or file:line)\n"
+                "slice: invalid spec '{raw}' (expected file:start-end[,s2-e2], file:line, or file#symbol)\n"
             ));
             code = 1;
             continue;
         };
+        let file_str = target.file;
         let read = if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
             Ok(std::sync::Arc::new(Vec::new()))
@@ -3731,30 +3799,52 @@ pub(crate) fn run_slice_sync(
         };
         match read {
             Ok(bytes) => {
-                if idx > 0 {
-                    out.push('\n');
-                }
                 let decoded =
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
                 let text = decoded.text;
                 let lines: Vec<&str> = text.lines().collect();
-                if lines.is_empty() || start_l > lines.len() {
-                    out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                        lines.len()
-                    ));
-                    continue;
-                }
-                let s = start_l;
-                let e = end_l.min(lines.len());
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                for lnum in s..=e {
-                    let line = lines[lnum - 1].trim_end_matches('\r');
-                    if show_nums {
-                        out.push_str(&format!("{lnum}: {line}\n"));
-                    } else {
-                        out.push_str(&format!("{line}\n"));
+                let resolved_ranges: Vec<(usize, usize)> = match target.selectors {
+                    crate::slice_symbol::SliceSelectors::Ranges(r) => r,
+                    crate::slice_symbol::SliceSelectors::Symbols(syms) => {
+                        let mut found = Vec::new();
+                        for sym in syms {
+                            let ranges =
+                                crate::slice_symbol::resolve_symbol_ranges(&lines, file_str, sym);
+                            if ranges.is_empty() {
+                                err.push_str(&format!(
+                                    "slice: symbol '{sym}' not found in {file_str} (try `outline {file_str}`)\n"
+                                ));
+                                code = 1;
+                            } else {
+                                found.extend(ranges);
+                            }
+                        }
+                        found
+                    }
+                };
+                for (start_l, end_l) in resolved_ranges {
+                    if emitted_sections > 0 {
+                        out.push('\n');
+                    }
+                    emitted_sections += 1;
+                    if lines.is_empty() || start_l > lines.len() {
+                        out.push_str(&format!(
+                            "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
+                            lines.len()
+                        ));
+                        continue;
+                    }
+                    let s = start_l;
+                    let e = end_l.min(lines.len());
+                    out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
+                    for lnum in s..=e {
+                        let line = lines[lnum - 1].trim_end_matches('\r');
+                        if show_nums {
+                            out.push_str(&format!("{lnum}: {line}\n"));
+                        } else {
+                            out.push_str(&format!("{line}\n"));
+                        }
                     }
                 }
             }
@@ -5026,5 +5116,36 @@ mod tests {
         assert!(r_deep.stderr.contains("maximum depth"), "stderr={}", r_deep.stderr);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jq_del_handles_literal_paths_without_accepting_dynamic_filters() {
+        let doc: Value = serde_json::json!({"a":[{"k":1,"v":2},3],"b":4}).into();
+        let eval = |f| eval_jq(&parse_jq_expr(f).unwrap(), &doc, &AtomicBool::new(false));
+        assert_eq!(eval("del(.a)").unwrap(), vec![serde_json::json!({"b":4})]);
+        assert_eq!(
+            eval(r#"del(.a[0]["k"]) | .a[0]"#).unwrap(),
+            vec![serde_json::json!({"v":2})]
+        );
+        assert_eq!(
+            eval("del(.a[0].v) | .a[0]").unwrap(),
+            vec![serde_json::json!({"k":1})]
+        );
+        assert_eq!(
+            eval(".a | del(.[-1])").unwrap(),
+            vec![serde_json::json!([{"k":1,"v":2}])]
+        );
+        assert_eq!(
+            eval("del(.missing.x) | del(.a[9]) | del(.a[-99])").unwrap(),
+            vec![doc.clone()]
+        );
+        assert!(eval("del(.b.x)").is_err());
+        for f in ["del(.a[])", "del(.a,.b)", "del(.a[.b])", "del(.a[0:1])"] {
+            assert!(check_jq_unsupported_expr(&[f.into()]).is_some(), "{f}");
+            assert!(
+                check_jq_unsupported_expr(&["--jsonc".into(), f.into()]).is_none(),
+                "must stay fail-closed with --jsonc: {f}"
+            );
+        }
     }
 }

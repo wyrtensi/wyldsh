@@ -1525,6 +1525,7 @@ mod tests {
                     slowest_ms: 50,
                     slowest_op: Some("cargo".to_string()),
                     ext: None,
+                    sequential_chain: false,
                 },
             );
         }
@@ -1959,6 +1960,7 @@ mod tests {
             slowest_ms: 1,
             slowest_op: None,
             ext: None,
+            sequential_chain: false,
         };
 
         metrics::record_event_to_path(&tmp, &mk_ev(1000));

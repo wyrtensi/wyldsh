@@ -14,10 +14,13 @@ mod metrics;
 mod net_ops;
 mod ops_extra;
 mod output;
+mod output_summary;
 mod ps_worker;
 mod runner_win;
+mod seq_tracker;
 mod session;
 mod shell;
+mod slice_symbol;
 mod sqlite_ops;
 mod sys_ops;
 mod ui;
@@ -279,6 +282,7 @@ struct WyldshMcp {
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
+    seq_tracker: Arc<seq_tracker::SequentialReadTracker>,
 }
 
 impl WyldshMcp {
@@ -311,6 +315,7 @@ impl WyldshMcp {
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
+            seq_tracker: Arc::new(seq_tracker::SequentialReadTracker::new()),
         }
     }
 
@@ -319,9 +324,9 @@ impl WyldshMcp {
             .unwrap_or_else(|| output::host_default_run_mtu(client))
     }
 
-    fn default_batch_cap(&self) -> usize {
+    fn default_batch_cap_for_client(&self, client: &str) -> usize {
         self.env_max_output_bytes
-            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
+            .unwrap_or_else(|| output::host_default_batch_mtu(client))
     }
 
     fn metrics_writer(&self) -> Arc<metrics::MetricsWriter> {
@@ -440,13 +445,23 @@ impl WyldshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
+                let seq = self.seq_tracker.record_run(&args.cmd);
+                if seq.emit_tip {
+                    match out.hint.as_mut() {
+                        Some(h) if !h.is_empty() => {
+                            h.push_str(" · ");
+                            h.push_str(seq_tracker::SEQUENTIAL_BATCH_TIP);
+                        }
+                        _ => out.hint = Some(seq_tracker::SEQUENTIAL_BATCH_TIP.to_string()),
+                    }
+                }
                 let measured = output::format_capped_run_measured_for_cmd_opt(
                     &out,
                     Some(&args.cmd),
                     cap,
                     args.compact,
                 );
-                let ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event(
                     &client,
                     "run",
                     &args.cmd,
@@ -454,8 +469,9 @@ impl WyldshMcp {
                     &out,
                     &measured,
                 );
+                ev.sequential_chain = seq.is_chain;
                 self.metrics_writer.record(ev);
-                if out.exit_code != 0 {
+                if metrics::is_command_failure(&args.cmd, &out) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
                     Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
@@ -540,11 +556,11 @@ impl WyldshMcp {
                 "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
             )]));
         }
+        let client = self.client_for(&ctx);
         let budget = args
             .max_output_bytes
-            .unwrap_or_else(|| self.default_batch_cap());
+            .unwrap_or_else(|| self.default_batch_cap_for_client(&client));
         let fail_fast = args.fail_fast.unwrap_or(false);
-        let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
@@ -555,13 +571,14 @@ impl WyldshMcp {
         )
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
+        self.seq_tracker.reset_on_batch();
         let measured =
             output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
-            && batch_out.results.iter().all(|r| match r {
-                Ok(o) => o.exit_code != 0,
+            && batch_out.results.iter().zip(&jobs).all(|(r, job)| match r {
+                Ok(o) => metrics::is_command_failure(&job.cmd, o),
                 Err(_) => true,
             });
         if all_failed {
@@ -1818,6 +1835,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_distinguishes_no_match_from_command_failure() {
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo a | rg z"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo a | rg '('"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["test a = b","echo a | grep z"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["false","test a = b"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["false","echo a | rg '('"]}}}"#,
+        ];
+        let (responses, _) = run_mcp_client_attribution_test("no_match", &msgs).await;
+        for (response, error) in responses[1..].iter().zip([false, true, false, false, true]) {
+            assert_eq!(response["result"]["isError"], error, "{response}");
+        }
+        let body = |i: usize| responses[i]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(body(1).contains("exit 1"));
+        assert!(!body(3).contains("failed"));
+        assert!(body(4).contains("1 failed"));
+    }
+
+    #[tokio::test]
     async fn mcp_2026_07_28_inline_client_info_attributes_all_tools_without_initialize() {
         let msgs = [
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo hi"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.174.0"}}}}"#,
@@ -1993,8 +2031,8 @@ mod tests {
             .unwrap();
         cleanup_spill(r2_text);
         assert!(
-            r2_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
-            "antigravity run exceeded 8800B: {}",
+            r2_text.len() <= output::ANTIGRAVITY_RUN_MTU_BYTES,
+            "antigravity run exceeded 7500B: {}",
             r2_text.len()
         );
         assert!(!r2_text.contains("middle anchors"), "{r2_text}");
@@ -2018,8 +2056,8 @@ mod tests {
             .unwrap();
         cleanup_spill(r4_text);
         assert!(
-            r4_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
-            "antigravity session exceeded 8800B: {}",
+            r4_text.len() <= output::ANTIGRAVITY_RUN_MTU_BYTES,
+            "antigravity session exceeded 7500B: {}",
             r4_text.len()
         );
 
