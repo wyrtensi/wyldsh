@@ -1425,6 +1425,9 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
     };
     match PosixArgParser::parse(name, specs, args, opts) {
         Err(msg) if msg.contains("unsupported flag") => Some(msg),
+        Ok(parsed) if name == "fd" => parsed
+            .last_str("changed_within")
+            .and_then(|raw| super::search::fd_changed_within(raw).err()),
         _ => None,
     }
 }
@@ -6213,6 +6216,13 @@ async fn run_command_with_root_env_and_files_cancel_core(
                 };
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
+                // A pipeline stage and the final capture both use OsPipe. Keep a
+                // duplicate only for commands that may need rg's display default.
+                if ast_info.has_dynamic_command || ast_info.used_builtins.contains("rg") {
+                    if let ShellPipeWriter::OsPipe(writer) = &stdout_w {
+                        *stats_for_thread.display_pipe.lock() = Some(writer.try_clone()?);
+                    }
+                }
 
                 let stdout_handle =
                     pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
@@ -6320,6 +6330,8 @@ async fn run_command_with_root_env_and_files_cancel_core(
                 } else {
                     exec_fut.await
                 };
+                // Release the duplicate before waiting for EOF on the capture.
+                stats_for_thread.display_pipe.lock().take();
                 if let Some(bt) = bg_grace_task {
                     bt.abort();
                 }

@@ -622,6 +622,13 @@ fn write_session_input(
     }
 }
 
+fn unknown_session(id: &str) -> String {
+    format!(
+        "unknown session '{id}'. Sessions do not survive a wyldsh server restart. \
+         Use session(action: list) to check current IDs before starting work again."
+    )
+}
+
 fn shutdown_session(mut sess: Session, reason: CloseReason) {
     {
         let (lock, cvar) = &*sess.shared;
@@ -837,7 +844,7 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard
                 .remove(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?
+                .ok_or_else(|| unknown_session(id))?
         };
         let orig_cmd = old.orig_cmd.clone();
         let orig_cwd = old.orig_cwd.clone();
@@ -1190,7 +1197,7 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?;
+                .ok_or_else(|| unknown_session(id))?;
             sess.shared.clone()
         };
 
@@ -1371,7 +1378,7 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             let sess = guard
                 .get(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?;
+                .ok_or_else(|| unknown_session(id))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
         // Fire-and-forget write (no wait_for/wait_ms/timeout_ms): bypass the output consumer
@@ -1466,7 +1473,7 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard
                 .remove(id)
-                .ok_or_else(|| format!("unknown session '{id}'"))?
+                .ok_or_else(|| unknown_session(id))?
         };
 
         let pid = sess.pid;
@@ -3935,5 +3942,22 @@ mod tests {
         assert!(!starts_with_env_assignment("1X=2 foo"));
         assert!(!starts_with_env_assignment("node --x=1"));
         assert!(!starts_with_env_assignment("=x"));
+    }
+
+    #[test]
+    fn unknown_session_explains_server_lifetime_and_recovery() {
+        let mgr = SessionManager::new();
+        for result in [
+            mgr.read_opts("s25", None, None, None),
+            mgr.write("s25", "hello"),
+            mgr.kill("s25"),
+            mgr.restart_with_opts_cancel_cap("s25", None, None, None, None),
+        ] {
+            let message = result.unwrap_err();
+            assert!(message.starts_with("unknown session 's25'"), "{message}");
+            assert!(message.contains("wyldsh server restart"), "{message}");
+            assert!(message.contains("action: list"), "{message}");
+        }
+        assert!(mgr.list().unwrap().contains("no active sessions"));
     }
 }

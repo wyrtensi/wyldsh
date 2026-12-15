@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aho_corasick::AhoCorasick;
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
+use deno_task_shell::{
+    ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
+};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::{Matcher, NoError};
@@ -942,7 +944,12 @@ impl ShellCommand for SearchCommand {
         let is_rg = self.is_rg;
         let ctx = self.ctx.clone();
         async move {
-            let args = arg_strings(&context.args);
+            let mut args = arg_strings(&context.args);
+            if is_rg && !writes_to_display(&context.stdout, &ctx) {
+                // A later explicit -n or -N still wins. External fallback has
+                // already been selected before entering this builtin.
+                args.insert(0, "--no-line-number".into());
+            }
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
             let mut stdout = context.stdout;
@@ -981,6 +988,19 @@ impl ShellCommand for SearchCommand {
         }
         .boxed_local()
     }
+}
+
+fn writes_to_display(stdout: &ShellPipeWriter, ctx: &ExecCtx) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::CompareObjectHandles;
+
+    let ShellPipeWriter::OsPipe(writer) = stdout else {
+        return matches!(stdout, ShellPipeWriter::Stdout);
+    };
+    ctx.stats.display_pipe.lock().as_ref().is_some_and(|display| {
+        // SAFETY: both pipe handles remain borrowed throughout the comparison.
+        unsafe { CompareObjectHandles(writer.as_raw_handle(), display.as_raw_handle()) != 0 }
+    })
 }
 
 struct SearchSink<'a> {
@@ -1555,7 +1575,12 @@ pub(super) fn run_search_sync(
     }
     let matcher = builder
         .build_many(matcher_patterns)
-        .map_err(|e| (2, format!("{cmd_name}: invalid pattern: {e}")))?;
+        .map_err(|e| {
+            (
+                2,
+                format!("{cmd_name}: invalid pattern: {e} (hint: use -F for literal or escape regex metacharacters)"),
+            )
+        })?;
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -2066,7 +2091,12 @@ fn run_rg_counts(
                     b.word(true);
                 }
                 b.build(pattern)
-                    .map_err(|e| (2, format!("rg: invalid pattern '{original}': {e}")))
+                    .map_err(|e| {
+                        (
+                            2,
+                            format!("rg: invalid pattern '{original}': {e} (hint: use -F for literal or escape regex metacharacters)"),
+                        )
+                    })
             })
             .collect::<Result<Vec<_>, _>>()?
     } else {
@@ -2280,6 +2310,7 @@ fn run_rg_files(
 // ============================================================================
 
 pub(super) const FD_FLAGS: &[FlagSpec] = &[
+    FlagSpec::str("changed_within", None, Some("changed-within")),
     FlagSpec::flag("hidden", Some('H'), Some("hidden")),
     FlagSpec::flag("no_ignore", Some('I'), Some("no-ignore")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
@@ -2331,6 +2362,45 @@ impl ShellCommand for FdCommand {
     }
 }
 
+pub(super) fn fd_changed_within(raw: &str) -> Result<std::time::SystemTime, String> {
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    if let Ok(day) = crate::metrics::NaiveDate::parse(raw) {
+        return Ok(UNIX_EPOCH + Duration::from_millis(day.local_start_ms()));
+    }
+    let invalid = || "expected --changed-within YYYY-MM-DD or a duration like 30m, 2h, 1d".to_string();
+    let end = raw.find(|c: char| !c.is_ascii_digit()).ok_or_else(invalid)?;
+    let (amount, unit) = raw.split_at(end);
+    let seconds = match unit.trim() {
+        "s" | "sec" | "second" | "seconds" => 1,
+        "m" | "min" | "minute" | "minutes" => 60,
+        "h" | "hour" | "hours" => 3600,
+        "d" | "day" | "days" => 86400,
+        "w" | "week" | "weeks" => 604800,
+        _ => return Err(invalid()),
+    };
+    let age = amount
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(seconds))
+        .ok_or_else(invalid)?;
+    SystemTime::now()
+        .checked_sub(Duration::from_secs(age))
+        .ok_or_else(invalid)
+}
+
+fn looks_like_glob_pattern(p: &str) -> bool {
+    if p.starts_with('*') || p.starts_with('?') {
+        return true;
+    }
+    p.contains('*')
+        && !p.contains(".*")
+        && !p.contains(".+")
+        && !p.contains('\\')
+        && !p.contains('[')
+        && !p.contains('(')
+}
+
 pub(super) fn run_fd_sync(
     args: &[String],
     cwd: &Path,
@@ -2338,6 +2408,10 @@ pub(super) fn run_fd_sync(
 ) -> Result<(i32, String), String> {
     let parsed = PosixArgParser::parse("fd", FD_FLAGS, args, ParseOptions::default())
         .map_err(|e| e.strip_prefix("fd: ").unwrap_or(&e).to_string())?;
+    let changed_within = parsed
+        .last_str("changed_within")
+        .map(fd_changed_within)
+        .transpose()?;
 
     let hidden = parsed.has("hidden");
     let no_ignore = parsed.has("no_ignore");
@@ -2415,7 +2489,8 @@ pub(super) fn run_fd_sync(
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
 
-    let glob_ov = if glob_mode {
+    let mut auto_glob_pattern: Option<String> = None;
+    let mut glob_ov = if glob_mode {
         if let Some(p) = &pattern_opt {
             let mut ob = OverrideBuilder::new("");
             ob.add(&p.replace('\\', "/"))
@@ -2433,7 +2508,26 @@ pub(super) fn run_fd_sync(
             let mut b = RegexMatcherBuilder::new();
             b.fixed_strings(fixed_strings);
             case_mode.apply(&mut b);
-            Some(b.build(p).map_err(|e| format!("invalid pattern '{p}': {e}"))?)
+            match b.build(p) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    if !fixed_strings && looks_like_glob_pattern(p) {
+                        let mut ob = OverrideBuilder::new("");
+                        ob.add(&p.replace('\\', "/"))
+                            .map_err(|ge| format!("invalid glob '{p}': {ge}"))?;
+                        glob_ov = Some(
+                            ob.build()
+                                .map_err(|ge| format!("invalid glob '{p}': {ge}"))?,
+                        );
+                        auto_glob_pattern = Some(p.clone());
+                        None
+                    } else {
+                        return Err(format!(
+                            "invalid pattern '{p}': {e} (hint: pass -g for globs or -F for literal)"
+                        ));
+                    }
+                }
+            }
         } else {
             None
         }
@@ -2492,6 +2586,12 @@ pub(super) fn run_fd_sync(
                     return;
                 }
             }
+            if let Some(cutoff) = changed_within {
+                let modified = fs::symlink_metadata(entry.abs_path).and_then(|m| m.modified());
+                if !modified.is_ok_and(|time| time >= cutoff) {
+                    return;
+                }
+            }
             local.push(if absolute_path {
                 entry.abs_path.to_string_lossy().replace('\\', "/")
             } else {
@@ -2512,6 +2612,17 @@ pub(super) fn run_fd_sync(
     let mut list = matched.into_inner().unwrap_or_default();
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
+    if let Some(pat) = auto_glob_pattern {
+        let note = format!("auto-glob: treated '{pat}' as glob (pass -g to silence)");
+        let mut meta = ctx.stats.meta.lock();
+        match meta.hint.as_mut() {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str(" · ");
+                existing.push_str(&note);
+            }
+            _ => meta.hint = Some(note),
+        }
+    }
     list.sort();
     if let Some(limit) = max_results {
         list.truncate(limit);
@@ -3036,6 +3147,73 @@ mod tests {
         assert_eq!(r_dir.stdout.trim(), "sub", "{}", r_dir.stdout);
         let r_pat = run_command("fd '^c'", Some(&cwd), None).await.unwrap();
         assert_eq!(r_pat.stdout.trim(), "c.txt", "{}", r_pat.stdout);
+        let r_glob = run_command("fd '*.rs'", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_glob.exit_code, 0, "{}", r_glob.stderr);
+        assert_eq!(
+            r_glob.stdout.lines().collect::<Vec<_>>(),
+            vec!["a.rs", "b.rs", "sub/d.rs"]
+        );
+        assert!(
+            r_glob.hint.as_deref().unwrap_or("").contains("auto-glob"),
+            "hint={:?}",
+            r_glob.hint
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_line_numbers_default_only_to_display_output() {
+        let dir = temp_dir("rg_display");
+        std::fs::write(dir.join("a"), "match\nmatch\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (cmd, expected) in [
+            ("rg match a", "1:match\n2:match"),
+            ("rg -N match a", "match\nmatch"),
+            ("rg -n match a | cat", "1:match\n2:match"),
+            ("rg -o --no-filename match a | sort | uniq -c", "2 match"),
+            ("rg match a > out && cat out", "match\nmatch"),
+            ("rg match a > out 2> err && cat out", "match\nmatch"),
+            ("rg match a 2> err", "1:match\n2:match"),
+            ("echo $(rg match a)", "match match"),
+            ("echo \"$(rg match a)\"", "match\nmatch"),
+            ("grep match a", "match\nmatch"),
+        ] {
+            let result = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(result.exit_code, 0, "{cmd}: {}", result.stderr);
+            assert_eq!(result.stdout.trim(), expected, "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fd_changed_within_uses_current_metadata_and_local_dates() {
+        use super::fd_changed_within;
+        use std::fs::{self, File};
+        use std::time::{Duration, SystemTime};
+        let dir = temp_dir("fd_changed");
+        let cwd = dir.to_string_lossy();
+        let old = File::create(dir.join("old.txt")).unwrap();
+        old.set_modified(SystemTime::now() - Duration::from_secs(3 * 86400))
+            .unwrap();
+        fs::write(dir.join("new.txt"), "new").unwrap();
+        for age in ["1d", "48h", "'2 days'", "30m"] {
+            let cmd = format!("fd -t f --changed-within {age} -e txt");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir))
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{}", r.stderr);
+            assert_eq!(r.stdout.trim(), "new.txt");
+        }
+        old.set_modified(SystemTime::now()).unwrap();
+        let r = run_command("fd --changed-within=1d old", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.stdout.trim(), "old.txt");
+        assert!(fd_changed_within("2024-02-29").is_ok());
+        for bad in ["2023-02-29", "yesterday", "1", "18446744073709551615w"] {
+            assert!(fd_changed_within(bad).is_err());
+        }
+        drop(old);
+        let _ = fs::remove_dir_all(dir);
     }
 }

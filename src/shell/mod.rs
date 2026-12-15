@@ -87,6 +87,7 @@ pub(crate) struct ExecMeta {
 
 #[derive(Debug, Default)]
 pub struct ExecStats {
+    pub(crate) display_pipe: parking_lot::Mutex<Option<std::io::PipeWriter>>,
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,
@@ -6032,5 +6033,40 @@ mod tests {
         assert_eq!(fs::read(&latin_path).unwrap(), raw_latin);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn double_quoted_regex_escapes_survive_deno_task_shell() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh-dq-regex-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.txt");
+        std::fs::write(&file, "search(a.b+c?d[e]|f)\n").unwrap();
+        for pat in [
+            r#"search\("#,
+            r#"a\.b"#,
+            r#"b\+c"#,
+            r#"c\?d"#,
+            r#"d\[e\]"#,
+            r#"\]\|f"#,
+            r#"f\)"#,
+        ] {
+            let cmd = format!(r#"rg -n "{pat}" sample.txt"#);
+            let out = run_command(&cmd, dir.to_str(), None).await.unwrap();
+            assert_eq!(
+                out.exit_code, 0,
+                "pattern {pat:?} failed: stdout={} stderr={}",
+                out.stdout, out.stderr
+            );
+            assert!(
+                out.stdout.contains("search(a.b+c?d[e]|f)"),
+                "pattern {pat:?} did not match: stdout={}",
+                out.stdout
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
