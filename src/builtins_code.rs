@@ -5146,6 +5146,83 @@ mod tests {
                 check_jq_unsupported_expr(&["--jsonc".into(), f.into()]).is_none(),
                 "must stay fail-closed with --jsonc: {f}"
             );
+            assert!(
+                check_jq_unsupported_expr(&["--schema".into(), f.into()]).is_none(),
+                "must stay fail-closed with --schema: {f}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn slice_multi_range_and_symbol_end_to_end_and_root_fence() {
+        let base = std::env::temp_dir().join(format!("wyldsh_slice_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("root");
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("demo.rs");
+        fs::write(
+            &src,
+            "pub struct Ctx {}\n\npub fn alpha(c: &Ctx) -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n",
+        )
+        .unwrap();
+        let outside = base.join("outside.rs");
+        fs::write(&outside, "pub fn secret() {}\n").unwrap();
+        let cwd = root.to_string_lossy();
+
+        // Multi-range in one decode pass
+        let r_multi = crate::shell::run_command_with_root(
+            "slice demo.rs:1-1,7-9",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_multi.exit_code, 0, "{}", r_multi.stderr);
+        assert!(r_multi.stdout.contains("==> demo.rs:1-1"), "{}", r_multi.stdout);
+        assert!(r_multi.stdout.contains("==> demo.rs:7-9"), "{}", r_multi.stdout);
+        assert!(r_multi.stdout.contains("pub fn beta()"), "{}", r_multi.stdout);
+
+        // Multi-symbol + anchored `#Ctx` (must not match `alpha(c: &Ctx)`)
+        let r_sym = crate::shell::run_command_with_root(
+            "slice demo.rs#Ctx,beta",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sym.exit_code, 0, "{}", r_sym.stderr);
+        assert!(r_sym.stdout.contains("pub struct Ctx {}"), "{}", r_sym.stdout);
+        assert!(r_sym.stdout.contains("pub fn beta()"), "{}", r_sym.stdout);
+        assert!(!r_sym.stdout.contains("pub fn alpha("), "{}", r_sym.stdout);
+
+        // Missing symbol: exit 1 + partial output for found symbol
+        let r_partial = crate::shell::run_command_with_root(
+            "slice demo.rs#alpha,nope",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_partial.exit_code, 1);
+        assert!(r_partial.stdout.contains("pub fn alpha("), "{}", r_partial.stdout);
+        assert!(r_partial.stderr.contains("symbol 'nope' not found"), "{}", r_partial.stderr);
+
+        // `--root` fence blocks `#symbol` outside allowed root
+        let r_escape = crate::shell::run_command_with_root(
+            "slice ../outside.rs#secret",
+            Some(&cwd),
+            None,
+            Some(&root),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_escape.exit_code, 0);
+        assert!(r_escape.stderr.contains("blocked by --root"), "{}", r_escape.stderr);
+        assert!(!r_escape.stdout.contains("secret"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

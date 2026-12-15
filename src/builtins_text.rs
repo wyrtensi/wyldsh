@@ -1510,6 +1510,11 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             rows.push((root, total));
         } else {
             rows.extend(open.into_iter().map(|(dir, start)| (dir, total - start)));
+            if rows.is_empty() {
+                // Symlinked root directory: `fs::metadata(&root)` confirmed `is_dir()`,
+                // while `WalkBuilder` (`follow_links(false)`) reports depth-0 as symlink.
+                rows.push((root, total));
+            }
             rows.sort_by(|a, b| a.0.cmp(&b.0));
         }
         for (dir, sz) in rows {

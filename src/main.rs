@@ -2245,4 +2245,77 @@ mod tests {
         std::env::remove_var(p);
         std::env::remove_var(l);
     }
+
+    #[tokio::test]
+    async fn mcp_antigravity_batch_mtu_and_sequential_read_chain_tip() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_mcp_seq_mtu_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = (1..=300)
+            .map(|i| format!("line_{i:04}: payload_content_for_batch_mtu_cap_verification\n"))
+            .collect::<String>();
+        std::fs::write(dir.join("big.txt"), &big).unwrap();
+        std::fs::write(dir.join("small.txt"), "alpha\nbeta\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"antigravity","version":"2.0"}}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "run", "arguments": {"cmd": "cat small.txt", "cwd": cwd}}
+            }).to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "run", "arguments": {"cmd": "rg alpha small.txt", "cwd": cwd}}
+            }).to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "run_batch", "arguments": {"cwd": cwd, "cmds": ["cat big.txt", "cat small.txt"]}}
+            }).to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "run", "arguments": {"cmd": "cat small.txt", "cwd": cwd}}
+            }).to_string(),
+        ];
+        let refs: Vec<&str> = msgs.iter().map(String::as_str).collect();
+        let (resps, recorded) = run_mcp_client_attribution_test("agy_seq_batch", &refs).await;
+
+        let text = |id: i64| -> &str {
+            resps.iter().find(|r| r["id"] == id).unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+        };
+        let t2 = text(2);
+        let t3 = text(3);
+        let t4 = text(4);
+        let t5 = text(5);
+
+        // Clean up any spill file emitted by run_batch.
+        for line in t4.lines() {
+            if let Some(p) = line.split("wyldsh-out-").nth(1) {
+                if let Some(end) = p.find(".txt") {
+                    let name = format!("wyldsh-out-{}.txt", &p[..end]);
+                    let _ = std::fs::remove_file(std::env::temp_dir().join(name));
+                }
+            }
+        }
+
+        assert!(!t2.contains(seq_tracker::SEQUENTIAL_BATCH_TIP), "1st run should not tip: {t2}");
+        assert!(t3.contains(seq_tracker::SEQUENTIAL_BATCH_TIP), "2nd consecutive read run should tip: {t3}");
+        assert!(
+            t4.len() <= output::ANTIGRAVITY_BATCH_MTU_BYTES,
+            "antigravity run_batch exceeded 7200B: {}",
+            t4.len()
+        );
+        assert!(!t5.contains(seq_tracker::SEQUENTIAL_BATCH_TIP), "run_batch should reset chain: {t5}");
+
+        assert_eq!(recorded.len(), 4);
+        assert!(!recorded[0].sequential_chain);
+        assert!(recorded[1].sequential_chain);
+        assert!(!recorded[2].sequential_chain);
+        assert!(!recorded[3].sequential_chain);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

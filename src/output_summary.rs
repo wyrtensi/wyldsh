@@ -84,11 +84,8 @@ pub(crate) fn summarize_omitted_diff(omitted_lines: &[&str], max_bytes: usize) -
 
     for &line in omitted_lines {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            let f = rest
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or(rest)
-                .trim_start_matches("b/");
+            let raw_b = rest.split_whitespace().nth(1).unwrap_or(rest);
+            let f = raw_b.strip_prefix("b/").unwrap_or(raw_b);
             push_or_select_file(&mut files, f);
         } else if let Some(f) = line.strip_prefix("+++ b/") {
             push_or_select_file(&mut files, f);
@@ -119,7 +116,14 @@ pub(crate) fn summarize_omitted_diff(omitted_lines: &[&str], max_bytes: usize) -
         return (summary.len() <= max_bytes).then_some(summary);
     }
 
-    let mut out = format!("[omitted diff summary: {} file(s) — ", files.len());
+    let mut out = if orphan_adds > 0 || orphan_dels > 0 {
+        format!(
+            "[omitted diff summary: current (+{orphan_adds}/-{orphan_dels}), {} more file(s) — ",
+            files.len()
+        )
+    } else {
+        format!("[omitted diff summary: {} file(s) — ", files.len())
+    };
     let mut shown = 0usize;
     for stat in files.iter().take(MAX_DIFF_FILES) {
         let entry = format!("{} (+{}/-{})", stat.path, stat.adds, stat.dels);
@@ -182,10 +186,12 @@ mod tests {
     }
 
     #[test]
-    fn summarizes_omitted_multi_file_and_single_file_diff() {
+    fn summarizes_omitted_multi_file_mid_file_and_b_prefix_paths() {
         let multi = vec![
-            "diff --git a/src/a.rs b/src/a.rs",
-            "+++ b/src/a.rs",
+            "+truncated_file_add",
+            "-truncated_file_del",
+            "diff --git a/b/nested.rs b/b/nested.rs",
+            "+++ b/b/nested.rs",
             "@@ -1,2 +1,3 @@",
             "+added1",
             "+added2",
@@ -194,8 +200,9 @@ mod tests {
             "+only_add",
         ];
         let s = summarize_omitted_diff(&multi, 400).unwrap();
-        assert!(s.contains("2 file(s)"), "{s}");
-        assert!(s.contains("src/a.rs (+2/-1)"), "{s}");
+        assert!(s.contains("current (+1/-1)"), "{s}");
+        assert!(s.contains("2 more file(s)"), "{s}");
+        assert!(s.contains("b/nested.rs (+2/-1)"), "{s}");
         assert!(s.contains("src/b.rs (+1/-0)"), "{s}");
 
         let single = vec!["@@ -10,3 +10,4 @@", "+new_line", "-old_line"];

@@ -6216,13 +6216,24 @@ async fn run_command_with_root_env_and_files_cancel_core(
                 };
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
-                // A pipeline stage and the final capture both use OsPipe. Keep a
-                // duplicate only for commands that may need rg's display default.
-                if ast_info.has_dynamic_command || ast_info.used_builtins.contains("rg") {
-                    if let ShellPipeWriter::OsPipe(writer) = &stdout_w {
-                        *stats_for_thread.display_pipe.lock() = Some(writer.try_clone()?);
+                struct DisplayPipeGuard(Arc<ExecStats>);
+                impl Drop for DisplayPipeGuard {
+                    fn drop(&mut self) {
+                        self.0.display_pipe.lock().take();
                     }
                 }
+                let display_pipe_guard = if ast_info.has_dynamic_command
+                    || ast_info.used_builtins.contains("rg")
+                {
+                    if let ShellPipeWriter::OsPipe(writer) = &stdout_w {
+                        *stats_for_thread.display_pipe.lock() = Some(writer.try_clone()?);
+                        Some(DisplayPipeGuard(stats_for_thread.clone()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
 
                 let stdout_handle =
                     pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
@@ -6331,7 +6342,7 @@ async fn run_command_with_root_env_and_files_cancel_core(
                     exec_fut.await
                 };
                 // Release the duplicate before waiting for EOF on the capture.
-                stats_for_thread.display_pipe.lock().take();
+                drop(display_pipe_guard);
                 if let Some(bt) = bg_grace_task {
                     bt.abort();
                 }

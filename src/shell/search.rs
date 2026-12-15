@@ -2365,6 +2365,7 @@ impl ShellCommand for FdCommand {
 pub(super) fn fd_changed_within(raw: &str) -> Result<std::time::SystemTime, String> {
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    let raw = raw.trim();
     if let Ok(day) = crate::metrics::NaiveDate::parse(raw) {
         return Ok(UNIX_EPOCH + Duration::from_millis(day.local_start_ms()));
     }

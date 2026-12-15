@@ -17,8 +17,15 @@ pub(crate) struct SliceTarget<'a> {
 }
 
 /// Parses `file:start-end[,start2-end2,...]`, `file:line`, or `file#symbol[,sym2,...]`.
-/// Preserves Windows drive prefixes like `C:/foo/bar.rs:10-20,50-60` and `C:/foo/bar.rs#fn_name`.
+/// Preserves Windows drive prefixes like `C:/foo/bar.rs:10-20,50-60` and `C:/foo/bar.rs#fn_name`,
+/// as well as filenames containing `#` when given an explicit `:range` suffix (`foo#1.rs:10-20`).
 pub(crate) fn parse_slice_target(spec: &str, default_ctx: usize) -> Option<SliceTarget<'_>> {
+    // Try explicit `:range` first so filenames containing `#` (e.g. `foo#1.rs:10-20`)
+    // parse cleanly as line ranges instead of misinterpreting `#1.rs:10-20` as a symbol.
+    if let Some(target) = parse_range_spec(spec, default_ctx) {
+        return Some(target);
+    }
+
     if let Some((file_part, sym_part)) = split_symbol_spec(spec) {
         let symbols: Vec<&str> = sym_part
             .split(',')
@@ -34,6 +41,10 @@ pub(crate) fn parse_slice_target(spec: &str, default_ctx: usize) -> Option<Slice
         });
     }
 
+    None
+}
+
+fn parse_range_spec(spec: &str, default_ctx: usize) -> Option<SliceTarget<'_>> {
     let colon = spec.rfind(':')?;
     let path_part = &spec[..colon];
     let range_part = &spec[colon + 1..];
@@ -177,13 +188,139 @@ fn looks_like_member_method_decl(line: &str, symbol: &str) -> bool {
     false
 }
 
+/// Checks whether a declaration line declares `symbol` (not merely mentioning it in a
+/// parameter list, return type, or generic bound).
 fn line_declares_symbol(line: &str, symbol: &str, ext: &str) -> bool {
     if ext == "md" || ext == "markdown" {
         let heading = line.trim_start().trim_start_matches('#').trim();
         return heading.eq_ignore_ascii_case(symbol)
             || heading.to_lowercase().contains(&symbol.to_lowercase());
     }
-    contains_whole_ident(line, symbol)
+    if let Some(declared) = extract_declared_name(line) {
+        return declared == symbol;
+    }
+    // For declarations without a recognizable keyword (e.g. C/C++/Java method headers or
+    // non-outline languages), only scan the header portion before `(` / `->` / `=` / `{`
+    // so parameter types and return types do not produce false positives.
+    let header_end = line
+        .find(['(', '=', '{'])
+        .unwrap_or(line.len());
+    contains_whole_ident(&line[..header_end], symbol)
+}
+
+/// Extracts the primary identifier name introduced by a standard declaration keyword
+/// (`fn`, `struct`, `enum`, `trait`, `type`, `const`, `static`, `mod`, `def`, `class`,
+/// `interface`, `function`, `func`, `record`, `object`, `impl`, `let`, `var`, `val`).
+fn extract_declared_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim();
+    const DECL_KEYWORDS: &[&str] = &[
+        "fn",
+        "struct",
+        "enum",
+        "trait",
+        "type",
+        "const",
+        "static",
+        "mod",
+        "def",
+        "class",
+        "interface",
+        "function",
+        "func",
+        "record",
+        "object",
+        "let",
+        "var",
+        "val",
+        "macro_rules!",
+    ];
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        // Stop scanning once we enter parameter lists, bodies, or assignments.
+        if matches!(bytes[i], b'(' | b'{' | b'=') {
+            break;
+        }
+        if is_ident_byte(bytes[i]) {
+            let start = i;
+            while i < bytes.len() && (is_ident_byte(bytes[i]) || bytes[i] == b'!') {
+                i += 1;
+            }
+            let tok = &trimmed[start..i];
+            if tok == "func" {
+                // Go method receiver: `func (r *Recv) MethodName(...)`
+                let mut rest = trimmed[i..].trim_start();
+                if rest.starts_with('(') {
+                    if let Some(close) = rest.find(')') {
+                        rest = rest[close + 1..].trim_start();
+                    }
+                }
+                return take_leading_ident(rest);
+            }
+            if tok == "impl" {
+                // `impl<T> Trait for Type` or `impl Type` — avoid shadowing struct/fn names.
+                return None;
+            }
+            if DECL_KEYWORDS.contains(&tok) {
+                let mut rest = trimmed[i..].trim_start();
+                // Skip optional Java/Kotlin/C# generics or JS `*` generator marker before name.
+                if rest.starts_with('*') {
+                    rest = rest[1..].trim_start();
+                }
+                if rest.starts_with('<') {
+                    if let Some(close) = find_matching_angle(rest) {
+                        rest = rest[close + 1..].trim_start();
+                    }
+                }
+                // `static mut FOO` / `const fn foo` / `type alias`
+                if tok == "static" && rest.starts_with("mut") {
+                    let after_mut = &rest[3..];
+                    if after_mut.starts_with(|c: char| c.is_ascii_whitespace()) {
+                        rest = after_mut.trim_start();
+                    }
+                }
+                if let Some(name) = take_leading_ident(rest) {
+                    if !matches!(name, "fn" | "async" | "unsafe" | "extern" | "mut") {
+                        return Some(name);
+                    }
+                }
+            }
+            continue;
+        }
+        let step = trimmed[i..].chars().next().map_or(1, char::len_utf8);
+        i += step;
+    }
+    None
+}
+
+fn find_matching_angle(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    for (idx, b) in s.bytes().enumerate() {
+        match b {
+            b'<' => depth += 1,
+            b'>' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn take_leading_ident(s: &str) -> Option<&str> {
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '$' {
+            end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (end > 0).then(|| &s[..end])
 }
 
 fn contains_whole_ident(haystack: &str, needle: &str) -> bool {
@@ -212,7 +349,7 @@ fn find_symbol_end_line(lines: &[&str], start_idx: usize, ext: &str) -> usize {
     if matches!(ext, "md" | "markdown") {
         return find_markdown_end(lines, start_idx, max_idx);
     }
-    if matches!(ext, "py" | "yaml" | "yml") {
+    if matches!(ext, "py" | "pyi" | "yaml" | "yml") {
         return find_indent_end(lines, start_idx, max_idx);
     }
     if is_brace_language(ext) {
@@ -244,12 +381,27 @@ fn is_brace_language(ext: &str) -> bool {
     )
 }
 
+fn has_backtick_strings(ext: &str) -> bool {
+    matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "go")
+}
+
+#[derive(Default)]
+struct BraceScanState {
+    block_comment_depth: usize,
+    /// Active Rust raw string with `hashes` `#` delimiters (e.g. `r#"..."#` -> `Some(1)`).
+    rust_raw_hashes: Option<usize>,
+    /// Active multi-line backtick string (JS/TS template literal or Go raw string).
+    in_backtick: bool,
+}
+
 fn find_brace_end(lines: &[&str], start_idx: usize, max_idx: usize, ext: &str) -> usize {
     let mut depth = 0i32;
     let mut saw_open = false;
     let is_rust = ext == "rs";
+    let allow_backtick = has_backtick_strings(ext);
+    let mut state = BraceScanState::default();
     for (idx, &raw) in lines.iter().enumerate().take(max_idx + 1).skip(start_idx) {
-        let (opens, closes, ends_semi) = scan_line_braces(raw, is_rust);
+        let (opens, closes, ends_semi) = scan_line_braces(raw, is_rust, allow_backtick, &mut state);
         if opens > 0 {
             saw_open = true;
         }
@@ -264,10 +416,14 @@ fn find_brace_end(lines: &[&str], start_idx: usize, max_idx: usize, ext: &str) -
     max_idx + 1
 }
 
-/// Scans a single line for `{`, `}`, and trailing `;` outside string/char literals and `//` comments.
-/// In Rust files, distinguishes lifetimes (`'a`, `'static`, `'_`) from character literals (`'x'`, `'\n'`, `'\x7f'`, `'\u{1f600}'`)
-/// so lifetimes never swallow opening braces.
-fn scan_line_braces(line: &str, is_rust: bool) -> (i32, i32, bool) {
+/// Scans a single line for `{`, `}`, and trailing `;` outside comments, Rust raw strings,
+/// backtick strings (JS/TS/Go), and regular string/char literals.
+fn scan_line_braces(
+    line: &str,
+    is_rust: bool,
+    allow_backtick: bool,
+    state: &mut BraceScanState,
+) -> (i32, i32, bool) {
     let bytes = line.as_bytes();
     let mut i = 0;
     let mut opens = 0i32;
@@ -277,6 +433,50 @@ fn scan_line_braces(line: &str, is_rust: bool) -> (i32, i32, bool) {
 
     while i < bytes.len() {
         let b = bytes[i];
+        // 1. Inside a multi-line block comment `/* ... */` (nested in Rust).
+        if state.block_comment_depth > 0 {
+            if is_rust && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                state.block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                state.block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        // 2. Inside a Rust raw string `r#"..."#`.
+        if let Some(hashes) = state.rust_raw_hashes {
+            if b == b'"' {
+                let mut matched = 0usize;
+                while matched < hashes && bytes.get(i + 1 + matched) == Some(&b'#') {
+                    matched += 1;
+                }
+                if matched == hashes {
+                    state.rust_raw_hashes = None;
+                    i += 1 + hashes;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // 3. Inside a backtick string (JS/TS template literal or Go raw string).
+        if state.in_backtick {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                state.in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        // 4. Inside a single-line `"..."` or `'...'` literal.
         if let Some(q) = in_str {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 2;
@@ -288,8 +488,27 @@ fn scan_line_braces(line: &str, is_rust: bool) -> (i32, i32, bool) {
             i += 1;
             continue;
         }
+        // Comments
         if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
             break;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            state.block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+        // Rust raw strings: `r"..."`, `r#"..."#`, `br"..."`, `br#"..."#`, `cr#"..."#`
+        if is_rust {
+            if let Some((after_open, hashes)) = parse_rust_raw_string_open(bytes, i) {
+                state.rust_raw_hashes = Some(hashes);
+                i = after_open;
+                continue;
+            }
+        }
+        if allow_backtick && b == b'`' {
+            state.in_backtick = true;
+            i += 1;
+            continue;
         }
         if b == b'"' {
             in_str = Some(b'"');
@@ -321,6 +540,30 @@ fn scan_line_braces(line: &str, is_rust: bool) -> (i32, i32, bool) {
         i += 1;
     }
     (opens, closes, last_code_byte == b';')
+}
+
+/// Checks if `bytes[i..]` starts a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
+/// not preceded by an identifier character. Returns `(index_after_opening_quote, hash_count)`.
+fn parse_rust_raw_string_open(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if i > 0 && is_ident_byte(bytes[i - 1]) {
+        return None;
+    }
+    let r_pos = if bytes[i] == b'r' {
+        i
+    } else if matches!(bytes[i], b'b' | b'c') && bytes.get(i + 1) == Some(&b'r') {
+        i + 1
+    } else {
+        return None;
+    };
+    let mut j = r_pos + 1;
+    while bytes.get(j) == Some(&b'#') {
+        j += 1;
+    }
+    if bytes.get(j) == Some(&b'"') {
+        Some((j + 1, j - (r_pos + 1)))
+    } else {
+        None
+    }
 }
 
 /// If `line[quote_idx..]` begins a Rust char literal (`'a'`, `'\n'`, `'\x7f'`, `'\u{...}'`),
@@ -360,17 +603,60 @@ fn rust_char_literal_end(line: &str, quote_idx: usize) -> Option<usize> {
 
 fn find_indent_end(lines: &[&str], start_idx: usize, max_idx: usize) -> usize {
     let base_indent = leading_spaces(lines[start_idx]);
+    let mut paren_depth = count_bracket_delta(lines[start_idx]);
     let mut last_non_empty = start_idx;
     for (idx, &raw) in lines.iter().enumerate().take(max_idx + 1).skip(start_idx + 1) {
-        if raw.trim().is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if paren_depth > 0 {
+            // Still inside a multi-line signature like `def foo(\n a: int,\n) -> int:`.
+            paren_depth = (paren_depth + count_bracket_delta(raw)).max(0);
+            last_non_empty = idx;
             continue;
         }
         if leading_spaces(raw) <= base_indent {
             return last_non_empty + 1;
         }
+        paren_depth = (paren_depth + count_bracket_delta(raw)).max(0);
         last_non_empty = idx;
     }
     last_non_empty + 1
+}
+
+/// Counts net `(`/`[`/`{` minus `)`/`]`/`}` on a Python/YAML line outside strings and `#` comments.
+fn count_bracket_delta(line: &str) -> i32 {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut delta = 0i32;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'#' {
+            break;
+        }
+        if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+        } else if matches!(b, b'(' | b'[' | b'{') {
+            delta += 1;
+        } else if matches!(b, b')' | b']' | b'}') {
+            delta -= 1;
+        }
+        i += 1;
+    }
+    delta
 }
 
 fn leading_spaces(line: &str) -> usize {
@@ -386,11 +672,32 @@ fn find_markdown_end(lines: &[&str], start_idx: usize, max_idx: usize) -> usize 
         .bytes()
         .take_while(|&b| b == b'#')
         .count();
+    let mut active_fence: Option<(u8, usize)> = None;
     for (idx, &raw) in lines.iter().enumerate().take(max_idx + 1).skip(start_idx + 1) {
         let trimmed = raw.trim_start();
+        if let Some((fence_ch, fence_len)) = active_fence {
+            let run = trimmed.bytes().take_while(|&b| b == fence_ch).count();
+            if run >= fence_len && trimmed[run..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            let run = trimmed.bytes().take_while(|&b| b == b'`').count();
+            active_fence = Some((b'`', run));
+            continue;
+        }
+        if trimmed.starts_with("~~~") {
+            let run = trimmed.bytes().take_while(|&b| b == b'~').count();
+            active_fence = Some((b'~', run));
+            continue;
+        }
         if trimmed.starts_with('#') {
             let level = trimmed.bytes().take_while(|&b| b == b'#').count();
-            if level > 0 && level <= base_level {
+            let after = trimmed.as_bytes().get(level).copied();
+            let valid_atx = (1..=6).contains(&level)
+                && matches!(after, None | Some(b' ' | b'\t'));
+            if valid_atx && level <= base_level {
                 return idx;
             }
         }
@@ -418,6 +725,14 @@ mod tests {
                 selectors: SliceSelectors::Symbols(vec!["saveConvoi", "deleteConvoi"]),
             })
         );
+        // Filename containing `#` with explicit line range parses as range, not symbol.
+        assert_eq!(
+            parse_slice_target("foo#1.rs:10-20", 10),
+            Some(SliceTarget {
+                file: "foo#1.rs",
+                selectors: SliceSelectors::Ranges(vec![(10, 20)]),
+            })
+        );
         assert_eq!(parse_slice_target("no_range.rs", 10), None);
     }
 
@@ -442,37 +757,65 @@ mod tests {
     }
 
     #[test]
-    fn rust_lifetimes_and_utf8_symbols_do_not_break_or_panic() {
+    fn rust_lifetimes_raw_strings_block_comments_and_declaration_anchoring() {
         let rs = vec![
-            "pub fn borrow_one<'a>(s: &'a str) -> &'a str {",
+            "pub struct ExecCtx {",
+            "    pub ok: bool,",
+            "}",
+            "pub fn borrow_one<'a>(ctx: &'a ExecCtx) -> &'a str {",
+            "    let raw1 = r\"\\\";",
+            "    let raw2 = r#\"{\"}\"#;",
+            "    /* } block comment",
+            "       still comment } */",
             "    let brace = '{';",
             "    let escaped = '\\'';",
-            "    s",
+            "    \"ok\"",
             "}",
             "pub fn single_lifetime<'a>(x: i32) -> i32 {",
             "    x + 1",
             "}",
         ];
-        assert_eq!(resolve_symbol_ranges(&rs, "lib.rs", "borrow_one"), vec![(1, 5)]);
-        assert_eq!(resolve_symbol_ranges(&rs, "lib.rs", "single_lifetime"), vec![(6, 8)]);
+        // `#ExecCtx` must match only `struct ExecCtx`, NOT `fn borrow_one(ctx: &ExecCtx)`.
+        assert_eq!(resolve_symbol_ranges(&rs, "lib.rs", "ExecCtx"), vec![(1, 3)]);
+        assert_eq!(resolve_symbol_ranges(&rs, "lib.rs", "borrow_one"), vec![(4, 12)]);
+        assert_eq!(resolve_symbol_ranges(&rs, "lib.rs", "single_lifetime"), vec![(13, 15)]);
 
-        // Multi-byte UTF-8 symbol search must never panic on char boundary advancement.
-        let md = vec!["## Раздел", "Текст", "## Другой"];
-        assert_eq!(resolve_symbol_ranges(&md, "notes.md", "Раздел"), vec![(1, 2)]);
-        assert!(!contains_whole_ident("префикс_тест", "тест_нет"));
+        let ts = vec![
+            "export function render(x: string): string {",
+            "  const tpl = `hello }",
+            "  world {`;",
+            "  return tpl + x;",
+            "}",
+        ];
+        assert_eq!(resolve_symbol_ranges(&ts, "app.ts", "render"), vec![(1, 5)]);
     }
 
     #[test]
-    fn resolves_python_indent_block() {
+    fn resolves_python_multiline_signature_and_markdown_code_fences() {
         let py = vec![
-            "def alpha():",
-            "    x = 1",
-            "    return x",
+            "def alpha(",
+            "    a: int,",
+            "    b: int,",
+            ") -> int:",
+            "    return a + b",
             "",
             "def beta():",
             "    return 2",
         ];
-        assert_eq!(resolve_symbol_ranges(&py, "app.py", "alpha"), vec![(1, 3)]);
-        assert_eq!(resolve_symbol_ranges(&py, "app.py", "beta"), vec![(5, 6)]);
+        assert_eq!(resolve_symbol_ranges(&py, "app.py", "alpha"), vec![(1, 5)]);
+        assert_eq!(resolve_symbol_ranges(&py, "app.py", "beta"), vec![(7, 8)]);
+
+        let md = vec![
+            "## Раздел",
+            "```bash",
+            "# comment inside fence",
+            "echo hi",
+            "```",
+            "#not-a-heading",
+            "Текст",
+            "## Другой",
+        ];
+        assert_eq!(resolve_symbol_ranges(&md, "notes.md", "Раздел"), vec![(1, 7)]);
+        assert!(!contains_whole_ident("префикс_тест", "тест_нет"));
     }
 }

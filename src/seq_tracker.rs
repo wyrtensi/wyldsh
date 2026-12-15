@@ -117,10 +117,44 @@ pub(crate) fn is_readonly_command(cmd: &str) -> bool {
             .any(|t| matches!(*t, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")),
         "rg" | "grep" | "fd" | "slice" | "outline" | "cat" | "head" | "tail" | "ls" | "dir"
         | "stat" | "wc" | "diff" | "nl" | "file" | "which" | "sha256sum" | "md5sum" => true,
-        "git" => matches!(
-            rest.first().copied(),
-            Some("status" | "diff" | "log" | "show" | "branch" | "rev-parse" | "ls-files" | "blame")
-        ),
+        "git" => is_readonly_git(&rest),
+        _ => false,
+    }
+}
+
+fn is_readonly_git(args: &[&str]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "-C" | "-c" | "--git-dir" | "--work-tree" => i += 2,
+            s if s.starts_with("--git-dir=") || s.starts_with("--work-tree=") => i += 1,
+            "--no-pager" | "-P" => i += 1,
+            _ => break,
+        }
+    }
+    let Some(&sub) = args.get(i) else {
+        return false;
+    };
+    let tail = &args[i + 1..];
+    match sub {
+        "status" | "diff" | "log" | "show" | "rev-parse" | "ls-files" | "blame" => true,
+        "branch" => {
+            tail.is_empty()
+                || tail.iter().all(|a| {
+                    matches!(
+                        *a,
+                        "-a" | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                            | "--list"
+                            | "--show-current"
+                            | "--no-color"
+                    )
+                })
+        }
         _ => false,
     }
 }
@@ -156,6 +190,11 @@ mod tests {
         assert!(!is_readonly_command("find . -name '*.tmp' -delete"));
         assert!(!is_readonly_command("rg foo src | tee out.txt"));
         assert!(is_readonly_command("git status"));
+        assert!(is_readonly_command("git -C repo status"));
+        assert!(is_readonly_command("git branch -a"));
+        assert!(is_readonly_command("git branch --show-current"));
+        assert!(!is_readonly_command("git branch -D feature"));
+        assert!(!is_readonly_command("git branch new-branch"));
         assert!(!is_readonly_command("git commit -m test"));
     }
 }

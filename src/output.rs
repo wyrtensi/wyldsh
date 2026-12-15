@@ -2846,7 +2846,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
     let cursor_cap = (budget / 4).clamp(96, 360);
     let mut reserve = spill_footer.len() + cursor_cap.min(180) + 8;
 
-    for _ in 0..3 {
+    for _ in 0..5 {
         let body_cap = budget.saturating_sub(reserve);
         if body_cap < 24 {
             break;
@@ -3144,7 +3144,7 @@ fn format_exact_read_overflow(
     let spill_footer = spill_footer_for_hint(hint);
     let mut reserve = spill_footer.len() + 140;
 
-    for _ in 0..3 {
+    for _ in 0..5 {
         let body_cap = budget.saturating_sub(reserve);
         if body_cap < 24 {
             break;
@@ -6118,5 +6118,42 @@ error[E0425]: cannot find value `x`
             !rendered.contains("warning(s) folded"),
             "warnings folded despite preserve_warnings:\n{rendered}"
         );
+    }
+
+    #[test]
+    fn exact_read_overflow_appends_outline_and_diff_summaries_within_budget() {
+        let mut code = String::new();
+        for i in 1..=120 {
+            code.push_str(&format!(
+                "pub fn func_{i}(arg: usize) -> usize {{\n    let v = arg + {i};\n    v * 2\n}}\n"
+            ));
+        }
+        let budget = 1_400;
+        let cat_out = format_exact_read_overflow(
+            &code,
+            &ExactReadKind::Cat,
+            Some("src/demo.rs"),
+            budget,
+            &JumpHint::None,
+        );
+        assert!(cat_out.len() <= budget, "cat spill exceeded budget: {}", cat_out.len());
+        assert!(cat_out.contains("continue: slice src/demo.rs:"), "{cat_out}");
+        assert!(cat_out.contains("[omitted outline ("), "{cat_out}");
+
+        let mut diff = String::from("diff --git a/src/first.rs b/src/first.rs\n+++ b/src/first.rs\n@@ -1,50 +1,50 @@\n");
+        for i in 0..40 {
+            diff.push_str(&format!("+added_line_{i}_padding_for_spill_budget_check\n"));
+        }
+        diff.push_str("diff --git a/b/second.rs b/b/second.rs\n+++ b/b/second.rs\n@@ -1,2 +1,3 @@\n+new_a\n-old_a\n");
+        let diff_out = format_exact_read_overflow(
+            &diff,
+            &ExactReadKind::Diff,
+            None,
+            budget,
+            &JumpHint::None,
+        );
+        assert!(diff_out.len() <= budget, "diff spill exceeded budget: {}", diff_out.len());
+        assert!(diff_out.contains("[omitted diff summary:"), "{diff_out}");
+        assert!(diff_out.contains("b/second.rs (+1/-1)"), "{diff_out}");
     }
 }
