@@ -1875,10 +1875,13 @@ mod tests {
 
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let src_dir = root.join("src_tree");
             fs::create_dir_all(&src_dir).unwrap();
             let junc_path = src_dir.join("escape_junc");
             let junc_out = std::process::Command::new("cmd")
+                .creation_flags(CREATE_NO_WINDOW)
                 .args([
                     "/c",
                     "mklink",
@@ -1902,6 +1905,7 @@ mod tests {
 
                 let dst_junc = root.join("dst_junc");
                 let _ = std::process::Command::new("cmd")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "/c",
                         "mklink",
@@ -3874,19 +3878,24 @@ mod tests {
         // NTFS junction detected by `[ -L ]` and `test -L` even under `--root` (must not dereference to target!)
         let junc_path = base.join("junc_dir");
         let target_dir = base.join("target_dir");
-        let mk_ok = std::process::Command::new("cmd.exe")
-            .args([
-                "/c",
-                "mklink",
-                "/J",
-                &junc_path.to_string_lossy(),
-                &target_dir.to_string_lossy(),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let mk_ok = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("cmd.exe")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junc_path.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+        };
         if mk_ok {
             let r_junc = run_command_with_root(
                 "[ -L junc_dir ] && test -L junc_dir && [ ! -L app.ts ] && echo junc_ok",

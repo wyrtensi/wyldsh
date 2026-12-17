@@ -48,8 +48,8 @@ use windows_sys::Win32::System::Threading::{
     UpdateProcThreadAttribute, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
     LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    WT_EXECUTEONLYONCE,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESHOWWINDOW, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    STARTUPINFOW, WT_EXECUTEONLYONCE,
 };
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
@@ -1871,7 +1871,8 @@ fn spawn_into_job_with_stdio(
 
     let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
-    si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si_ex.StartupInfo.wShowWindow = 0; // SW_HIDE
     si_ex.StartupInfo.hStdInput = stdin_read.raw();
     si_ex.StartupInfo.hStdOutput = stdout_write.raw();
     si_ex.StartupInfo.hStdError = stderr_write.raw();

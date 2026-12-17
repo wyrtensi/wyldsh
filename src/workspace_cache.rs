@@ -2618,12 +2618,17 @@ mod tests {
         fs::write(&target_file, "outside_v1\n").unwrap();
 
         // Create an NTFS junction real\junc -> outside
-        let status = std::process::Command::new("cmd")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&link_dir)
-            .arg(&outside_dir)
-            .output()
-            .unwrap();
+        let status = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("cmd")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&link_dir)
+                .arg(&outside_dir)
+                .output()
+                .unwrap()
+        };
         assert!(status.status.success(), "mklink /J failed: {:?}", status);
 
         let cache = global();
@@ -2652,10 +2657,15 @@ mod tests {
 
         // unwatch_root must join watcher thread cleanly so immediate dir removal succeeds.
         cache.unwatch_root(&real_dir);
-        let _ = std::process::Command::new("cmd")
-            .args(["/d", "/c", "rmdir"])
-            .arg(&link_dir)
-            .output();
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("cmd")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/d", "/c", "rmdir"])
+                .arg(&link_dir)
+                .output();
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -3083,12 +3093,17 @@ mod tests {
         fs::write(raw.join("real/small.bin"), b"ELF\x00\x01\x02\x03").unwrap();
         fs::write(raw.join("outside/secret.txt"), "outside_v1\n").unwrap();
         let junc = raw.join("real").join("junc");
-        let st = std::process::Command::new("cmd")
-            .args(["/d", "/c", "mklink", "/J"])
-            .arg(&junc)
-            .arg(raw.join("outside"))
-            .output()
-            .unwrap();
+        let st = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("cmd")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&junc)
+                .arg(raw.join("outside"))
+                .output()
+                .unwrap()
+        };
         assert!(st.status.success(), "mklink /J failed: {:?}", st);
         let base = canonical_key(&raw);
         let note = base.join("sub/note.txt");
@@ -3145,10 +3160,15 @@ mod tests {
         assert!(cache.get_cached_bytes(&note).is_none());
         cache.unwatch_root(&base);
         cache.clear_all();
-        let _ = std::process::Command::new("cmd")
-            .args(["/d", "/c", "rmdir"])
-            .arg(&link)
-            .output();
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let _ = std::process::Command::new("cmd")
+                .creation_flags(CREATE_NO_WINDOW)
+                .args(["/d", "/c", "rmdir"])
+                .arg(&link)
+                .output();
+        }
         let _ = fs::remove_dir_all(&raw);
     }
 
