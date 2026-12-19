@@ -402,6 +402,18 @@ fn d_find(
 ) -> (i32, String, String) {
     match run_find_raw_sync(args, cwd, env, ctx) {
         Ok(found) => {
+            if RAW_CAPTURE_REQUEST.with(|r| r.replace(false)) {
+                RAW_CAPTURE_OUT.with(|slot| {
+                    *slot.borrow_mut() = Some(RawCapture {
+                        code: found.code,
+                        stdout: found.stdout,
+                        stderr: found.stderr,
+                        dropped_stdout: 0,
+                        dropped_stderr: 0,
+                    });
+                });
+                return (found.code, String::new(), String::new());
+            }
             let pref = ctx.fallback_preference();
             let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
                 found.stdout,
@@ -1140,7 +1152,21 @@ fn d_with_lock(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    crate::ops_extra::run_with_lock_sync(args, cwd, env, ctx, stdin)
+    let out = crate::ops_extra::run_with_lock_raw_sync(args, cwd, env, ctx, stdin);
+    if RAW_CAPTURE_REQUEST.with(|r| r.replace(false)) {
+        RAW_CAPTURE_OUT.with(|slot| {
+            *slot.borrow_mut() = Some(RawCapture {
+                code: out.exit_code,
+                stdout: out.stdout,
+                stderr: out.stderr,
+                dropped_stdout: 0,
+                dropped_stderr: 0,
+            });
+        });
+        return (out.exit_code, String::new(), String::new());
+    }
+    let (code, stdout, stderr, _) = decode_subcommand_output_text(out, env, ctx);
+    (code, stdout, stderr)
 }
 
 fn d_websearch(
@@ -4768,13 +4794,17 @@ impl ShellCommand for WithLockCommand {
             } else {
                 None
             };
-            let (code, out, err) = tokio::task::spawn_blocking(move || {
-                crate::ops_extra::run_with_lock_sync(&args, &cwd, &env_map, &ctx, stdin_opt)
+            let out = tokio::task::spawn_blocking(move || {
+                crate::ops_extra::run_with_lock_raw_sync(&args, &cwd, &env_map, &ctx, stdin_opt)
             })
             .await
-            .unwrap_or_else(|e| (1, String::new(), format!("with-lock: {e}\n")));
-            write_pipes_async(context.stdout, context.stderr, out.into_bytes(), err.into_bytes()).await;
-            ExecuteResult::from_exit_code(code)
+            .unwrap_or_else(|e| SubcommandOutput {
+                exit_code: 1,
+                stderr: format!("with-lock: {e}\n").into_bytes(),
+                ..SubcommandOutput::default()
+            });
+            write_pipes_async(context.stdout, context.stderr, out.stdout, out.stderr).await;
+            ExecuteResult::from_exit_code(out.exit_code)
         }
         .boxed_local()
     }
@@ -7404,37 +7434,37 @@ fn subcommand_fallback_pref(
     }
 }
 
-/// Text-decoding wrapper around [`dispatch_subcommand_inner`] kept for
-/// wyldsh-only callers (such as `ops_extra.rs`) that consume decoded `String`
-/// output and do not own the outermost `raw_stdout_bytes` boundary.
-pub(crate) fn dispatch_subcommand(
-    cmd_name: &str,
-    args: &[String],
-    cwd: &Path,
+fn trim_builtin_truncated_utf8_tail(out: &mut SubcommandOutput) {
+    if out.external {
+        return;
+    }
+    if out.truncated_stdout_bytes > 0 && memchr::memchr(0, &out.stdout).is_none() {
+        let before = out.stdout.len();
+        runner_win::trim_truncated_utf8_tail(&mut out.stdout);
+        out.truncated_stdout_bytes += (before - out.stdout.len()) as u64;
+    }
+    if out.truncated_stderr_bytes > 0 && memchr::memchr(0, &out.stderr).is_none() {
+        let before = out.stderr.len();
+        runner_win::trim_truncated_utf8_tail(&mut out.stderr);
+        out.truncated_stderr_bytes += (before - out.stderr.len()) as u64;
+    }
+}
+
+/// Text-decoding helper for callers (such as `ops_extra::run_memo_sync`) that
+/// already dispatched via `builtins_text::dispatch_nested_raw` (which handles
+/// nesting bounds, `used_external`, and footer truncation reporting) and need
+/// decoded `String` output without duplicating the stderr truncation notice.
+pub(crate) fn decode_subcommand_output_text(
+    mut out: SubcommandOutput,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-    stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, String, String, bool) {
-    match dispatch_subcommand_inner(cmd_name, args, cwd, env, ctx, stdin_opt) {
-        DispatchCapture::Text {
-            code,
-            stdout,
-            stderr,
-        } => (code, stdout, stderr, false),
-        DispatchCapture::Raw(out) => {
-            let pref = subcommand_fallback_pref(&out, env, ctx);
-            let dec_out = crate::encoding::decode_vec_smart(out.stdout, pref, true);
-            let dec_err = crate::encoding::decode_vec_smart(out.stderr, pref, true);
-            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
-            let mut stderr = dec_err.text;
-            append_capture_truncation_notice(
-                &mut stderr,
-                out.truncated_stdout_bytes,
-                out.truncated_stderr_bytes,
-            );
-            (out.exit_code, dec_out.text, stderr, out.external)
-        }
-    }
+    trim_builtin_truncated_utf8_tail(&mut out);
+    let pref = subcommand_fallback_pref(&out, env, ctx);
+    let dec_out = crate::encoding::decode_vec_smart(out.stdout, pref, true);
+    let dec_err = crate::encoding::decode_vec_smart(out.stderr, pref, true);
+    ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+    (out.exit_code, dec_out.text, dec_err.text, out.external)
 }
 
 /// Outermost-boundary variant used by the direct built-in fast path: keeps
@@ -7454,7 +7484,8 @@ fn dispatch_subcommand_top(
             stdout,
             stderr,
         } => (code, stdout, stderr, false),
-        DispatchCapture::Raw(out) => {
+        DispatchCapture::Raw(mut out) => {
+            trim_builtin_truncated_utf8_tail(&mut out);
             let pref = subcommand_fallback_pref(&out, env, ctx);
             let (dec_out, raw_bin) = decode_top_level_stdout(out.stdout, pref, ctx.stats.ephemeral);
             ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
@@ -7962,6 +7993,107 @@ mod tests {
         assert!(glob_expand_blocking(abs.clone(), &root, opts, Some(&root)).is_err());
         let free = glob_expand_blocking(abs, &root, opts, None).unwrap();
         assert_eq!(free.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trim_builtin_truncated_utf8_tail_clears_split_codepoint_only_for_text_builtins() {
+        // Valid UTF-8 "abc" + leading 2 bytes of 3-byte '日' (E6 97 A5).
+        let mut split = SubcommandOutput {
+            exit_code: 0,
+            stdout: b"abc\xe6\x97".to_vec(),
+            stderr: b"err\xc3".to_vec(),
+            truncated_stdout_bytes: 1,
+            truncated_stderr_bytes: 1,
+            external: false,
+        };
+        trim_builtin_truncated_utf8_tail(&mut split);
+        assert_eq!(split.stdout, b"abc");
+        assert_eq!(split.stderr, b"err");
+        assert_eq!(split.truncated_stdout_bytes, 3);
+        assert_eq!(split.truncated_stderr_bytes, 2);
+
+        let ctx = ExecCtx {
+            root: None,
+            stats: Arc::new(ExecStats {
+                ephemeral: true,
+                ..ExecStats::default()
+            }),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let (dec_out, raw_bin) =
+            decode_top_level_stdout(split.stdout.clone(), crate::encoding::FallbackPreference::Unset, ctx.stats.ephemeral);
+        assert_eq!(dec_out.text, "abc");
+        assert_eq!(dec_out.invalid_sequences, 0);
+        assert!(raw_bin.is_none());
+
+        // Binary (contains NUL) and external outputs must remain untouched.
+        let mut bin = SubcommandOutput {
+            stdout: b"\x00abc\xe6\x97".to_vec(),
+            truncated_stdout_bytes: 1,
+            external: false,
+            ..SubcommandOutput::default()
+        };
+        trim_builtin_truncated_utf8_tail(&mut bin);
+        assert_eq!(bin.stdout, b"\x00abc\xe6\x97");
+        assert_eq!(bin.truncated_stdout_bytes, 1);
+
+        let mut ext = SubcommandOutput {
+            stdout: b"abc\xe6\x97".to_vec(),
+            truncated_stdout_bytes: 1,
+            external: true,
+            ..SubcommandOutput::default()
+        };
+        trim_builtin_truncated_utf8_tail(&mut ext);
+        assert_eq!(ext.stdout, b"abc\xe6\x97");
+        assert_eq!(ext.truncated_stdout_bytes, 1);
+    }
+
+    #[test]
+    fn d_find_honors_raw_capture_request_without_mutating_raw_stdout_bytes() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_dfind_raw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("blob.bin");
+        let payload = b"\x00\xff\xfe\x80hi";
+        std::fs::write(&bin, payload).unwrap();
+
+        let stats = Arc::new(ExecStats {
+            ephemeral: true,
+            ..ExecStats::default()
+        });
+        let ctx = ExecCtx {
+            root: Some(canonicalize_clean(&dir).unwrap()),
+            stats: stats.clone(),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let env = HashMap::new();
+        let args = vec![
+            ".".to_string(),
+            "-type".to_string(),
+            "f".to_string(),
+            "-exec".to_string(),
+            "cat".to_string(),
+            "{}".to_string(),
+            "+".to_string(),
+        ];
+
+        let prev_req = RAW_CAPTURE_REQUEST.with(|r| r.replace(true));
+        let prev_out = RAW_CAPTURE_OUT.with(|s| s.borrow_mut().take());
+        let (code, stdout, stderr) = d_find("find", &args, &dir, &env, &ctx, None);
+        RAW_CAPTURE_REQUEST.with(|r| r.set(prev_req));
+        let raw = RAW_CAPTURE_OUT.with(|s| std::mem::replace(&mut *s.borrow_mut(), prev_out));
+
+        assert_eq!(code, 0, "stderr={stderr}");
+        assert!(stdout.is_empty(), "expected raw capture, got {stdout:?}");
+        assert!(
+            stats.meta.lock().raw_stdout_bytes.is_none(),
+            "mid-dispatch d_find must not mutate raw_stdout_bytes"
+        );
+        let captured = raw.expect("d_find must populate RAW_CAPTURE_OUT when requested");
+        assert_eq!(captured.stdout, payload);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

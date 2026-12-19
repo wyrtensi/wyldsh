@@ -1455,8 +1455,11 @@ impl SessionManager {
                 stdin.ensure_writable(id)?;
             }
         }
-        let stall_timeout =
-            Duration::from_millis(timeout_ms.unwrap_or(STDIN_STALL_MS).min(STDIN_STALL_MS));
+        let stall_timeout = Duration::from_millis(
+            timeout_ms
+                .unwrap_or(STDIN_STALL_MS)
+                .clamp(50, STDIN_STALL_MS),
+        );
 
         // Fire-and-forget write (no wait_for/wait_ms/timeout_ms): bypass the output consumer
         // queue so a caller can send stdin to wake a concurrently blocked `read(wait_for)`.
@@ -1671,19 +1674,20 @@ fn cap_session_body(
     if body_budget == 0 {
         return String::new();
     }
+    let Some(wire_cap) = output::antigravity_wire_cap(max_bytes) else {
+        return output::cap_mcp_output(text, body_budget);
+    };
     let capped = output::cap_mcp_output(text.clone(), body_budget);
-    if let Some(wire_cap) = output::antigravity_wire_cap(max_bytes) {
-        let overhead_wire =
-            output::json_escaped_len(header) + output::json_escaped_len(footer) + 4;
-        if output::json_escaped_len(&capped) + overhead_wire > wire_cap {
-            let body_wire = wire_cap.saturating_sub(overhead_wire);
-            if body_wire == 0 {
-                return String::new();
-            }
-            return output::enforce_wire_budget(body_budget, body_wire, |b| {
-                output::cap_mcp_output(text.clone(), b)
-            });
+    let overhead_wire =
+        output::json_escaped_len(header) + output::json_escaped_len(footer) + 4;
+    if output::json_escaped_len(&capped) + overhead_wire > wire_cap {
+        let body_wire = wire_cap.saturating_sub(overhead_wire);
+        if body_wire == 0 {
+            return String::new();
         }
+        return output::enforce_wire_budget(body_budget, body_wire, |b| {
+            output::cap_mcp_output(text.clone(), b)
+        });
     }
     capped
 }
@@ -4286,6 +4290,24 @@ mod tests {
             .write_opts(id, "answer\r\n", None, Some("RAW_DONE"), Some(3_000))
             .unwrap();
         assert!(out.contains("RAW_DONE"), "{out}");
+        mgr.kill(id).unwrap();
+    }
+
+    #[test]
+    fn write_opts_with_zero_timeout_still_delivers_stdin() {
+        let mgr = SessionManager::new();
+        let cmd = "echo ZERO_READY & set /p WYLDSH_TEST_ZERO= && echo ZERO_DONE";
+        let started = mgr
+            .start_with_root_opts(cmd, None, None, Some("ZERO_READY"), Some(3_000))
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap();
+        let _ = mgr
+            .write_opts(id, "ok\r\n", None, None, Some(0))
+            .expect("timeout_ms=Some(0) must not falsely time out/desync stdin");
+        let out = mgr
+            .read_opts(id, None, Some("ZERO_DONE"), Some(3_000))
+            .unwrap();
+        assert!(out.contains("ZERO_DONE"), "{out}");
         mgr.kill(id).unwrap();
     }
 }

@@ -17,7 +17,7 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::atomic_fs;
 use crate::hash_ops;
 use crate::output;
-use crate::shell::{dispatch_subcommand, ExecCtx, PathAccess};
+use crate::shell::{decode_subcommand_output_text, ExecCtx, PathAccess, SubcommandOutput};
 use crate::workspace_cache;
 
 const MAX_MEMO_CACHE_ENTRIES: usize = 256;
@@ -295,11 +295,16 @@ pub(crate) fn run_memo_sync(
         }
     }
 
-    let (code, out, err, used_ext) =
-        dispatch_subcommand(&cmd[0], &cmd[1..], cwd, env, ctx, stdin);
-    if used_ext {
-        ctx.stats.used_external.store(true, Ordering::Relaxed);
-    }
+    let raw = crate::builtins_text::dispatch_nested_raw(
+        "memo",
+        &cmd[0],
+        &cmd[1..],
+        cwd,
+        env,
+        ctx,
+        stdin,
+    );
+    let (code, out, err, _used_ext) = decode_subcommand_output_text(raw, env, ctx);
 
     if code == 0 || cache_failures {
         let (store_out, store_err) = if output::redaction_enabled() {
@@ -813,17 +818,28 @@ fn parse_with_lock_args(args: &[String]) -> Result<Option<(String, u64, Vec<Stri
     Ok(Some((lock_name, timeout_ms, cmd)))
 }
 
-pub(crate) fn run_with_lock_sync(
+pub(crate) fn run_with_lock_raw_sync(
     args: &[String],
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-) -> (i32, String, String) {
+) -> SubcommandOutput {
+    let err_out = |exit_code: i32, msg: String| SubcommandOutput {
+        exit_code,
+        stderr: msg.into_bytes(),
+        ..SubcommandOutput::default()
+    };
     let (lock_name, timeout_ms, cmd) = match parse_with_lock_args(args) {
         Ok(Some(v)) => v,
-        Ok(None) => return (0, WITH_LOCK_USAGE.to_string(), String::new()),
-        Err(e) => return (2, String::new(), format!("{e}\n")),
+        Ok(None) => {
+            return SubcommandOutput {
+                exit_code: 0,
+                stdout: WITH_LOCK_USAGE.as_bytes().to_vec(),
+                ..SubcommandOutput::default()
+            };
+        }
+        Err(e) => return err_out(2, format!("{e}\n")),
     };
 
     let sanitized = sanitize_lock_name(&lock_name);
@@ -836,9 +852,8 @@ pub(crate) fn run_with_lock_sync(
     let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide.as_ptr()) };
     if handle.is_null() {
         let code = unsafe { GetLastError() };
-        return (
+        return err_out(
             1,
-            String::new(),
             format!("with-lock: CreateMutexW failed for '{lock_name}' (win32 error {code})\n"),
         );
     }
@@ -854,9 +869,8 @@ pub(crate) fn run_with_lock_sync(
         .unwrap_or_else(Instant::now);
     loop {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-            return (
+            return err_out(
                 124,
-                String::new(),
                 format!("with-lock: cancelled while waiting for lock '{lock_name}'\n"),
             );
         }
@@ -874,9 +888,8 @@ pub(crate) fn run_with_lock_sync(
         }
         if res == WAIT_TIMEOUT {
             if Instant::now() >= deadline {
-                return (
+                return err_out(
                     124,
-                    String::new(),
                     format!(
                         "with-lock: timed out after {timeout_ms}ms waiting for lock '{lock_name}'\n"
                     ),
@@ -885,19 +898,35 @@ pub(crate) fn run_with_lock_sync(
             continue;
         }
         let code = unsafe { GetLastError() };
-        return (
+        return err_out(
             1,
-            String::new(),
             format!("with-lock: WaitForSingleObject failed for '{lock_name}' (res={res}, err={code})\n"),
         );
     }
 
-    let (code, out, err, used_ext) =
-        dispatch_subcommand(&cmd[0], &cmd[1..], cwd, env, ctx, stdin);
-    if used_ext {
-        ctx.stats.used_external.store(true, Ordering::Relaxed);
-    }
+    let out = crate::builtins_text::dispatch_nested_raw(
+        "with-lock",
+        &cmd[0],
+        &cmd[1..],
+        cwd,
+        env,
+        ctx,
+        stdin,
+    );
     drop(guard);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn run_with_lock_sync(
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    let raw = run_with_lock_raw_sync(args, cwd, env, ctx, stdin);
+    let (code, out, err, _) = decode_subcommand_output_text(raw, env, ctx);
     (code, out, err)
 }
 
@@ -1069,5 +1098,51 @@ not-json-line
         let summary = summarize_jsonl_text(&big_utf8, None, 5);
         assert!(summary.contains("1 records"), "got: {summary}");
         assert_eq!(normalize_log_message("call () done"), "call () done");
+    }
+
+    #[test]
+    fn memo_and_with_lock_enforce_nested_dispatch_depth_limit() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_ops_depth_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut env = HashMap::new();
+        env.insert(OsString::from("WYLDSH_MEMO_DIR"), OsString::from(&dir));
+        let ctx = ExecCtx {
+            root: None,
+            stats: Arc::new(ExecStats::default()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        let mut memo_args = Vec::new();
+        for _ in 0..=crate::builtins_text::MAX_NESTED_DISPATCH_DEPTH {
+            memo_args.push("memo".to_string());
+            memo_args.push("--".to_string());
+        }
+        memo_args.push("echo".to_string());
+        memo_args.push("deep".to_string());
+        let (code, _, err) = run_memo_sync(&memo_args[2..], &dir, &env, &ctx, None);
+        assert_eq!(code, crate::builtins_text::NESTED_DISPATCH_DEPTH_EXIT, "err={err}");
+        assert!(err.contains("nested command depth exceeds maximum"), "err={err}");
+
+        let mut lock_args = Vec::new();
+        for i in 0..=crate::builtins_text::MAX_NESTED_DISPATCH_DEPTH {
+            lock_args.push("with-lock".to_string());
+            lock_args.push(format!("depth-{}-{i}", std::process::id()));
+            lock_args.push("--timeout-ms".to_string());
+            lock_args.push("500".to_string());
+            lock_args.push("--".to_string());
+        }
+        lock_args.push("echo".to_string());
+        lock_args.push("deep".to_string());
+        let out = run_with_lock_raw_sync(&lock_args[1..], &dir, &env, &ctx, None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.exit_code,
+            crate::builtins_text::NESTED_DISPATCH_DEPTH_EXIT,
+            "err={stderr}"
+        );
+        assert!(stderr.contains("nested command depth exceeds maximum"), "err={stderr}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

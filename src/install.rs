@@ -7916,7 +7916,11 @@ model:
 
         // Execute the actual rendered JS guard logic via `node` across all 8 (registered, active,
         // codemode) combinations + missing/throwing `getActiveTools` (+ OMP single/double underscore).
-        let node_probe = std::process::Command::new("node").arg("--version").output();
+        let mut node_probe_cmd = std::process::Command::new("node");
+        node_probe_cmd.arg("--version");
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(&mut node_probe_cmd, 0x0800_0000);
+        let node_probe = node_probe_cmd.output();
         if node_probe.is_ok_and(|probe| probe.status.success()) {
             for (label, guard_ts, tool_names) in [
                 ("pi", PI_GUARD_TS, vec!["mcp__wyldsh__run"]),
@@ -7980,9 +7984,11 @@ for (const reg of [false, true]) {{
 console.log("GUARD_TRUTH_TABLE_OK");
 "#
                     );
-                    let out = std::process::Command::new("node")
-                        .arg("-e")
-                        .arg(&harness)
+                    let mut node_cmd = std::process::Command::new("node");
+                    node_cmd.arg("-e").arg(&harness);
+                    #[cfg(windows)]
+                    std::os::windows::process::CommandExt::creation_flags(&mut node_cmd, 0x0800_0000);
+                    let out = node_cmd
                         .output()
                         .expect("failed to execute node for guard test");
                     assert!(

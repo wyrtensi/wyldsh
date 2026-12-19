@@ -3665,13 +3665,15 @@ fn wait_for_write(
             return Some(WriteAbortReason::Cancelled);
         }
         let remaining = stall_timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return Some(WriteAbortReason::TimedOut);
-        }
-        let wait_ms = remaining.as_millis().clamp(1, 25) as u32;
+        let wait_ms = if remaining.is_zero() {
+            0
+        } else {
+            remaining.as_millis().clamp(1, 25) as u32
+        };
         match unsafe { WaitForMultipleObjects(events.len() as u32, events.as_ptr(), 0, wait_ms) } {
             0 => return None,
             1 => return Some(WriteAbortReason::Shutdown),
+            WAIT_TIMEOUT_WIN32 if remaining.is_zero() => return Some(WriteAbortReason::TimedOut),
             WAIT_TIMEOUT_WIN32 => continue,
             _ => return Some(WriteAbortReason::Io),
         }
@@ -3766,6 +3768,12 @@ pub fn write_all_handle_overlapped_timeout(
             unsafe { GetLastError() }
         };
         written += partial as usize;
+        if completed && written == data.len() {
+            return Ok(());
+        }
+        if completed && partial > 0 && abort == Some(WriteAbortReason::TimedOut) {
+            continue;
+        }
         if let Some(reason) = abort {
             let message = match reason {
                 WriteAbortReason::TimedOut => format!(
@@ -4885,5 +4893,28 @@ mod tests {
 
         let _ = std::fs::remove_file(&cwd_rel_exe);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlapped_write_zero_timeout_polls_completion_before_timing_out() {
+        let ev = create_manual_reset_event().unwrap();
+        assert_eq!(unsafe { SetEvent(ev.raw()) }, 1);
+        assert_eq!(
+            wait_for_write(&[ev.raw()], Instant::now(), Duration::ZERO, None),
+            None,
+            "already-signaled event must complete even with Duration::ZERO"
+        );
+
+        let (writer, _reader, _) = create_overlapped_pipe_pair(PipeDirection::Outbound).unwrap();
+        assert!(
+            write_all_handle_overlapped_timeout(&writer, b"hello", Duration::ZERO, None, None)
+                .is_ok(),
+            "ready pipe must complete small write with Duration::ZERO"
+        );
+
+        let fill = vec![b'x'; 256 * 1024];
+        let err = write_all_handle_overlapped_timeout(&writer, &fill, Duration::ZERO, None, None)
+            .expect_err("full pipe with no reader must time out");
+        assert_eq!(err.reason, WriteAbortReason::TimedOut);
     }
 }

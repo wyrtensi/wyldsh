@@ -14,7 +14,7 @@ pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
 pub(crate) use exec::{
-    dispatch_subcommand, dispatch_subcommand_raw, lookup_env_ci, write_pipes_async,
+    decode_subcommand_output_text, dispatch_subcommand_raw, lookup_env_ci, write_pipes_async,
     SubcommandOutput,
 };
 #[allow(unused_imports)]
