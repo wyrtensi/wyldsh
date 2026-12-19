@@ -13,10 +13,19 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
+pub(crate) use exec::{
+    dispatch_subcommand, dispatch_subcommand_raw, lookup_env_ci, write_pipes_async,
+    SubcommandOutput,
+};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
-pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
+#[cfg(test)]
+#[allow(unused_imports)]
+pub use exec::run_cli_command_with_root;
+pub use exec::{
+    is_builtin_name, run_cli_command_with_root_and_stdin, run_command,
+    run_command_with_root_cancel, CliStdinMode,
+};
 pub(crate) use fence::{
     check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
@@ -31,7 +40,11 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
-pub(crate) use text_ops::RegexClassState;
+pub(crate) use text_ops::{
+    read_text_inputs_with_eol, RegexClassMode, RegexClassState,
+};
+#[allow(unused_imports)]
+pub(crate) use text_ops::split_lines_with_eol;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -5496,30 +5509,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn issue94_heredoc_clear_error_and_lexer_guards() {
-        let hd = "cat <<'PY'\n${foo.bar}\nPY";
-        let err1 = run_command("cat <<'PY'\nhello\nPY", None, Some(5_000))
+    async fn issue172_heredocs_and_herestrings_supported_with_lexer_guards() {
+        let r1 = run_command("cat <<'PY'\nhello\nPY", None, Some(5_000))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err1.contains("heredocs (<<) are not supported"), "{err1}");
-        assert!(!err1.contains("Expected redirect path"), "{err1}");
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout, "hello\n");
 
-        let err2 = run_command(hd, None, Some(5_000))
+        let r2 = run_command("cat <<'PY'\n${foo.bar}\nPY", None, Some(5_000))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(err2.contains("heredocs (<<) are not supported"), "{err2}");
-        assert!(!err2.contains("unsupported parameter expansion"), "{err2}");
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert_eq!(r2.stdout, "${foo.bar}\n");
 
-        for hd_cmd in [
-            "cat <<-\"EOF\"\n${foo.bar}\nEOF",
-            "cat <<EOF\n${UNSET:-body}\nEOF",
-        ] {
-            let err = run_command(hd_cmd, None, Some(5_000)).await.unwrap_err().to_string();
-            assert!(err.contains("heredocs (<<) are not supported"), "{hd_cmd}: {err}");
-            assert!(!err.contains("unsupported parameter expansion"), "{hd_cmd}: {err}");
-        }
+        let r3 = run_command("cat <<-\"EOF\"\n\t${foo.bar}\n\tEOF", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r3.exit_code, 0, "stderr={}", r3.stderr);
+        assert_eq!(r3.stdout, "${foo.bar}\n");
+
+        let r4 = run_command("cat <<EOF\n${UNSET:-body}\nEOF", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r4.exit_code, 0, "stderr={}", r4.stderr);
+        assert_eq!(r4.stdout, "body\n");
 
         for (cmd, expected) in [
             ("echo $((1 << 2))", "4"),
@@ -5527,18 +5540,12 @@ mod tests {
             ("echo \"${UNSET:-<<}\"", "<<"),
             ("echo \"a << b\"", "a << b"),
             ("echo 'a << b'", "a << b"),
+            ("cat <<<hello", "hello"),
         ] {
             let r = run_command(cmd, None, Some(5_000)).await.unwrap();
             assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
             assert_eq!(r.stdout.trim(), expected, "cmd={cmd}");
         }
-
-        let err4 = run_command("cat <<<hello", None, Some(5_000))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err4.contains("Expected redirect path"), "{err4}");
-        assert!(!err4.contains("heredocs (<<)"), "{err4}");
     }
 
     #[tokio::test]
@@ -5882,15 +5889,12 @@ mod tests {
         assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
         assert_eq!(r_test.stdout.trim(), "YES");
 
-        // 5. #94: heredocs emit clear error without false ${...} expansion; << in arith/quotes & <<< unaffected
-        let err_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
+        // 5. #172: quoted heredocs preserve body verbatim without false ${...} expansion; << in arith/quotes & <<< work
+        let ok_hd = run_command("cat <<'EOF'\n${foo.bar}\nEOF", Some(&root_s), Some(5_000))
             .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err_hd.contains("heredocs (<<) are not supported"),
-            "err={err_hd}"
-        );
+            .unwrap();
+        assert_eq!(ok_hd.exit_code, 0, "stderr={}", ok_hd.stderr);
+        assert_eq!(ok_hd.stdout, "${foo.bar}\n");
         let r_sh = run_command("echo $((1 << 2)) '<<'", Some(&root_s), Some(5_000))
             .await
             .unwrap();
