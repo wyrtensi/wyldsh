@@ -2804,7 +2804,6 @@ async fn open_output_redirect_async(
 /// larger than the pipe buffer cannot deadlock; it stops on the first write error
 /// (the reader exited early and closed the pipe) or once the run is aborted.
 fn spawn_stdin_feeder(bytes: Vec<u8>, stats: Arc<ExecStats>) -> Result<ShellPipeReader, String> {
-    use std::io::Write as _;
     let (reader, mut writer) = pipe();
     if bytes.is_empty() {
         drop(writer);

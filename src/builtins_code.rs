@@ -2288,6 +2288,8 @@ fn jq_map_values(
         _ => Err(format!("jq: cannot iterate over {}", jq_type_name(input))),
     }
 }
+
+fn jq_index_into(
     target: &Value,
     key: &Value,
     opt: bool,

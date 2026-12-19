@@ -6046,6 +6046,7 @@ mod heredoc_tests {
             "echo ${X:-<<}",
             "echo plain",
         ] {
+            assert!(!contains_heredoc_redirect(cmd), "{cmd}");
             let out = extract_heredocs(cmd, &table).unwrap();
             assert_eq!(out, cmd, "{cmd}");
             assert!(matches!(out, Cow::Borrowed(_)), "{cmd}");
