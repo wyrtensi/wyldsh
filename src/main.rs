@@ -69,6 +69,12 @@ enum Commands {
         /// Suppress the timing footnote (also honors WYLDSH_QUIET=1)
         #[arg(short = 'q', long)]
         quiet: bool,
+        /// Force forwarding stdin into the command even when stdin is not a file/pipe
+        #[arg(long, conflicts_with = "no_stdin")]
+        stdin: bool,
+        /// Disable automatic stdin forwarding (wire command stdin to NUL)
+        #[arg(long, conflicts_with = "stdin")]
+        no_stdin: bool,
     },
     /// Run multiple independent commands in parallel across CPU threads
     Batch {
@@ -185,7 +191,7 @@ struct RunArgs {
     cmd: String,
     /// Optional working directory (accepts /f/..., F:/..., or F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds
+    /// Optional timeout in milliseconds for the command itself (distinct from the MCP client's own tool deadline; long calls send progress notifications when requested, or use `session` for persistent/long-running tasks)
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
@@ -230,7 +236,7 @@ struct RunBatchArgs {
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
-    /// Cancel unstarted jobs on first failure (default false)
+    /// Skip unstarted non-`after_any` jobs on first failure; already-running jobs and `after_any` cleanup jobs continue (default false)
     fail_fast: Option<bool>,
 }
 
@@ -420,6 +426,62 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
     (cancel, CancelBridgeGuard(Some(handle)))
 }
 
+/// How often a running `run`/`run_batch` call sends MCP progress notifications when the
+/// request includes a `progressToken`. Clients with idle timeouts keep waiting while it ticks.
+const PROGRESS_HEARTBEAT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(15)
+};
+
+fn start_progress_heartbeat(
+    ctx: &rmcp::service::RequestContext<rmcp::RoleServer>,
+) -> CancelBridgeGuard {
+    let Some(token) = ctx.meta.get_progress_token() else {
+        return CancelBridgeGuard(None);
+    };
+    let peer = ctx.peer.clone();
+    let handle = tokio::spawn(async move {
+        let t0 = Instant::now();
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + PROGRESS_HEARTBEAT,
+            PROGRESS_HEARTBEAT,
+        );
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tick.tick().await;
+            let secs = t0.elapsed().as_secs_f64();
+            let note = rmcp::model::ProgressNotificationParam::new(token.clone(), secs)
+                .with_message(format!("still running ({secs:.0}s)"));
+            if peer.notify_progress(note).await.is_err() {
+                break;
+            }
+        }
+    });
+    CancelBridgeGuard(Some(handle))
+}
+
+fn cap_mcp_error(msg: String, raw_cap: usize) -> String {
+    if raw_cap == 0 {
+        return msg;
+    }
+    let capped = if msg.len() > raw_cap {
+        let cut = output::floor_char_boundary(&msg, raw_cap);
+        msg[..cut].to_string()
+    } else {
+        msg
+    };
+    if let Some(wire_cap) = output::antigravity_wire_cap(raw_cap) {
+        if output::json_escaped_len(&capped) > wire_cap {
+            return output::enforce_wire_budget(raw_cap, wire_cap, |b| {
+                let cut = output::floor_char_boundary(&capped, b.min(capped.len()));
+                capped[..cut].to_string()
+            });
+        }
+    }
+    capped
+}
+
 #[tool_router]
 impl WyldshMcp {
     #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
@@ -434,6 +496,7 @@ impl WyldshMcp {
             .max_output_bytes
             .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         let (cancel, _guard) = link_mcp_cancel(&ctx);
+        let _progress = start_progress_heartbeat(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
             args.cwd.as_deref(),
@@ -455,12 +518,26 @@ impl WyldshMcp {
                         _ => out.hint = Some(seq_tracker::SEQUENTIAL_BATCH_TIP.to_string()),
                     }
                 }
-                let measured = output::format_capped_run_measured_for_cmd_opt(
+                let mut measured = output::format_capped_run_measured_for_cmd_opt(
                     &out,
                     Some(&args.cmd),
                     cap,
                     args.compact,
                 );
+                if let Some(wire_cap) = output::antigravity_wire_cap(cap) {
+                    if output::json_escaped_len(&measured.text) > wire_cap {
+                        measured.text = output::enforce_wire_budget(cap, wire_cap, |b| {
+                            output::format_capped_run_measured_for_cmd_opt(
+                                &out,
+                                Some(&args.cmd),
+                                b,
+                                args.compact,
+                            )
+                            .text
+                        });
+                        measured.sent_bytes = measured.text.len();
+                    }
+                }
                 let mut ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -470,6 +547,11 @@ impl WyldshMcp {
                     &measured,
                 );
                 ev.sequential_chain = seq.is_chain;
+                // Sample before returning. rmcp also cancels the request token
+                // after sending a normal response.
+                if ctx.ct.is_cancelled() {
+                    ev.mark_cancelled();
+                }
                 self.metrics_writer.record(ev);
                 if metrics::is_command_failure(&args.cmd, &out) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
@@ -479,7 +561,7 @@ impl WyldshMcp {
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let msg = cap_mcp_error(format!("{e}\n[{}ms · error]", elapsed.as_millis()), cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
                     raw_stdout_bytes: None,
@@ -504,7 +586,7 @@ impl WyldshMcp {
                     sent_bytes: msg.len(),
                     spilled: false,
                 };
-                let ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event(
                     &client,
                     "run",
                     &args.cmd,
@@ -512,6 +594,9 @@ impl WyldshMcp {
                     &err_out,
                     &measured,
                 );
+                if ctx.ct.is_cancelled() {
+                    ev.mark_cancelled();
+                }
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -551,17 +636,20 @@ impl WyldshMcp {
                 });
             }
         }
-        if jobs.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
-            )]));
-        }
         let client = self.client_for(&ctx);
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap_for_client(&client));
+        if jobs.is_empty() {
+            let msg = cap_mcp_error(
+                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".to_string(),
+                budget,
+            );
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+        }
         let fail_fast = args.fail_fast.unwrap_or(false);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
+        let _progress = start_progress_heartbeat(&ctx);
         let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
             args.max_concurrency,
@@ -572,9 +660,21 @@ impl WyldshMcp {
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         self.seq_tracker.reset_on_batch();
-        let measured =
+        let mut measured =
             output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
-        let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
+        if let Some(wire_cap) = output::antigravity_wire_cap(budget) {
+            if output::json_escaped_len(&measured.text) > wire_cap {
+                measured.text = output::enforce_wire_budget(budget, wire_cap, |b| {
+                    output::format_budgeted_batch_measured_opt(&batch_out, &jobs, b, args.compact)
+                        .text
+                });
+                measured.sent_bytes = measured.text.len();
+            }
+        }
+        let mut ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
+        if ctx.ct.is_cancelled() {
+            ev.mark_cancelled();
+        }
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().zip(&jobs).all(|(r, job)| match r {
@@ -598,10 +698,16 @@ impl WyldshMcp {
         let client = self.client_for(&ctx);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
+        let session_cap = args
+            .max_output_bytes
+            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
-            let msg = format!("session request cancelled\n[{elapsed_ms}ms · error]");
-            let ev = metrics::build_session_event(
+            let msg = cap_mcp_error(
+                format!("session request cancelled\n[{elapsed_ms}ms · error]"),
+                session_cap,
+            );
+            let mut ev = metrics::build_session_event(
                 &client,
                 &action_name,
                 action_cwd.as_deref(),
@@ -609,6 +715,7 @@ impl WyldshMcp {
                 msg.len() as u64,
                 true,
             );
+            ev.mark_cancelled();
             self.metrics_writer.record(ev);
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
@@ -624,9 +731,6 @@ impl WyldshMcp {
             })
         };
         let cancel_for_blocking = cancel_flag.clone();
-        let session_cap = args
-            .max_output_bytes
-            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         let res = tokio::task::spawn_blocking(move || {
             let cancel_ref = Some(cancel_for_blocking.as_ref());
             match args.action.as_str() {
@@ -714,9 +818,14 @@ impl WyldshMcp {
         cancel_watcher.abort();
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
+        let was_cancelled = ctx.ct.is_cancelled()
+            || cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
         match res {
-            Ok(Ok(text)) => {
-                let ev = metrics::build_session_event(
+            Ok(Ok(mut text)) => {
+                if action_name == "list" {
+                    text = cap_mcp_error(text, session_cap);
+                }
+                let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
@@ -724,12 +833,15 @@ impl WyldshMcp {
                     text.len() as u64,
                     false,
                 );
+                if was_cancelled {
+                    ev.mark_cancelled();
+                }
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {
-                let msg = format!("{err}\n[{elapsed_ms}ms · error]");
-                let ev = metrics::build_session_event(
+                let msg = cap_mcp_error(format!("{err}\n[{elapsed_ms}ms · error]"), session_cap);
+                let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
@@ -737,12 +849,18 @@ impl WyldshMcp {
                     msg.len() as u64,
                     true,
                 );
+                if was_cancelled {
+                    ev.mark_cancelled();
+                }
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
-                let msg = format!("session task error: {e}\n[{elapsed_ms}ms · error]");
-                let ev = metrics::build_session_event(
+                let msg = cap_mcp_error(
+                    format!("session task error: {e}\n[{elapsed_ms}ms · error]"),
+                    session_cap,
+                );
+                let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
@@ -750,6 +868,9 @@ impl WyldshMcp {
                     msg.len() as u64,
                     true,
                 );
+                if was_cancelled {
+                    ev.mark_cancelled();
+                }
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
@@ -999,7 +1120,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cwd,
             timeout_ms,
             quiet,
+            stdin,
+            no_stdin,
         } => {
+            let stdin_mode = if stdin {
+                shell::CliStdinMode::Force
+            } else if no_stdin {
+                shell::CliStdinMode::Disabled
+            } else {
+                shell::CliStdinMode::Auto
+            };
             let resolved_root = resolve_cli_root(None)?;
             let effective_cwd = if resolved_root.is_some() {
                 let proc_cwd = std::env::current_dir()?;
@@ -1007,11 +1137,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
-            let mut out = shell::run_cli_command_with_root(
+            let mut out = shell::run_cli_command_with_root_and_stdin(
                 &cmd,
-                effective_cwd.as_deref(),
-                timeout_ms,
+                effective_cwd.as_deref().map(Path::new),
                 resolved_root.as_deref(),
+                timeout_ms,
+                stdin_mode,
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
@@ -2317,5 +2448,253 @@ mod tests {
         assert!(!recorded[3].sequential_chain);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_metrics_separate_request_cancellation_from_deadlines() {
+        use tokio::io::AsyncWriteExt;
+        let path = std::env::temp_dir().join(format!("wyldsh_cancel_{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mcp = WyldshMcp::with_metrics_path(None, path.clone());
+        let writer = mcp.metrics_writer();
+        let (server_io, mut client_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+        for message in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 10"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1","timeout_ms":0}}}"#,
+        ] {
+            client_io.write_all(message.as_bytes()).await.unwrap();
+            client_io.write_all(b"\n").await.unwrap();
+        }
+        // rmcp suppresses replies to cancelled calls. Keep the transport open
+        // until both records are written so EOF cannot trigger cancellation.
+        let records = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let records = metrics::read_events_from_path(&path);
+                if records.len() >= 2 {
+                    break records;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client_io);
+        server.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("jsonl.lock"));
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().any(|e| e.cancelled && e.timed_out == 0));
+        assert!(records.iter().any(|e| !e.cancelled && e.timed_out == 1));
+    }
+
+    #[tokio::test]
+    async fn mcp_long_call_sends_progress_only_when_asked() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "wyldsh_mcp_progress_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1"},"_meta":{"progressToken":"run-1"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["sleep 1"]},"_meta":{"progressToken":7}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1"}}}),
+        ];
+        for m in msgs {
+            w.write_all(serde_json::to_string(&m).unwrap().as_bytes())
+                .await
+                .unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut progress_tokens = Vec::new();
+        let mut response_ids = std::collections::HashSet::new();
+        while response_ids.len() < 4 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "MCP server exited early");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v.get("method").and_then(|m| m.as_str()) == Some("notifications/progress") {
+                assert!(v["params"]["progress"].as_f64().unwrap() > 0.0, "{v}");
+                progress_tokens.push(v["params"]["progressToken"].clone());
+            } else if let Some(id) = v.get("id").and_then(|i| i.as_i64()) {
+                response_ids.insert(id);
+            }
+        }
+
+        drop(w);
+        drop(reader);
+        let _ = server_task.await;
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+
+        assert!(progress_tokens.iter().any(|t| t == "run-1"), "{progress_tokens:?}");
+        assert!(progress_tokens.iter().any(|t| t == 7), "{progress_tokens:?}");
+        assert!(
+            progress_tokens.iter().all(|t| t == "run-1" || t == 7),
+            "{progress_tokens:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_search_miss_is_not_error_and_wire_budget_guards_antigravity() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh_mcp_v160_checks_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+        let quote_heavy = format!("[{}]\n", "\"a\\\\b\",".repeat(1_200));
+        std::fs::write(dir.join("quotes.json"), &quote_heavy).unwrap();
+        let cwd = dir.to_string_lossy().replace('\\', "/");
+
+        let msgs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"antigravity","version":"2.0"}}}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"rg NEVER_MATCHES_XYZ a.txt","cwd":cwd}}}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["rg NEVER_MATCHES_XYZ a.txt","grep NOPE_123 a.txt"],"cwd":cwd}}}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"rg '[unclosed' a.txt","cwd":cwd}}}).to_string(),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"cat quotes.json","cwd":cwd}}}).to_string(),
+        ];
+        let refs: Vec<&str> = msgs.iter().map(String::as_str).collect();
+        let (resps, _) = run_mcp_client_attribution_test("v160_iserror_wire", &refs).await;
+
+        let r2 = resps.iter().find(|r| r["id"] == 2).unwrap();
+        assert_ne!(r2["result"]["isError"], true, "{r2}");
+        let r3 = resps.iter().find(|r| r["id"] == 3).unwrap();
+        assert_ne!(r3["result"]["isError"], true, "{r3}");
+        let r4 = resps.iter().find(|r| r["id"] == 4).unwrap();
+        assert_eq!(r4["result"]["isError"], true, "{r4}");
+        let r5 = resps.iter().find(|r| r["id"] == 5).unwrap();
+        let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
+        if let Some(rest) = text5.split("full output saved to: ").nth(1) {
+            if let Some(p) = rest.split([']', ' ', '\n']).next() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        assert!(
+            output::json_escaped_len(text5) <= output::ANTIGRAVITY_MAX_WIRE_BYTES,
+            "quote-heavy Antigravity output exceeded wire cap: {}B",
+            output::json_escaped_len(text5)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn prerelease_blocker_regressions_subshell_root_iserror_errorcap_and_session_privacy() {
+        let base = std::env::temp_dir().join(format!(
+            "wyldsh_subshell_root_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_dir = base.join("root");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let secret = outside_dir.join("secret.txt");
+        std::fs::write(&secret, "TOP_SECRET_SUBSHELL_LEAK\n").unwrap();
+        let sec_s = secret.to_string_lossy().replace('\\', "/");
+        let root_s = root_dir.to_string_lossy().replace('\\', "/");
+
+        for cmd_b in [
+            format!("FILE_A='{sec_s}'; (cat) < \"$FILE_A\""),
+            format!("export FILE_A='{sec_s}'; (cat) < \"$FILE_A\""),
+        ] {
+            let jobs = vec![
+                BatchJob {
+                    id: Some("a".into()),
+                    cmd: "echo hello".into(),
+                    cwd: Some(root_s.clone()),
+                    timeout_ms: Some(5_000),
+                    after: vec![],
+                    after_any: vec![],
+                    reserve_output_bytes: None,
+                },
+                BatchJob {
+                    id: Some("b".into()),
+                    cmd: cmd_b.clone(),
+                    cwd: Some(root_s.clone()),
+                    timeout_ms: Some(5_000),
+                    after: vec!["a".into()],
+                    after_any: vec![],
+                    reserve_output_bytes: None,
+                },
+            ];
+            let res = shell::run_batch_with_opts_cancel(jobs, None, Some(&root_dir), false, None)
+                .await;
+            let b_res = &res.results[1];
+            match b_res {
+                Ok(out) => {
+                    assert!(!out.stdout.contains("TOP_SECRET_SUBSHELL_LEAK"));
+                    assert_ne!(out.exit_code, 0);
+                }
+                Err(e) => {
+                    assert!(
+                        e.contains("blocked by --root") || e.contains("dynamic shell redirection"),
+                        "unexpected err for `{cmd_b}`: {e}"
+                    );
+                }
+            }
+        }
+
+        let fake_miss = shell::RunOutput {
+            stdout: String::new(),
+            raw_stdout_bytes: None,
+            stderr: String::new(),
+            exit_code: 1,
+            elapsed_ms: 1,
+            elapsed_us: 1000,
+            used_builtin: true,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        };
+        assert!(metrics::is_command_failure("false && grep foo a.txt", &fake_miss));
+        assert!(metrics::is_command_failure("grep NEVER a.txt && echo yes", &fake_miss));
+        assert!(!metrics::is_command_failure("grep NEVER a.txt", &fake_miss));
+
+        let capped_err = cap_mcp_error("a".repeat(200), 16);
+        assert!(capped_err.len() <= 16);
+        let big_bs_err = cap_mcp_error("\\".repeat(6_000), 8_800);
+        assert!(output::json_escaped_len(&big_bs_err) <= output::ANTIGRAVITY_MAX_WIRE_BYTES);
+
+        let ev = metrics::build_session_event("antigravity", "secretToken123", None, 1, 10, true);
+        assert_eq!(ev.ops, vec!["session:unknown".to_string()]);
+        let ev_restart = metrics::build_session_event("antigravity", "restart", None, 1, 10, false);
+        assert_eq!(ev_restart.ops, vec!["session:restart".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

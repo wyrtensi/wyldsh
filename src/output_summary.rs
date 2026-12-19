@@ -62,7 +62,7 @@ pub(crate) fn summarize_omitted_code_outline(
         out.push_str(&format!(" (+{remaining} more)"));
     }
     out.push(']');
-    Some(out)
+    (out.len() <= max_bytes).then_some(out)
 }
 
 #[derive(Default)]
@@ -72,46 +72,203 @@ struct DiffFileStat<'a> {
     dels: usize,
 }
 
+fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old_spec, new_spec) = ranges.split_once(" +")?;
+    let parse_count = |spec: &str| -> Option<usize> {
+        match spec.split_once(',') {
+            Some((start, cnt)) => {
+                let _ = start.parse::<usize>().ok()?;
+                cnt.parse::<usize>().ok()
+            }
+            None => {
+                let _ = spec.parse::<usize>().ok()?;
+                Some(1)
+            }
+        }
+    };
+    Some((parse_count(old_spec)?, parse_count(new_spec)?))
+}
+
+fn clean_diff_header_path(raw: &str) -> &str {
+    let before_tab = raw.split('\t').next().unwrap_or(raw).trim();
+    let unquoted = before_tab
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(before_tab);
+    unquoted.strip_prefix("b/").unwrap_or(unquoted)
+}
+
+fn parse_git_diff_b_path(rest: &str) -> &str {
+    if let Some((_, b_side)) = rest.rsplit_once(" b/") {
+        return b_side.trim_end_matches('"');
+    }
+    let tok = rest.split_whitespace().nth(1).unwrap_or(rest);
+    clean_diff_header_path(tok)
+}
+
 /// Summarizes omitted unified diff lines (both multi-file `git diff` and single-file `diff -u`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn summarize_omitted_diff(omitted_lines: &[&str], max_bytes: usize) -> Option<String> {
-    if omitted_lines.is_empty() || max_bytes < 48 {
+    summarize_omitted_diff_from(omitted_lines, 0, max_bytes)
+}
+
+/// Summarizes omitted unified diff lines (`kept..all_lines.len()`), tracking active file headers
+/// and exact hunk line counts from line 0 so SQL `--- comment` lines inside hunks are never
+/// misread as file headers and both `git diff` and plain `---`/`+++` headers are counted.
+pub(crate) fn summarize_omitted_diff_from(
+    all_lines: &[&str],
+    kept: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    if kept >= all_lines.len() || max_bytes < 48 {
         return None;
     }
     let mut files: Vec<DiffFileStat<'_>> = Vec::new();
+    let mut active_file: Option<&str> = None;
+    let mut pending_git_header = false;
+    let mut old_rem = 0usize;
+    let mut new_rem = 0usize;
     let mut orphan_adds = 0usize;
     let mut orphan_dels = 0usize;
-    let mut hunks = 0usize;
+    let mut omitted_hunks = 0usize;
 
-    for &line in omitted_lines {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let raw_b = rest.split_whitespace().nth(1).unwrap_or(rest);
-            let f = raw_b.strip_prefix("b/").unwrap_or(raw_b);
-            push_or_select_file(&mut files, f);
-        } else if let Some(f) = line.strip_prefix("+++ b/") {
-            push_or_select_file(&mut files, f);
-        } else if line.starts_with("@@ ") {
-            hunks += 1;
-        } else if line.starts_with('+') && !line.starts_with("+++") {
-            if let Some(cur) = files.last_mut() {
-                cur.adds += 1;
-            } else {
-                orphan_adds += 1;
+    let mut i = 0usize;
+    while i < all_lines.len() {
+        let line = all_lines[i];
+        let in_omitted = i >= kept;
+        let in_hunk = old_rem > 0 || new_rem > 0;
+
+        if !in_hunk {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                let path = parse_git_diff_b_path(rest);
+                active_file = Some(path);
+                pending_git_header = true;
+                if in_omitted {
+                    select_or_push_diff_file(&mut files, path);
+                }
+                i += 1;
+                continue;
             }
-        } else if line.starts_with('-') && !line.starts_with("---") {
-            if let Some(cur) = files.last_mut() {
-                cur.dels += 1;
-            } else {
-                orphan_dels += 1;
+            if let (Some(old_hdr), Some(new_hdr)) = (
+                line.strip_prefix("--- "),
+                all_lines.get(i + 1).and_then(|s| s.strip_prefix("+++ ")),
+            ) {
+                let candidate = clean_diff_header_path(new_hdr);
+                let path = if candidate == "/dev/null" {
+                    let old_clean = clean_diff_header_path(old_hdr);
+                    old_clean.strip_prefix("a/").unwrap_or(old_clean)
+                } else {
+                    candidate
+                };
+                if !path.is_empty() {
+                    active_file = Some(path);
+                    pending_git_header = false;
+                    if in_omitted || (i + 1) >= kept {
+                        select_or_push_diff_file(&mut files, path);
+                    }
+                }
+                i += 2;
+                continue;
             }
+            if let Some(new_hdr) = pending_git_header
+                .then(|| line.strip_prefix("+++ "))
+                .flatten()
+            {
+                let candidate = clean_diff_header_path(new_hdr);
+                if candidate != "/dev/null" && !candidate.is_empty() {
+                    active_file = Some(candidate);
+                    if in_omitted {
+                        select_or_push_diff_file(&mut files, candidate);
+                    }
+                }
+                pending_git_header = false;
+                i += 1;
+                continue;
+            }
+            if let Some((o, n)) = parse_unified_hunk_counts(line) {
+                old_rem = o;
+                new_rem = n;
+                pending_git_header = false;
+                if in_omitted {
+                    omitted_hunks += 1;
+                    if let Some(path) = active_file {
+                        select_or_push_diff_file(&mut files, path);
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            // Fallback for truncated or headerless unified diff fragments starting mid-hunk.
+            if in_omitted && line.starts_with('+') && !line.starts_with("+++") {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().adds += 1;
+                } else {
+                    orphan_adds += 1;
+                }
+            } else if in_omitted && line.starts_with('-') && !line.starts_with("---") {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().dels += 1;
+                } else {
+                    orphan_dels += 1;
+                }
+            }
+            i += 1;
+            continue;
         }
+
+        // Inside an active `@@ -old +new @@` hunk: lines beginning with `-` (even `--- sql`)
+        // or `+` (even `+++ divider`) are content lines, never file headers!
+        if line.starts_with("\\ ") {
+            i += 1;
+            continue;
+        }
+        if line.starts_with('-') && old_rem > 0 {
+            old_rem -= 1;
+            if in_omitted {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().dels += 1;
+                } else {
+                    orphan_dels += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if line.starts_with('+') && new_rem > 0 {
+            new_rem -= 1;
+            if in_omitted {
+                if let Some(path) = active_file {
+                    select_or_push_diff_file(&mut files, path);
+                    files.last_mut().unwrap().adds += 1;
+                } else {
+                    orphan_adds += 1;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if (line.starts_with(' ') || line.is_empty()) && old_rem > 0 && new_rem > 0 {
+            old_rem -= 1;
+            new_rem -= 1;
+            i += 1;
+            continue;
+        }
+        // Unexpected line before hunk counts reached zero (e.g. truncated diff): exit hunk and re-evaluate.
+        old_rem = 0;
+        new_rem = 0;
     }
 
     if files.is_empty() {
-        if orphan_adds == 0 && orphan_dels == 0 && hunks == 0 {
+        if orphan_adds == 0 && orphan_dels == 0 && omitted_hunks == 0 {
             return None;
         }
         let summary = format!(
-            "[omitted diff summary: +{orphan_adds}/-{orphan_dels} lines across {hunks} hunk(s)]"
+            "[omitted diff summary: +{orphan_adds}/-{orphan_dels} lines across {omitted_hunks} hunk(s)]"
         );
         return (summary.len() <= max_bytes).then_some(summary);
     }
@@ -119,6 +276,11 @@ pub(crate) fn summarize_omitted_diff(omitted_lines: &[&str], max_bytes: usize) -
     let mut out = if orphan_adds > 0 || orphan_dels > 0 {
         format!(
             "[omitted diff summary: current (+{orphan_adds}/-{orphan_dels}), {} more file(s) — ",
+            files.len()
+        )
+    } else if omitted_hunks > 0 {
+        format!(
+            "[omitted diff summary: {} file(s), {omitted_hunks} hunk(s) — ",
             files.len()
         )
     } else {
@@ -143,11 +305,18 @@ pub(crate) fn summarize_omitted_diff(omitted_lines: &[&str], max_bytes: usize) -
         out.push_str(&format!(", +{extra} more"));
     }
     out.push(']');
-    Some(out)
+    (out.len() <= max_bytes).then_some(out)
 }
 
-fn push_or_select_file<'a>(files: &mut Vec<DiffFileStat<'a>>, path: &'a str) {
+fn select_or_push_diff_file<'a>(files: &mut Vec<DiffFileStat<'a>>, path: &'a str) {
     if files.last().is_some_and(|f| f.path == path) {
+        return;
+    }
+    if let Some(pos) = files.iter().position(|f| f.path == path) {
+        if pos + 1 != files.len() {
+            let item = files.remove(pos);
+            files.push(item);
+        }
         return;
     }
     files.push(DiffFileStat {
@@ -208,5 +377,51 @@ mod tests {
         let single = vec!["@@ -10,3 +10,4 @@", "+new_line", "-old_line"];
         let s2 = summarize_omitted_diff(&single, 200).unwrap();
         assert!(s2.contains("+1/-1 lines across 1 hunk(s)"), "{s2}");
+    }
+
+    #[test]
+    fn summarizes_omitted_sql_comments_and_plain_unified_headers() {
+        let sql_diff = "\
+diff --git a/migrations/01.sql b/migrations/01.sql
+--- a/migrations/01.sql
++++ b/migrations/01.sql
+@@ -1,4 +1,4 @@
+ SELECT 1;
+--- old SQL section divider comment
++++ new SQL section divider comment
+-DROP TABLE old_items;
++CREATE TABLE new_items (id INT);
+ SELECT 2;
+diff --git a/migrations/02.sql b/migrations/02.sql
+--- a/migrations/02.sql
++++ b/migrations/02.sql
+@@ -10,1 +10,2 @@
+ SELECT 3;
++INSERT INTO new_items VALUES (1);
+";
+        let sql_lines: Vec<&str> = sql_diff.lines().collect();
+        let sql_summary = summarize_omitted_diff_from(&sql_lines, 0, 400).unwrap();
+        assert!(sql_summary.contains("2 file(s), 2 hunk(s)"), "{sql_summary}");
+        assert!(sql_summary.contains("migrations/01.sql (+2/-2)"), "{sql_summary}");
+        assert!(sql_summary.contains("migrations/02.sql (+1/-0)"), "{sql_summary}");
+
+        let mid_hunk = summarize_omitted_diff_from(&sql_lines, 4, 400).unwrap();
+        assert!(mid_hunk.contains("2 file(s), 1 hunk(s)"), "{mid_hunk}");
+        assert!(mid_hunk.contains("migrations/01.sql (+2/-2)"), "{mid_hunk}");
+
+        let plain_diff = [
+            "--- old/config.toml",
+            "+++ new/config.toml",
+            "@@ -1,2 +1,3 @@",
+            " port = 8080",
+            "-host = \"0.0.0.0\"",
+            "+host = \"127.0.0.1\"",
+            "+tls = true",
+        ];
+        let plain_summary = summarize_omitted_diff(&plain_diff, 400).unwrap();
+        assert!(
+            plain_summary.contains("1 file(s), 1 hunk(s) — new/config.toml (+2/-1)"),
+            "{plain_summary}"
+        );
     }
 }

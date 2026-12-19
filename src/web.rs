@@ -2103,8 +2103,9 @@ async fn fetch_url_internal(
             initial_policy == SsrfPolicy::Strict,
         ) {
             CacheLookup::Fresh(rec) => {
-                let is_md = !opts.raw && rec.kind == "md";
-                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &rec.kind);
+                let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
+                let is_md = !opts.raw && kind == "md";
+                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &kind);
                 let mut tag = "web · cached".to_string();
                 if let Some(ref tok) = rec.x_markdown_tokens {
                     tag.push_str(&format!(" · {tok} tok"));
@@ -2272,6 +2273,7 @@ async fn fetch_url_internal(
 
     if status == StatusCode::NOT_MODIFIED {
         if let Some(rec) = expired_cached {
+            let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
             let final_etag = resp_etag.or(rec.etag);
             let tokens = resp_md_tokens.or(rec.x_markdown_tokens);
             let orig_b = rec.original_bytes.max(rec.body.len());
@@ -2281,7 +2283,7 @@ async fn fetch_url_internal(
                 &rec.final_url,
                 opts.raw,
                 orig_b,
-                &rec.kind,
+                &kind,
                 final_etag,
                 tokens.clone(),
                 rec.is_link_hub,
@@ -2290,8 +2292,8 @@ async fn fetch_url_internal(
                 rec.display_body.clone(),
                 rec.structure.clone(),
             );
-            let is_md = !opts.raw && rec.kind == "md";
-            let src_ref = build_source_ref(&opts, cache_path, &rec.kind);
+            let is_md = !opts.raw && kind == "md";
+            let src_ref = build_source_ref(&opts, cache_path, &kind);
             let mut web_tag = "web · 304 cached".to_string();
             if let Some(ref tok) = tokens {
                 web_tag.push_str(&format!(" · {tok} tok"));
@@ -2678,7 +2680,7 @@ async fn fetch_url_internal(
             };
         }
 
-        let kind = passthrough_kind(&mime, opts.raw);
+        let kind = passthrough_kind(&mime, opts.raw, &raw_text, &final_url_str);
         let is_md = !opts.raw && kind == "md";
         let mut text = if is_md {
             canonicalize_md_links(&raw_text, &cur_url)
@@ -2847,18 +2849,92 @@ fn looks_like_html(text: &str) -> bool {
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
 }
 
-fn passthrough_kind(mime: &str, raw: bool) -> &'static str {
+fn markdown_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let lower = name.to_ascii_lowercase();
+    (lower.len() > 3 && lower.ends_with(".md"))
+        || (lower.len() > 9 && lower.ends_with(".markdown"))
+}
+
+fn has_markdown_heading(body: &str) -> bool {
+    let mut in_fence = false;
+    for (n, line) in body.lines().enumerate() {
+        if n >= 400 {
+            break;
+        }
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let bytes = t.as_bytes();
+        let mut hashes = 0usize;
+        while hashes < bytes.len() && bytes[hashes] == b'#' {
+            hashes += 1;
+        }
+        if (1..=6).contains(&hashes) && hashes < bytes.len() && bytes[hashes] == b' ' {
+            let rest = t[hashes + 1..].trim();
+            if !rest.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_markdown_structure(body: &str) -> bool {
+    if has_markdown_heading(body) {
+        return true;
+    }
+    let mut fences = 0usize;
+    for (n, line) in body.lines().enumerate() {
+        if n >= 200 {
+            break;
+        }
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fences += 1;
+        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1. ") {
+            return true;
+        }
+    }
+    fences >= 2
+}
+
+fn passthrough_kind(mime: &str, raw: bool, body: &str, url: &str) -> &'static str {
     if raw {
         return "raw";
     }
     if mime == "text/markdown" || mime == "text/x-markdown" {
-        "md"
-    } else if mime == "application/json" || mime.ends_with("+json") {
-        "json"
-    } else if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
-        "xml"
+        return "md";
+    }
+    if mime == "application/json" || mime.ends_with("+json") {
+        return "json";
+    }
+    if mime == "application/xml" || mime.ends_with("+xml") || mime == "text/xml" {
+        return "xml";
+    }
+    // GitHub raw README.md and similar endpoints serve Markdown as `text/plain`.
+    // Only promote `text/plain` to full Markdown display when the URL itself is a Markdown file;
+    // generic `text/plain` (e.g. `.py`/`.sh` source code with `# ` comments) stays verbatim `"text"`
+    // while `--section` still allows heading extraction independently.
+    if markdown_url(url) && has_markdown_structure(body) {
+        return "md";
+    }
+    "text"
+}
+
+/// Upgrades cached `"text"` entries to `"md"` ONLY for Markdown URLs (e.g. `README.md`) so
+/// plain-text source files (`.py`, `.sh`, etc.) are never rewritten by Markdown link stripping.
+fn display_kind(stored: &str, raw: bool, body: &str, url: &str) -> String {
+    if !raw && stored == "text" && passthrough_kind("text/plain", false, body, url) == "md" {
+        "md".to_string()
     } else {
-        "text"
+        stored.to_string()
     }
 }
 
@@ -3801,7 +3877,8 @@ fn format_fetched_body_checked_extras<'a>(
     let mut section_applied = false;
     let mut section_line_offset = 0usize;
     if let Some(ref sec) = opts.section {
-        if is_markdown {
+        let allow_section = is_markdown || (!opts.raw && has_markdown_heading(&md));
+        if allow_section {
             if let Some(extracted) = extract_section_md_cached(&md, sec, active_structure) {
                 section_applied = true;
                 let before_bytes = md.find(&extracted).unwrap_or(0);
@@ -4041,7 +4118,16 @@ pub async fn run_websearch(opts: SearchOptions) -> SearchOutcome {
 }
 
 pub(crate) fn websearch_per_page_budget(n_fetch: usize, override_max_chars: Option<usize>) -> usize {
-    override_max_chars.unwrap_or_else(|| (12_000 / n_fetch.max(1)).clamp(800, 4_000))
+    if let Some(n) = override_max_chars {
+        return n;
+    }
+    let n = n_fetch.max(1);
+    // Shared byte pool stays under the 8,800 B MCP cap after search headers. Each page is
+    // clamped to 1,000..=4,500, yielding the 1,000 B floor when `n * 1,000 > POOL`.
+    const POOL: usize = 7_800;
+    let share = POOL / n;
+    let clamped = share.clamp(1_000, 4_500);
+    clamped.min(share.max(1))
 }
 
 fn assemble_websearch_outcome(
@@ -4861,11 +4947,22 @@ mod tests {
 
     #[test]
     fn websearch_per_page_budget_scales_with_fetch_count() {
-        assert_eq!(websearch_per_page_budget(1, None), 4_000);
-        assert_eq!(websearch_per_page_budget(3, None), 4_000);
-        assert_eq!(websearch_per_page_budget(5, None), 2_400);
-        assert_eq!(websearch_per_page_budget(20, None), 800);
+        assert_eq!(websearch_per_page_budget(1, None), 4_500);
+        assert_eq!(websearch_per_page_budget(3, None), 2_600);
+        assert_eq!(websearch_per_page_budget(5, None), 1_560);
+        assert_eq!(websearch_per_page_budget(20, None), 390);
         assert_eq!(websearch_per_page_budget(5, Some(1500)), 1_500);
+        for n in 1..=12 {
+            let budget = websearch_per_page_budget(n, None);
+            if n <= 3 {
+                assert!((1_000..=4_500).contains(&budget), "n={n} budget {budget}");
+            }
+            assert!(
+                n * budget <= 7_800,
+                "n={n} bundle {} exceeds the 7,800 B shared pool",
+                n * budget
+            );
+        }
     }
 
     #[test]
@@ -6253,5 +6350,112 @@ mod tests {
         );
         let deep_tree = converter.html_to_tree(&deep).unwrap();
         assert!(scan_dom(&deep_tree.root()).exceeds_max_depth);
+    }
+
+    #[test]
+    fn text_plain_markdown_supports_section_while_preserving_aside_banner_and_line_numbers() {
+        let url = "https://raw.githubusercontent.com/tokio-rs/tokio/master/README.md";
+        let body = "\
+# Tokio
+
+Intro paragraph.
+Cookie policy and privacy details stay intact.
+Subscribe to release notifications.
+
+## Example
+
+```rust
+fn echo_server() {}
+```
+
+## License
+
+MIT
+";
+        assert_eq!(passthrough_kind("text/plain", false, body, url), "md");
+        assert_eq!(passthrough_kind("text/plain", true, body, url), "raw");
+        assert_eq!(passthrough_kind("application/json", false, body, url), "json");
+        assert_eq!(
+            passthrough_kind(
+                "text/plain",
+                false,
+                "plain notes without headings\n",
+                "https://example.com/notes.txt"
+            ),
+            "text"
+        );
+        assert_eq!(
+            passthrough_kind(
+                "text/plain",
+                false,
+                "# Invoke a handler\nresult = handlers[key](value)\n",
+                "https://example.com/script.py"
+            ),
+            "text"
+        );
+        let py_src = "# Invoke a handler\nresult = handlers[key](value)\n";
+        let py_opts = FetchOptions {
+            url: "https://example.com/script.py".into(),
+            ..Default::default()
+        };
+        let py_out = format_fetched_body_checked(
+            Cow::Borrowed(py_src),
+            &py_opts,
+            false,
+            "https://example.com/script.py",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            py_out.contains("handlers[key](value)"),
+            "plain-text Python source was mangled by Markdown link stripping:\n{py_out}"
+        );
+        assert_eq!(display_kind("text", false, body, url), "md");
+        assert_eq!(display_kind("json", false, body, url), "json");
+
+        let sec_opts = FetchOptions {
+            url: url.into(),
+            section: Some("Example".into()),
+            ..Default::default()
+        };
+        let sec_out =
+            format_fetched_body_checked(Cow::Borrowed(body), &sec_opts, true, url, false, true)
+                .unwrap();
+        assert!(sec_out.contains("fn echo_server()"), "{sec_out}");
+
+        let full_opts = FetchOptions {
+            section: None,
+            ..sec_opts.clone()
+        };
+        let full_out =
+            format_fetched_body_checked(Cow::Borrowed(body), &full_opts, true, url, false, true)
+                .unwrap();
+        assert!(full_out.contains("Cookie policy and privacy details stay intact."));
+        assert!(full_out.contains("Subscribe to release notifications."));
+        let full_lines: Vec<&str> = full_out.lines().collect();
+        let line_opts = FetchOptions {
+            section: None,
+            lines: Some((8, 12)),
+            ..sec_opts
+        };
+        let sliced_out =
+            format_fetched_body_checked(Cow::Borrowed(body), &line_opts, true, url, false, true)
+                .unwrap();
+        let expected_prefix = full_lines[7..12].join("\n");
+        assert!(
+            sliced_out.starts_with(&expected_prefix),
+            "--lines drifted from display lines:\nsliced={sliced_out:?}\nexpected_prefix={expected_prefix:?}"
+        );
+
+        let html = r#"<html><head><title>Docs</title></head><body><main>
+          <h1>API Guide</h1>
+          <div class="banner">Deprecation notice: v1 endpoints sunset next month.</div>
+          <div role="note" class="callout">Important callout: always flush buffers before shutdown.</div>
+          <p>Main documentation paragraph with concrete API instructions.</p>
+        </main></body></html>"#;
+        let distilled = distill_html(html).unwrap();
+        assert!(distilled.contains("Deprecation notice"), "{distilled}");
+        assert!(distilled.contains("Important callout"), "{distilled}");
     }
 }
