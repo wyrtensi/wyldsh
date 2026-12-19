@@ -15,7 +15,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Number;
 
 use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
-use crate::shell::search::{WalkConfig, WorkspaceWalk};
+use crate::shell::search::{FileTypes, WalkConfig, WorkspaceWalk};
 use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
 use crate::workspace_cache;
 
@@ -1088,8 +1088,26 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, JqParseError> {
                 return Err(JqParseError::Unsupported("multi-argument functions (`;`)"));
             }
             '@' => {
+                // A standalone `@tsv` is built in. Every other format, and `@tsv "template"`
+                // (a format string applied to an interpolated literal), goes to a real jq.
+                if let Some(rest) = src[i..].strip_prefix("@tsv") {
+                    // `.@tsv` is not a field access in jq; it must not become one here.
+                    let after_dot =
+                        !cur_ws && toks.last().is_some_and(|t| t.kind == JqTokKind::Dot);
+                    if !after_dot
+                        && !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+                        && !rest.trim_start().starts_with('"')
+                    {
+                        toks.push(JqTok {
+                            kind: JqTokKind::Ident("@tsv".into()),
+                            ws_before: cur_ws,
+                        });
+                        i += "@tsv".len();
+                        continue;
+                    }
+                }
                 return Err(JqParseError::Unsupported(
-                    "`@format` strings (@csv, @tsv, @json, @base64, @uri, @html, @sh, ...)",
+                    "`@format` strings other than a standalone `@tsv` (@csv, @json, @base64, @uri, @html, @sh, `@tsv \"...\"`, ...)",
                 ));
             }
             _ => {}
@@ -1459,11 +1477,10 @@ impl JqParser {
             "false" => Ok((JqExpr::Literal(Value::Bool(false)), 1)),
             "empty" => Ok((JqExpr::Empty, 1)),
             "if" => self.parse_if_expr(depth),
-            "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
-            | "add" | "min" | "max" | "to_entries" | "from_entries" | "tojson" | "fromjson"
-            | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase" | "ascii_upcase" => {
-                Ok((JqExpr::Builtin(name, None), 1))
-            }
+            "@tsv" | "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse"
+            | "unique" | "add" | "min" | "max" | "to_entries" | "from_entries" | "tojson"
+            | "fromjson" | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase"
+            | "ascii_upcase" => Ok((JqExpr::Builtin(name, None), 1)),
             "first" | "last" | "any" | "all" | "flatten" => {
                 if self.eat(&JqTokKind::LParen) {
                     let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
@@ -1476,8 +1493,9 @@ impl JqParser {
                     Ok((JqExpr::Builtin(name, None), 1))
                 }
             }
-            "del" | "select" | "map" | "sort_by" | "group_by" | "has" | "contains"
-            | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr" | "rtrimstr" => {
+            "del" | "select" | "map" | "map_values" | "sort_by" | "group_by" | "has"
+            | "contains" | "startswith" | "endswith" | "test" | "split" | "join" | "ltrimstr"
+            | "rtrimstr" => {
                 self.expect(&JqTokKind::LParen, &format!("jq: '{name}' requires '(...)' argument"))?;
                 let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
                 self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
@@ -2184,7 +2202,92 @@ fn jq_delete(mut target: &mut Value, path: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-fn jq_index_into(
+/// `@tsv`: one array of scalars rendered as a tab-separated row. Tab, newline, carriage
+/// return and backslash inside a string are written as `\t`, `\n`, `\r`, `\\`; `null` is an
+/// empty field.
+#[inline(never)]
+fn jq_tsv_row(input: &Value) -> Result<String, String> {
+    let Value::Array(fields) = input else {
+        return Err(format!(
+            "jq: {} cannot be tsv-formatted, only an array can be",
+            jq_type_name(input)
+        ));
+    };
+    let mut row = String::new();
+    for (i, field) in fields.iter().enumerate() {
+        if i != 0 {
+            row.push('\t');
+        }
+        match field {
+            Value::Null => {}
+            Value::String(s) => {
+                for c in s.chars() {
+                    match c {
+                        '\t' => row.push_str("\\t"),
+                        '\n' => row.push_str("\\n"),
+                        '\r' => row.push_str("\\r"),
+                        '\\' => row.push_str("\\\\"),
+                        _ => row.push(c),
+                    }
+                }
+            }
+            Value::Array(_) | Value::Object(_) => {
+                return Err(format!(
+                    "jq: {} is not valid in a tsv row",
+                    jq_type_name(field)
+                ));
+            }
+            Value::Bool(_) | Value::Number(_) => row.push_str(&jq_value_to_string(field)),
+        }
+    }
+    Ok(row)
+}
+
+/// `map_values(f)`, i.e. `.[] |= f`: every array item or object value is replaced by the
+/// FIRST output of `f`; an item for which `f` outputs nothing is dropped. Kept out of
+/// `eval_jq_depth` so that function's stack frame, paid once per nesting level, stays as is.
+#[inline(never)]
+fn jq_map_values(
+    sub: &JqExpr,
+    input: &Value,
+    depth: usize,
+    vars: &HashMap<String, Value>,
+    abort: &AtomicBool,
+) -> Result<Value, String> {
+    match input {
+        Value::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                if abort.load(Ordering::Relaxed) {
+                    return Err("jq: aborted".into());
+                }
+                if let Some(v) = eval_jq_depth(sub, item, depth + 1, vars, abort)?
+                    .into_iter()
+                    .next()
+                {
+                    out.push(v);
+                }
+            }
+            Ok(Value::Array(out))
+        }
+        Value::Object(m) => {
+            let mut out = JqMap::new();
+            for (k, v) in m.iter() {
+                if abort.load(Ordering::Relaxed) {
+                    return Err("jq: aborted".into());
+                }
+                if let Some(nv) = eval_jq_depth(sub, v, depth + 1, vars, abort)?
+                    .into_iter()
+                    .next()
+                {
+                    out.insert(k.clone(), nv);
+                }
+            }
+            Ok(Value::Object(Box::new(out)))
+        }
+        _ => Err(format!("jq: cannot iterate over {}", jq_type_name(input))),
+    }
+}
     target: &Value,
     key: &Value,
     opt: bool,
@@ -2565,6 +2668,7 @@ fn eval_jq_depth(
             "values" => Ok(if input.is_null() { Vec::new() } else { vec![input.clone()] }),
             "type" => Ok(vec![Value::String(jq_type_name(input).into())]),
             "not" => Ok(vec![Value::Bool(!jq_truthy(input))]),
+            "@tsv" => Ok(vec![Value::String(jq_tsv_row(input)?)]),
             "tostring" => Ok(vec![Value::String(jq_value_to_string(input))]),
             "tojson" => Ok(vec![Value::String(serde_json::to_string(input).unwrap_or_default())]),
             "fromjson" => match input {
@@ -2753,6 +2857,10 @@ fn eval_jq_depth(
                 }
                 Ok(vec![Value::Array(out)])
             }
+            "map_values" => match arg {
+                Some(sub) => Ok(vec![jq_map_values(sub, input, depth, vars, abort)?]),
+                None => Ok(vec![input.clone()]),
+            },
             "sort_by" => {
                 let Some(sub) = arg else {
                     return Ok(vec![input.clone()]);
@@ -3056,6 +3164,7 @@ pub(crate) fn has_outline_rules(ext: &str) -> bool {
         ext,
         "rs" | "py"
             | "pyi"
+            | "rb"
             | "ts"
             | "tsx"
             | "js"
@@ -3351,6 +3460,108 @@ fn is_kotlin_declaration(line: &str) -> bool {
     }
 }
 
+/// Byte length of the identifier at the start of `s` (`foo`, `_bar2`, `Baz`), if there is one.
+fn leading_ident_len(s: &str) -> Option<usize> {
+    let first = s.chars().next()?;
+    if !(first.is_alphabetic() || first == '_') {
+        return None;
+    }
+    Some(
+        s.find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(s.len()),
+    )
+}
+
+/// Consumes the method name that follows `def ` and returns the rest of the line, or `None`
+/// when no real method name is there (`def: see glossary`, `def 3 things`, `def -- note`).
+/// Accepts what Ruby and Python can declare: `foo`, `foo?`, `foo!`, `foo=`, a receiver
+/// (`self.foo`, `Config.load`) and Ruby operator methods (`==`, `<=>`, `[]=`, `+@`, ...).
+/// The name must end the line or be followed by a space, `(` or `;`.
+fn def_method_name_tail(s: &str) -> Option<&str> {
+    // Longest spellings first, so `[]=` is not read as `[]` followed by `=`.
+    const OPERATORS: &[&str] = &[
+        "[]=", "<=>", "===", "[]", "==", "=~", "!=", "!~", "**", "<<", ">>", "<=", ">=", "+@",
+        "-@", "+", "-", "*", "/", "%", "<", ">", "&", "|", "^", "~", "!", "`",
+    ];
+    let named = match leading_ident_len(s) {
+        // `self.build` / `Config.load`: the identifier was the receiver.
+        Some(n) if s[n..].starts_with('.') => &s[n + 1..],
+        _ => s,
+    };
+    let rest = if let Some(n) = leading_ident_len(named) {
+        let after = &named[n..];
+        match after.as_bytes() {
+            [b'?' | b'!', ..] => &after[1..],
+            // Setter `name=`; `name ==`, `name =~` and `name =>` are not method names.
+            [b'='] => &after[1..],
+            [b'=', next, ..] if !matches!(*next, b'=' | b'~' | b'>') => &after[1..],
+            _ => after,
+        }
+    } else {
+        let op = OPERATORS.iter().find(|op| named.starts_with(**op))?;
+        &named[op.len()..]
+    };
+    (rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || c == '(' || c == ';'))
+        .then_some(rest)
+}
+
+/// Consumes a Ruby constant path (`Foo`, `Foo::Bar`) and returns what follows it.
+fn ruby_const_name_tail(s: &str) -> Option<&str> {
+    let mut rest = s;
+    loop {
+        if !rest.chars().next()?.is_uppercase() {
+            return None;
+        }
+        rest = &rest[leading_ident_len(rest)?..];
+        match rest.strip_prefix("::") {
+            Some(after) if after.chars().next().is_some_and(char::is_uppercase) => rest = after,
+            _ => return Some(rest),
+        }
+    }
+}
+
+/// Ruby skeleton lines: `class` / `module` declarations and `def` methods, including
+/// singleton `def self.x`, operator methods and `private def x`.
+fn is_ruby_declaration(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    // Ruby nests two spaces per level: module > module > class > def lands at 6.
+    if line.len() - trimmed.len() > 6 {
+        return false;
+    }
+    let decl = strip_leading_keywords(
+        trimmed,
+        &["private", "protected", "public", "module_function"],
+    );
+    let Some((keyword, rest)) = decl.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    match keyword {
+        // After the name only a superclass (`< Base`), `;` or a comment may follow, so
+        // `class << self` and prose such as "class Action is next" are not declarations.
+        "class" | "module" => ruby_const_name_tail(rest).is_some_and(|tail| {
+            let tail = tail.trim_start();
+            tail.is_empty() || tail.starts_with(['<', ';', '#'])
+        }),
+        "def" => def_method_name_tail(rest).is_some(),
+        _ => false,
+    }
+}
+
+/// True for a `def` / `async def` line whose `def` is not followed by a method name.
+fn is_def_without_method_name(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let after_async = trimmed
+        .strip_prefix("async ")
+        .map_or(trimmed, str::trim_start);
+    after_async
+        .strip_prefix("def ")
+        .is_some_and(|rest| def_method_name_tail(rest.trim_start()).is_none())
+}
+
 fn is_markdown_heading(line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 || !trimmed.starts_with('#') {
@@ -3376,6 +3587,9 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     }
     if matches!(ext, "kt" | "kts") {
         return is_kotlin_declaration(line);
+    }
+    if ext == "rb" {
+        return is_ruby_declaration(line);
     }
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
@@ -3458,8 +3672,11 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
 
 pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
     // Keep Markdown `#` headings strictly out of `looks_like_code_symbol` (used by `digest.rs`).
+    // This runs on lines of unknown origin (logs, prose, diffs), so a `def` line counts only
+    // when a method name follows it: "def: see glossary" is not a symbol.
     is_outline_line("rs", line)
-        || is_outline_line("py", line)
+        || (is_outline_line("py", line) && !is_def_without_method_name(line))
+        || is_outline_line("rb", line)
         || is_outline_line("ts", line)
         || is_outline_line("go", line)
         || is_outline_line("luau", line)
@@ -3531,6 +3748,7 @@ pub(crate) fn run_outline_sync(
         } else if full.is_dir() {
             let walk_root = canonicalize_clean(&full).unwrap_or_else(|_| full.clone());
             let roots = [walk_root];
+            let no_types = FileTypes::none();
             let walk_cfg = WalkConfig {
                 roots: &roots,
                 cwd,
@@ -3539,7 +3757,8 @@ pub(crate) fn run_outline_sync(
                 no_ignore: false,
                 max_depth: None,
                 globs: &[],
-                types: &[],
+                types: &no_types,
+                name_filter: None,
             };
             let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
                 Ok(o) => o,
@@ -4178,6 +4397,126 @@ mod tests {
     }
 
     #[test]
+    fn jq_tsv_escapes_fields_and_leaves_other_formats_to_real_jq() {
+        let filter = r#"["é\t\n\r\\", null, 42, true, "", 1.5] | @tsv"#;
+        let (code, out, err) = run_jq_direct(&["-n", "-r", filter], Path::new("."));
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, "é\\t\\n\\r\\\\\t\t42\ttrue\t\t1.5\n");
+
+        let (code, out, err) = run_jq_direct(
+            &["-n", "-r", r#"[[1, "a"], [2, "b"]] | .[] | @tsv"#],
+            Path::new("."),
+        );
+        assert_eq!((code, out.as_str()), (0, "1\ta\n2\tb\n"), "{err}");
+        let (code, out, err) = run_jq_direct(
+            &["-n", "-c", r#"[] | @tsv, ([null] | @tsv)"#],
+            Path::new("."),
+        );
+        assert_eq!((code, out.as_str()), (0, "\"\"\n\"\"\n"), "{err}");
+        let (code, out, err) =
+            run_jq_direct(&["-n", "-r", r#""row: \([1, 2] | @tsv)""#], Path::new("."));
+        assert_eq!((code, out.as_str()), (0, "row: 1\t2\n"), "{err}");
+
+        for bad in ["1 | @tsv", "null | @tsv", "[{}] | @tsv", "[[]] | @tsv"] {
+            let (code, _, err) = run_jq_direct(&["-n", bad], Path::new("."));
+            assert_ne!(code, 0, "{bad}");
+            assert!(err.contains("tsv"), "{bad}: {err}");
+        }
+        for other in [
+            "@csv",
+            "@tsv_extra",
+            "@tsv2",
+            r#"@tsv "template""#,
+            r#"@tsv"t""#,
+            ".@tsv",
+            "@json",
+        ] {
+            assert!(
+                check_jq_unsupported_expr(&[other.into()]).is_some(),
+                "{other}"
+            );
+        }
+    }
+
+    #[test]
+    fn jq_map_values_keeps_first_output_and_drops_empty() {
+        let no_abort = AtomicBool::new(false);
+        let ev =
+            |filter: &str, doc: &Value| eval_jq(&parse_jq_expr(filter).unwrap(), doc, &no_abort);
+
+        let arr: Value = serde_json::json!([1, 2, 3]).into();
+        assert_eq!(
+            ev("map_values(. + 1)", &arr).unwrap(),
+            vec![serde_json::json!([2, 3, 4])]
+        );
+        assert_eq!(
+            ev("map_values(select(. != 2))", &arr).unwrap(),
+            vec![serde_json::json!([1, 3])]
+        );
+        assert_eq!(
+            ev("map_values(empty)", &arr).unwrap(),
+            vec![serde_json::json!([])]
+        );
+        // Update-assignment semantics: only the first output is kept (`map` keeps both).
+        assert_eq!(
+            ev("map_values(., . + 10)", &arr).unwrap(),
+            vec![serde_json::json!([1, 2, 3])]
+        );
+        assert_eq!(
+            ev("map(., . + 10) | length", &arr).unwrap(),
+            vec![serde_json::json!(6)]
+        );
+
+        let obj: Value = serde_json::json!({"a": 1, "b": 2, "c": 3}).into();
+        assert_eq!(
+            ev("map_values(. * 2)", &obj).unwrap(),
+            vec![serde_json::json!({"a": 2, "b": 4, "c": 6})]
+        );
+        assert_eq!(
+            ev("map_values(select(. > 1))", &obj).unwrap(),
+            vec![serde_json::json!({"b": 2, "c": 3})]
+        );
+        assert_eq!(
+            ev("map_values(select(. > 1)) | keys_unsorted", &obj).unwrap(),
+            vec![serde_json::json!(["b", "c"])]
+        );
+        let nested: Value = serde_json::json!({"x": {"p": 1, "q": 2}, "y": {"p": 3}}).into();
+        assert_eq!(
+            ev("map_values(del(.p))", &nested).unwrap(),
+            vec![serde_json::json!({"x": {"q": 2}, "y": {}})]
+        );
+
+        let empty_arr: Value = serde_json::json!([]).into();
+        let empty_obj: Value = serde_json::json!({}).into();
+        assert_eq!(
+            ev("map_values(.)", &empty_arr).unwrap(),
+            vec![serde_json::json!([])]
+        );
+        assert_eq!(
+            ev("map_values(.)", &empty_obj).unwrap(),
+            vec![serde_json::json!({})]
+        );
+
+        // Scalars and null are not iterable, matching `.[] |= f`; errors inside `f` surface.
+        for scalar in [
+            serde_json::json!("abc"),
+            serde_json::json!(7),
+            serde_json::json!(null),
+        ] {
+            let doc: Value = scalar.into();
+            assert!(ev("map_values(.)", &doc).is_err(), "{doc:?}");
+        }
+        assert!(ev("map_values(.x)", &arr).is_err());
+        assert!(
+            parse_jq_expr("map_values").is_err(),
+            "map_values requires an argument"
+        );
+
+        let aborted = AtomicBool::new(true);
+        assert!(eval_jq(&parse_jq_expr("map_values(.)").unwrap(), &arr, &aborted).is_err());
+    }
+
+    #[test]
     fn jq_tojson_fromjson_and_trimstr_builtins() {
         let no_abort = AtomicBool::new(false);
         let ev = |filter: &str, doc: &Value| {
@@ -4331,6 +4670,152 @@ mod tests {
         assert!(is_outline_line("rs", "unsafe fn danger() {}"));
         assert!(is_outline_line("rs", "const fn cval() -> usize { 1 }"));
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_ruby_declarations_nested_modules_methods_and_operators() {
+        let base = std::env::temp_dir().join(format!("wyldsh_outline_ruby_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = [
+            "# def commented_out",          // 1
+            "module Billing",               // 2
+            "  class Invoice < Record",     // 3
+            "    def initialize(total)",    // 4
+            "      @total = total",         // 5
+            "    end",                      // 6
+            "",                             // 7
+            "    def self.build = new(0)",  // 8
+            "    private def recalculate!", // 9
+            "    end",                      // 10
+            "",                             // 11
+            "    def ==(other)",            // 12
+            "    end",                      // 13
+            "",                             // 14
+            "    def []=(key, value)",      // 15
+            "    end",                      // 16
+            "  end",                        // 17
+            "end",                          // 18
+            "",                             // 19
+            "  def orphan_helper",          // 20
+            "  end",                        // 21
+            "",                             // 22
+            "        def too_deep",         // 23
+            "      end",                    // 24
+            "  module NestedModule",        // 25
+            "    class InnerClass",         // 26
+            "      def deeply_nested",      // 27
+            "      end",                    // 28
+            "    end",                      // 29
+            "  end",                        // 30
+        ]
+        .join("\n");
+        fs::write(base.join("app.rb"), format!("{source}\n")).unwrap();
+        let ctx = test_ctx();
+
+        assert!(has_outline_rules("rb"));
+        for decl in [
+            "  def nested_method",
+            "    class Nested; end",
+            "class Config<Base",
+            "class Api::V2::Client < Base # http",
+            "module A::B",
+            "def ==(other)",
+            "def []=(key, value)",
+            "def <=>(other)",
+            "def +(other)",
+            "def -@",
+            "def empty?",
+            "def name=(value)",
+            "def Config.load(path)",
+            "def ready? = @ready",
+            "def stop; end",
+            "protected def guard",
+            "      def six_space_method",
+        ] {
+            assert!(is_outline_line("rb", decl), "{decl}");
+        }
+        for not_decl in [
+            "class << self",
+            "# def commented",
+            "module_function :helper",
+            "definitely_not_a_declaration = 1",
+            "        def too_deep",
+            "def",
+            "def 3 things",
+            "def: see the glossary",
+            "def -- a note",
+            "def name=~ /x/",
+            "class lowercase",
+            "class Action is the next topic",
+            "module Billing handles invoices",
+            "private :helper",
+            "end",
+        ] {
+            assert!(!is_outline_line("rb", not_decl), "{not_decl}");
+        }
+
+        let (code, out, err) = run_outline_sync(&["app.rb".into()], &base, &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "app.rb:2: module Billing\n\
+             app.rb:3:   class Invoice < Record\n\
+             app.rb:4:     def initialize(total)\n\
+             app.rb:8:     def self.build = new(0)\n\
+             app.rb:9:     private def recalculate!\n\
+             app.rb:12:     def ==(other)\n\
+             app.rb:15:     def []=(key, value)\n\
+             app.rb:20:   def orphan_helper\n\
+             app.rb:25:   module NestedModule\n\
+             app.rb:26:     class InnerClass\n\
+             app.rb:27:       def deeply_nested\n"
+        );
+
+        let (code, out, err) = run_outline_sync(
+            &["--match".into(), "def ".into(), "app.rb".into()],
+            &base,
+            &ctx,
+        );
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(
+            out,
+            "app.rb:4:     def initialize(total)\n\
+             app.rb:8:     def self.build = new(0)\n\
+             app.rb:9:     private def recalculate!\n\
+             app.rb:12:     def ==(other)\n\
+             app.rb:15:     def []=(key, value)\n\
+             app.rb:20:   def orphan_helper\n\
+             app.rb:27:       def deeply_nested\n"
+        );
+
+        // `looks_like_code_symbol` sees lines of unknown origin: Ruby declarations count,
+        // and a `def` counts only when a method name follows it (Python and Ruby alike).
+        for symbol in [
+            "def initialize(total)",
+            "  def self.build = new(0)",
+            "def parse(text):",
+            "    async def fetch(url):",
+            "module Billing",
+            "class Invoice < Record",
+            "class Parser:",
+            "pub fn run() {}",
+        ] {
+            assert!(looks_like_code_symbol(symbol), "{symbol}");
+        }
+        for prose in [
+            "def: see the glossary",
+            "def 3 things",
+            "def -- a note",
+            "async def 2 calls",
+            "module Billing handles invoices",
+            "end",
+        ] {
+            assert!(!looks_like_code_symbol(prose), "{prose}");
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -4714,6 +5199,35 @@ mod tests {
                 assert!(parse_jq_expr(&objs).is_err());
                 let ifs = format!("{}1{}", "if true then ".repeat(200), " end".repeat(200));
                 assert!(parse_jq_expr(&ifs).is_err());
+
+                // `map_values(...)` and `@tsv`: deep nesting is rejected by the same depth limit.
+                let map_vals = format!("{}.{}", "map_values(".repeat(200), ")".repeat(200));
+                assert!(parse_jq_expr(&map_vals).is_err());
+                let tsv_arrays = format!("{}@tsv{}", "[".repeat(200), "]".repeat(200));
+                assert!(parse_jq_expr(&tsv_arrays).is_err());
+
+                let no_abort = AtomicBool::new(false);
+                // Nested `map_values` evaluation: one evaluator frame plus one helper frame per level.
+                const NEST: usize = 6;
+                let nested_filter =
+                    format!("{}(. + 1){}", "map_values(".repeat(NEST), ")".repeat(NEST));
+                let mut nested_doc = Value::Number(Number::from(1));
+                let mut expected = serde_json::json!(2);
+                for _ in 0..NEST {
+                    nested_doc = Value::Array(vec![nested_doc]);
+                    expected = serde_json::json!([expected]);
+                }
+                let nested_expr = parse_jq_expr(&nested_filter).unwrap();
+                assert_eq!(
+                    eval_jq(&nested_expr, &nested_doc, &no_abort).unwrap(),
+                    vec![expected]
+                );
+                let tsv = parse_jq_expr(".[0] | @tsv").unwrap();
+                let rows: Value = serde_json::json!([["a\tb", 1]]).into();
+                assert_eq!(
+                    eval_jq(&tsv, &rows, &no_abort).unwrap(),
+                    vec![serde_json::json!("a\\tb\t1")]
+                );
             })
             .unwrap()
             .join()
