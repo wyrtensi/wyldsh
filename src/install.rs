@@ -652,6 +652,9 @@ fn render_antigravity_always_on_rule(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true`, `max_output_bytes`, or `outline`/`slice`/`rg --counts` to stay within context budgets.\n",
     );
     out.push_str(
+        "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+    );
+    out.push_str(
         "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"wyldsh\"`); without MCP tools, run `wyldsh run \"<cmd>\"` or `wyldsh batch --stdin` via CLI.\n",
     );
     let allow_shell_note = if include_allow_shell {
@@ -797,6 +800,9 @@ fn render_rule_content(
         "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
     );
     out.push_str(
+        "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+    );
+    out.push_str(
         "- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.\n",
     );
     out.push_str(&format!(
@@ -879,16 +885,30 @@ function envFlagEnabled(name: string): boolean {
   return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
 }
 
+const CODEMODE_TOOL_RE = /(?:^|[_:/-])codemode(?:$|[_:/-])/i;
+
 function wyldshActive(pi: PiApi): boolean {
-  try {
-    if (typeof pi.getActiveTools === "function") {
-      return pi.getActiveTools().includes("mcp__wyldsh__run");
+  const registered =
+    typeof pi.getAllTools === "function"
+    && (() => {
+      try {
+        return pi.getAllTools().some((tool) => tool?.name === "mcp__wyldsh__run");
+      } catch {
+        return false;
+      }
+    })();
+  if (typeof pi.getActiveTools === "function") {
+    try {
+      const active = pi.getActiveTools();
+      if (Array.isArray(active)) {
+        if (active.includes("mcp__wyldsh__run")) return true;
+        return registered && active.some((name) => typeof name === "string" && CODEMODE_TOOL_RE.test(name));
+      }
+    } catch {
+      return registered;
     }
-    return typeof pi.getAllTools === "function"
-      && pi.getAllTools().some((tool) => tool.name === "mcp__wyldsh__run");
-  } catch {
-    return false;
   }
+  return registered;
 }
 
 export default function wyldshGuard(pi: PiApi) {
@@ -944,16 +964,30 @@ function envFlagEnabled(name: string): boolean {
   return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
 }
 
+const CODEMODE_TOOL_RE = /(?:^|[_:/-])codemode(?:$|[_:/-])/i;
+
 function wyldshActive(omp: OmpApi): boolean {
-  try {
-    if (typeof omp.getActiveTools === "function") {
-      return omp.getActiveTools().some((name) => WYLDSH_RUN_RE.test(name));
+  const registered =
+    typeof omp.getAllTools === "function"
+    && (() => {
+      try {
+        return omp.getAllTools().some((tool) => typeof tool?.name === "string" && WYLDSH_RUN_RE.test(tool.name));
+      } catch {
+        return false;
+      }
+    })();
+  if (typeof omp.getActiveTools === "function") {
+    try {
+      const active = omp.getActiveTools();
+      if (Array.isArray(active)) {
+        if (active.some((name) => typeof name === "string" && WYLDSH_RUN_RE.test(name))) return true;
+        return registered && active.some((name) => typeof name === "string" && CODEMODE_TOOL_RE.test(name));
+      }
+    } catch {
+      return registered;
     }
-    return typeof omp.getAllTools === "function"
-      && omp.getAllTools().some((tool) => WYLDSH_RUN_RE.test(tool.name));
-  } catch {
-    return false;
   }
+  return registered;
 }
 
 export default function wyldshGuard(omp: OmpApi) {
@@ -7834,5 +7868,158 @@ model:
         assert!(user_note.is_file());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn strip_guard_ts_for_node(ts: &str) -> String {
+        let mut lines = Vec::new();
+        let mut in_type_block = false;
+        for line in ts.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("type ") && trimmed.ends_with('{') {
+                in_type_block = true;
+                continue;
+            }
+            if in_type_block {
+                if trimmed == "};" {
+                    in_type_block = false;
+                }
+                continue;
+            }
+            let replaced = line
+                .replace("(name: string): boolean", "(name)")
+                .replace("(pi: PiApi): boolean", "(pi)")
+                .replace("(omp: OmpApi): boolean", "(omp)")
+                .replace(
+                    "export default function wyldshGuard(pi: PiApi)",
+                    "function wyldshGuard(pi)",
+                )
+                .replace(
+                    "export default function wyldshGuard(omp: OmpApi)",
+                    "function wyldshGuard(omp)",
+                )
+                .replace(
+                    "(input.launch as { enabled?: unknown }).enabled",
+                    "input.launch.enabled",
+                );
+            lines.push(replaced);
+        }
+        lines.join("\n")
+    }
+
+    #[test]
+    fn pi_and_omp_codemode_guards_enforce_exact_3_input_truth_table() {
+        for guard in [PI_GUARD_TS, OMP_GUARD_TS] {
+            assert!(guard.contains("CODEMODE_TOOL_RE"), "{guard}");
+            assert!(guard.contains("registered && active.some("), "{guard}");
+            assert!(guard.contains("return registered;"), "{guard}");
+        }
+
+        // Execute the actual rendered JS guard logic via `node` across all 8 (registered, active,
+        // codemode) combinations + missing/throwing `getActiveTools` (+ OMP single/double underscore).
+        let node_probe = std::process::Command::new("node").arg("--version").output();
+        if node_probe.is_ok_and(|probe| probe.status.success()) {
+            for (label, guard_ts, tool_names) in [
+                ("pi", PI_GUARD_TS, vec!["mcp__wyldsh__run"]),
+                (
+                    "omp",
+                    OMP_GUARD_TS,
+                    vec!["mcp__wyldsh_run", "mcp__wyldsh__run"],
+                ),
+            ] {
+                let js_body = strip_guard_ts_for_node(guard_ts);
+                for wyldsh_tool in tool_names {
+                    let harness = format!(
+                        r#"
+{js_body}
+delete process.env.WYLDSH_DISABLE_HOOK;
+delete process.env.FASTSH_DISABLE_HOOK;
+function isBlocked(api) {{
+  let handler = null;
+  api.on = (_ev, fn) => {{ handler = fn; }};
+  wyldshGuard(api);
+  const res = handler({{ toolName: "bash", input: {{ command: "ls -la" }} }});
+  return Boolean(res && res.block === true);
+}}
+const TOOL = {wyldsh_tool:?};
+for (const reg of [false, true]) {{
+  for (const act of [false, true]) {{
+    for (const cm of [false, true]) {{
+      const all = reg ? [{{ name: TOOL }}, {{ name: "read" }}] : [{{ name: "read" }}];
+      const active = [];
+      if (act) active.push(TOOL);
+      if (cm) active.push("codemode");
+      const got = isBlocked({{
+        getAllTools: () => all,
+        getActiveTools: () => active,
+      }});
+      const want = act || (reg && cm);
+      if (got !== want) {{
+        console.error(`FAIL ${{ {label:?} }} (${{TOOL}}) reg=${{reg}} act=${{act}} cm=${{cm}}: got=${{got}} want=${{want}}`);
+        process.exit(1);
+      }}
+    }}
+  }}
+  // Missing getActiveTools -> falls back to registered
+  const gotMissing = isBlocked({{
+    getAllTools: () => reg ? [{{ name: TOOL }}] : [{{ name: "other" }}],
+  }});
+  if (gotMissing !== reg) {{
+    console.error(`FAIL ${{ {label:?} }} missing getActiveTools reg=${{reg}}: got=${{gotMissing}}`);
+    process.exit(1);
+  }}
+  // Throwing getActiveTools -> falls back to registered
+  const gotThrow = isBlocked({{
+    getAllTools: () => reg ? [{{ name: TOOL }}] : [{{ name: "other" }}],
+    getActiveTools: () => {{ throw new Error("boom"); }},
+  }});
+  if (gotThrow !== reg) {{
+    console.error(`FAIL ${{ {label:?} }} throwing getActiveTools reg=${{reg}}: got=${{gotThrow}}`);
+    process.exit(1);
+  }}
+}}
+console.log("GUARD_TRUTH_TABLE_OK");
+"#
+                    );
+                    let out = std::process::Command::new("node")
+                        .arg("-e")
+                        .arg(&harness)
+                        .output()
+                        .expect("failed to execute node for guard test");
+                    assert!(
+                        out.status.success(),
+                        "node guard truth-table failed for {label} ({wyldsh_tool}):\nstdout={}\nstderr={}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    assert!(
+                        String::from_utf8_lossy(&out.stdout).contains("GUARD_TRUTH_TABLE_OK")
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rules_templates_include_narrow_which_and_plain_get_fetch_guidance() {
+        for naming in [
+            RuleNaming::Antigravity,
+            RuleNaming::DoubleUnderscore,
+            RuleNaming::Omp,
+            RuleNaming::Plain,
+        ] {
+            let rule = render_rule_content(true, naming, true);
+            assert!(
+                rule.contains("Prefer built-in `which` over `where`"),
+                "missing `which` over `where` in {naming:?}:\n{rule}"
+            );
+            assert!(
+                rule.contains("plain HTTP GETs only"),
+                "missing narrow plain HTTP GET scope in {naming:?}:\n{rule}"
+            );
+            assert!(
+                rule.contains("POST, custom headers, auth, and binary downloads still use `curl`"),
+                "missing curl carve-out in {naming:?}:\n{rule}"
+            );
+        }
     }
 }
