@@ -34,6 +34,7 @@ use windows_sys::Win32::System::JobObjects::{
     JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -3558,9 +3559,227 @@ pub fn read_pipe_chunk(handle: &OwnedHandle, buf: &mut [u8]) -> Result<usize, St
     Ok(read_bytes as usize)
 }
 
+type NtQueryInformationProcessFn =
+    unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+const STATUS_BUFFER_TOO_SMALL: i32 = 0xC000_0023_u32 as i32;
+const STATUS_BUFFER_OVERFLOW: i32 = 0x8000_0005_u32 as i32;
+const MAX_CMDLINE_QUERY_BYTES: usize = 72 * 1024;
+
+#[repr(C)]
+struct NtUnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+fn nt_query_information_process() -> Option<NtQueryInformationProcessFn> {
+    static FN_PTR: OnceLock<Option<NtQueryInformationProcessFn>> = OnceLock::new();
+    *FN_PTR.get_or_init(|| {
+        let ntdll: Vec<u16> = "ntdll.dll\0".encode_utf16().collect();
+        let hmod = unsafe { GetModuleHandleW(ntdll.as_ptr()) };
+        if hmod.is_null() {
+            return None;
+        }
+        let proc = unsafe {
+            GetProcAddress(hmod, c"NtQueryInformationProcess".as_ptr().cast())
+        }?;
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtQueryInformationProcessFn>(
+                proc,
+            )
+        })
+    })
+}
+
+/// Queries the full command line of another process opened with `PROCESS_QUERY_LIMITED_INFORMATION`
+/// via `NtQueryInformationProcess(ProcessCommandLineInformation)`. Fails closed (`None`) on any error.
+fn query_process_command_line(proc_h: HANDLE) -> Option<String> {
+    let query_fn = nt_query_information_process()?;
+    let mut buf: Vec<u64> = vec![0u64; 256]; // 2048 bytes, 8-byte aligned
+    for attempt in 0..2 {
+        let buf_bytes = buf.len() * std::mem::size_of::<u64>();
+        let mut return_len: u32 = 0;
+        let status = unsafe {
+            query_fn(
+                proc_h,
+                PROCESS_COMMAND_LINE_INFORMATION,
+                buf.as_mut_ptr() as *mut c_void,
+                buf_bytes as u32,
+                &mut return_len,
+            )
+        };
+        if status >= 0 {
+            let header_size = std::mem::size_of::<NtUnicodeString>();
+            if buf_bytes < header_size {
+                return None;
+            }
+            let us = unsafe { std::ptr::read_unaligned(buf.as_ptr() as *const NtUnicodeString) };
+            if us.buffer.is_null() || us.length == 0 || !(us.length as usize).is_multiple_of(2) {
+                return None;
+            }
+            let base = buf.as_ptr() as usize;
+            let end = base + buf_bytes;
+            let ptr = us.buffer as usize;
+            let byte_len = us.length as usize;
+            if ptr < base + header_size
+                || ptr.checked_add(byte_len).is_none_or(|e| e > end)
+                || !ptr.is_multiple_of(std::mem::align_of::<u16>())
+            {
+                return None;
+            }
+            // Derive slice pointer from `buf` for strict Rust provenance.
+            let units = unsafe {
+                let raw_ptr = (buf.as_ptr() as *const u8).add(ptr - base) as *const u16;
+                std::slice::from_raw_parts(raw_ptr, byte_len / 2)
+            };
+            return Some(String::from_utf16_lossy(units));
+        }
+        let need_grow = matches!(
+            status,
+            STATUS_INFO_LENGTH_MISMATCH | STATUS_BUFFER_TOO_SMALL | STATUS_BUFFER_OVERFLOW
+        );
+        if attempt == 0 && need_grow {
+            let target = (return_len as usize).clamp(buf_bytes * 2, MAX_CMDLINE_QUERY_BYTES);
+            if target <= buf_bytes {
+                return None;
+            }
+            buf.resize(target.div_ceil(std::mem::size_of::<u64>()), 0);
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+/// Splits a Win32 command line into argv tokens following Windows `CommandLineToArgvW` rules
+/// (including literal backslash handling in `argv[0]`, and backslash-quote escaping from `argv[1]` onward).
+pub(crate) fn split_win32_cmdline_argv(cmdline: &str) -> Vec<String> {
+    let chars: Vec<char> = cmdline.chars().collect();
+    let len = chars.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        while i < len && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let is_argv0 = out.is_empty();
+        let mut arg = String::new();
+        let mut in_quotes = false;
+        while i < len {
+            if !in_quotes && matches!(chars[i], ' ' | '\t') {
+                break;
+            }
+            if is_argv0 {
+                if chars[i] == '"' {
+                    in_quotes = !in_quotes;
+                } else {
+                    arg.push(chars[i]);
+                }
+                i += 1;
+            } else if chars[i] == '\\' {
+                let mut slashes = 0usize;
+                while i < len && chars[i] == '\\' {
+                    slashes += 1;
+                    i += 1;
+                }
+                if i < len && chars[i] == '"' {
+                    for _ in 0..(slashes / 2) {
+                        arg.push('\\');
+                    }
+                    if slashes % 2 == 1 {
+                        arg.push('"');
+                        i += 1;
+                    } else {
+                        if in_quotes && i + 1 < len && chars[i + 1] == '"' {
+                            arg.push('"');
+                            i += 2;
+                        } else {
+                            in_quotes = !in_quotes;
+                            i += 1;
+                        }
+                    }
+                } else {
+                    for _ in 0..slashes {
+                        arg.push('\\');
+                    }
+                }
+            } else if chars[i] == '"' {
+                if in_quotes && i + 1 < len && chars[i + 1] == '"' {
+                    arg.push('"');
+                    i += 2;
+                } else {
+                    in_quotes = !in_quotes;
+                    i += 1;
+                }
+            } else {
+                arg.push(chars[i]);
+                i += 1;
+            }
+        }
+        out.push(arg);
+    }
+    out
+}
+
+/// Returns `true` only when the Win32 argv represents the detached `adb` daemon
+/// (`adb [global-opts] fork-server server ...`), rejecting `adb shell ...`, `adb logcat`,
+/// or paths containing `fork-server`. Callers must verify the kernel image basename
+/// (`adb.exe`) via `QueryFullProcessImageNameW` rather than trusting `argv[0]`.
+pub(crate) fn is_adb_fork_server_cmdline(cmdline: &str) -> bool {
+    let argv = split_win32_cmdline_argv(cmdline);
+    if argv.len() < 3 {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if matches!(tok, "-L" | "-P" | "-H" | "-s" | "-t" | "--one-device") {
+            i += 2;
+            continue;
+        }
+        if matches!(tok, "-a" | "-d" | "-e")
+            || tok.starts_with("--one-device=")
+            || (tok.len() > 2
+                && (tok.starts_with("-L")
+                    || tok.starts_with("-P")
+                    || tok.starts_with("-H")
+                    || tok.starts_with("-s")
+                    || tok.starts_with("-t")))
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    argv.get(i).map(String::as_str) == Some("fork-server")
+        && argv.get(i + 1).map(String::as_str) == Some("server")
+}
+
 /// Counts surviving user helper processes inside the Job Object whose PID != `primary_pid`
 /// (excluding exited processes and Windows console hosts like `conhost.exe`).
 pub(crate) fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> usize {
+    count_surviving_helpers_inner(job, primary_pid, false)
+}
+
+/// Same as `count_surviving_helpers`, but for a healthy warm `PsWorker` returning to the pool:
+/// allows verified detached `adb.exe fork-server server` daemons (which close inherited stdio
+/// pipes immediately) to stay alive inside the worker's Job Object instead of thrashing the
+/// warm PowerShell pool and restarting the ADB daemon on every call.
+pub(crate) fn count_surviving_helpers_for_ps_pool(job: &OwnedHandle, primary_pid: u32) -> usize {
+    count_surviving_helpers_inner(job, primary_pid, true)
+}
+
+fn count_surviving_helpers_inner(
+    job: &OwnedHandle,
+    primary_pid: u32,
+    allow_detached_daemons: bool,
+) -> usize {
     let mut cap = 64usize;
     let mut buf: Vec<usize>;
     loop {
@@ -3630,6 +3849,14 @@ pub(crate) fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> us
                 .map(|n| n.to_ascii_lowercase())
                 .unwrap_or_default();
             if base == "conhost.exe" || base == "openconsole.exe" {
+                continue;
+            }
+            if allow_detached_daemons
+                && base == "adb.exe"
+                && query_process_command_line(proc_h.raw())
+                    .as_deref()
+                    .is_some_and(is_adb_fork_server_cmdline)
+            {
                 continue;
             }
         }
@@ -4916,5 +5143,63 @@ mod tests {
         let err = write_all_handle_overlapped_timeout(&writer, &fill, Duration::ZERO, None, None)
             .expect_err("full pipe with no reader must time out");
         assert_eq!(err.reason, WriteAbortReason::TimedOut);
+    }
+
+    #[test]
+    fn split_win32_cmdline_argv_handles_quotes_spaces_and_escapes() {
+        assert_eq!(
+            split_win32_cmdline_argv(
+                r#""C:\Program Files\Android\adb.exe" -L tcp:5037 fork-server server --reply-fd 704"#
+            ),
+            vec![
+                r"C:\Program Files\Android\adb.exe",
+                "-L",
+                "tcp:5037",
+                "fork-server",
+                "server",
+                "--reply-fd",
+                "704"
+            ]
+        );
+        assert_eq!(
+            split_win32_cmdline_argv(r#"adb shell "fork-server server" "a\"b" c\\"#),
+            vec!["adb", "shell", "fork-server server", r#"a"b"#, r"c\\"]
+        );
+    }
+
+    #[test]
+    fn is_adb_fork_server_cmdline_matches_only_daemon_invocation() {
+        assert!(is_adb_fork_server_cmdline(
+            "adb -L tcp:5037 fork-server server --reply-fd 704"
+        ));
+        assert!(is_adb_fork_server_cmdline(
+            r#""C:\Users\my user\adb.exe" -a -P 5037 fork-server server"#
+        ));
+        assert!(is_adb_fork_server_cmdline("adb -P5037 fork-server server"));
+        assert!(is_adb_fork_server_cmdline("adb fork-server server"));
+
+        assert!(!is_adb_fork_server_cmdline("adb shell sleep 60"));
+        assert!(!is_adb_fork_server_cmdline("adb logcat"));
+        assert!(!is_adb_fork_server_cmdline(r#"adb shell "fork-server server""#));
+        assert!(!is_adb_fork_server_cmdline("adb shell fork-server server"));
+        assert!(!is_adb_fork_server_cmdline(
+            r#""C:\fork-server\server\adb.exe" devices"#
+        ));
+        assert!(!is_adb_fork_server_cmdline("adb fork-server client"));
+    }
+
+    #[test]
+    fn query_process_command_line_reads_current_process() {
+        let h_raw =
+            unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, std::process::id()) };
+        assert!(!h_raw.is_null(), "OpenProcess on current pid failed");
+        let proc_h = OwnedHandle(h_raw);
+        let cmdline = query_process_command_line(proc_h.raw())
+            .expect("ProcessCommandLineInformation should succeed on current process");
+        let argv = split_win32_cmdline_argv(&cmdline);
+        assert!(
+            !argv.is_empty() && !argv[0].is_empty(),
+            "expected non-empty argv[0], got cmdline={cmdline:?}"
+        );
     }
 }

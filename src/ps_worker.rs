@@ -1027,8 +1027,14 @@ impl PsWorker {
 
         // If the script left orphaned background child processes alive inside the Job Object,
         // reap them immediately and retire this worker so late child output cannot leak into
-        // subsequent calls on the warm pool.
-        let reaped_helpers = runner_win::count_surviving_helpers(&self.job, self.pid);
+        // subsequent calls on the warm pool. Verified detached `adb.exe fork-server server`
+        // daemons close inherited stdio pipes immediately and are allowed to persist with the
+        // warm worker (and are still reaped when the worker is killed or dropped).
+        let reaped_helpers = if self.alive {
+            runner_win::count_surviving_helpers_for_ps_pool(&self.job, self.pid)
+        } else {
+            runner_win::count_surviving_helpers(&self.job, self.pid)
+        };
         if reaped_helpers > 0 {
             self.kill();
         }
@@ -1150,6 +1156,27 @@ pub async fn run_powershell_with_cancel(
     start: Instant,
     cancel: Option<crate::shell::CancelHandle>,
 ) -> anyhow::Result<RunOutput> {
+    if timeout_ms == Some(0) {
+        let elapsed = start.elapsed();
+        return Ok(RunOutput {
+            stdout: String::new(),
+            raw_stdout_bytes: None,
+            stderr: String::new(),
+            exit_code: 124,
+            elapsed_ms: elapsed.as_millis(),
+            elapsed_us: elapsed.as_micros(),
+            used_builtin: false,
+            used_external: true,
+            reaped_helpers: 0,
+            timed_out: true,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        });
+    }
     let script_owned = script.to_string();
     let cwd_owned = cwd.to_path_buf();
     let extra_owned = extra_env.cloned();

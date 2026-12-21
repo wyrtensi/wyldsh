@@ -191,7 +191,7 @@ struct RunArgs {
     cmd: String,
     /// Optional working directory (accepts /f/..., F:/..., or F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for the command itself (distinct from the MCP client's own tool deadline; long calls send progress notifications when requested, or use `session` for persistent/long-running tasks)
+    /// Optional timeout in milliseconds for the command itself (defaults to 175000ms on Antigravity to return partial output before its 3m MCP deadline; set WYLDSH_DEFAULT_TIMEOUT_MS=0 to disable, pass explicit timeout_ms, or use `session` for long-running tasks)
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
@@ -228,7 +228,7 @@ struct RunBatchArgs {
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Default per-job timeout in milliseconds (when omitted on Antigravity, jobs without explicit timeout_ms share a 175000ms batch guard; set WYLDSH_DEFAULT_TIMEOUT_MS=0 to disable)
     timeout_ms: Option<u64>,
     /// Maximum concurrent jobs (defaults to CPU count, up to 32)
     max_concurrency: Option<usize>,
@@ -280,6 +280,59 @@ struct SessionArgs {
     exclude: Option<String>,
 }
 
+/// Default MCP timeout guard for Antigravity (`175s`), leaving 5s of headroom below
+/// Antigravity's hard 3m0s (`180s`) MCP tool deadline so `wyldsh` can tear down the Job Object
+/// and return partial stdout/stderr cleanly instead of losing output to `context deadline exceeded`.
+const ANTIGRAVITY_DEFAULT_TIMEOUT_MS: u64 = 175_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DefaultTimeoutEnv {
+    Unset,
+    Disabled,
+    Millis(u64),
+}
+
+fn parse_default_timeout_env(raw: Option<&str>) -> DefaultTimeoutEnv {
+    match raw.and_then(|v| v.trim().parse::<u64>().ok()) {
+        None => DefaultTimeoutEnv::Unset,
+        Some(0) => DefaultTimeoutEnv::Disabled,
+        Some(ms) => DefaultTimeoutEnv::Millis(ms.min(shell::MAX_TIMEOUT_MS)),
+    }
+}
+
+fn env_default_timeout_ms() -> DefaultTimeoutEnv {
+    let raw = env_var_compat("WYLDSH_DEFAULT_TIMEOUT_MS", "FASTSH_DEFAULT_TIMEOUT_MS").ok();
+    parse_default_timeout_env(raw.as_deref())
+}
+
+fn host_default_timeout_ms(client: &str) -> Option<u64> {
+    match client {
+        "antigravity" => Some(ANTIGRAVITY_DEFAULT_TIMEOUT_MS),
+        _ => None,
+    }
+}
+
+fn format_default_timeout_guard_hint(ms: u64) -> String {
+    if ms >= 1_000 && ms.is_multiple_of(1_000) {
+        format!(
+            "hit default {}s guard; pass a higher timeout_ms or use session",
+            ms / 1_000
+        )
+    } else {
+        format!("hit default {ms}ms guard; pass a higher timeout_ms or use session")
+    }
+}
+
+fn append_run_hint(out: &mut shell::RunOutput, note: &str) {
+    match out.hint.as_mut() {
+        Some(h) if !h.is_empty() => {
+            h.push_str(" · ");
+            h.push_str(note);
+        }
+        _ => out.hint = Some(note.to_string()),
+    }
+}
+
 #[derive(Clone)]
 struct WyldshMcp {
     tool_router: ToolRouter<Self>,
@@ -287,6 +340,7 @@ struct WyldshMcp {
     metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
+    env_default_timeout_ms: DefaultTimeoutEnv,
     client_name: Arc<OnceLock<String>>,
     seq_tracker: Arc<seq_tracker::SequentialReadTracker>,
 }
@@ -320,8 +374,23 @@ impl WyldshMcp {
             metrics_writer,
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
+            env_default_timeout_ms: env_default_timeout_ms(),
             client_name: Arc::new(OnceLock::new()),
             seq_tracker: Arc::new(seq_tracker::SequentialReadTracker::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_default_timeout_env(mut self, mode: DefaultTimeoutEnv) -> Self {
+        self.env_default_timeout_ms = mode;
+        self
+    }
+
+    fn default_timeout_ms_for_client(&self, client: &str) -> Option<u64> {
+        match self.env_default_timeout_ms {
+            DefaultTimeoutEnv::Unset => host_default_timeout_ms(client),
+            DefaultTimeoutEnv::Disabled => None,
+            DefaultTimeoutEnv::Millis(ms) => Some(ms),
         }
     }
 
@@ -495,28 +564,33 @@ impl WyldshMcp {
         let cap = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_run_cap_for_client(&client));
+        let default_timeout_ms = if args.timeout_ms.is_none() {
+            self.default_timeout_ms_for_client(&client)
+        } else {
+            None
+        };
+        let effective_timeout_ms = args.timeout_ms.or(default_timeout_ms);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
             args.cwd.as_deref(),
-            args.timeout_ms,
+            effective_timeout_ms,
             self.root.as_deref(),
             Some(cancel),
         )
         .await
         {
             Ok(mut out) => {
+                if out.timed_out {
+                    if let Some(guard_ms) = default_timeout_ms {
+                        append_run_hint(&mut out, &format_default_timeout_guard_hint(guard_ms));
+                    }
+                }
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
                 let seq = self.seq_tracker.record_run(&args.cmd);
                 if seq.emit_tip {
-                    match out.hint.as_mut() {
-                        Some(h) if !h.is_empty() => {
-                            h.push_str(" · ");
-                            h.push_str(seq_tracker::SEQUENTIAL_BATCH_TIP);
-                        }
-                        _ => out.hint = Some(seq_tracker::SEQUENTIAL_BATCH_TIP.to_string()),
-                    }
+                    append_run_hint(&mut out, seq_tracker::SEQUENTIAL_BATCH_TIP);
                 }
                 let mut measured = output::format_capped_run_measured_for_cmd_opt(
                     &out,
@@ -648,16 +722,34 @@ impl WyldshMcp {
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
         let fail_fast = args.fail_fast.unwrap_or(false);
+        let default_timeout_ms = self.default_timeout_ms_for_client(&client);
+        let batch_deadline = default_timeout_ms.and_then(|ms| {
+            Instant::now()
+                .checked_add(std::time::Duration::from_millis(ms.min(shell::MAX_TIMEOUT_MS)))
+        });
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
-        let mut batch_out = shell::run_batch_with_opts_cancel(
+        let mut batch_out = shell::run_batch_with_opts_cancel_and_deadline(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
             Some(cancel),
+            batch_deadline,
         )
         .await;
+        if let Some(guard_ms) = default_timeout_ms {
+            let guard_hint = format_default_timeout_guard_hint(guard_ms);
+            for (res, job) in batch_out.results.iter_mut().zip(&jobs) {
+                if job.timeout_ms.is_none() {
+                    if let Ok(out) = res {
+                        if out.timed_out {
+                            append_run_hint(out, &guard_hint);
+                        }
+                    }
+                }
+            }
+        }
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         self.seq_tracker.reset_on_batch();
         let mut measured =
@@ -2696,5 +2788,209 @@ mod tests {
         assert_eq!(ev_restart.ops, vec!["session:restart".to_string()]);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn default_timeout_policy_protects_antigravity_and_honors_env_override() {
+        assert_eq!(
+            host_default_timeout_ms("antigravity"),
+            Some(ANTIGRAVITY_DEFAULT_TIMEOUT_MS)
+        );
+        assert_eq!(host_default_timeout_ms("claude-code"), None);
+        assert_eq!(host_default_timeout_ms("codex"), None);
+        assert_eq!(host_default_timeout_ms("cursor"), None);
+        assert_eq!(host_default_timeout_ms("other"), None);
+
+        assert_eq!(parse_default_timeout_env(None), DefaultTimeoutEnv::Unset);
+        assert_eq!(parse_default_timeout_env(Some("")), DefaultTimeoutEnv::Unset);
+        assert_eq!(
+            parse_default_timeout_env(Some("0")),
+            DefaultTimeoutEnv::Disabled
+        );
+        assert_eq!(
+            parse_default_timeout_env(Some("120000")),
+            DefaultTimeoutEnv::Millis(120_000)
+        );
+        assert_eq!(
+            parse_default_timeout_env(Some(&u64::MAX.to_string())),
+            DefaultTimeoutEnv::Millis(shell::MAX_TIMEOUT_MS)
+        );
+
+        let mcp_unset = WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Unset);
+        assert_eq!(
+            mcp_unset.default_timeout_ms_for_client("antigravity"),
+            Some(175_000)
+        );
+        assert_eq!(mcp_unset.default_timeout_ms_for_client("codex"), None);
+
+        let mcp_off = WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Disabled);
+        assert_eq!(mcp_off.default_timeout_ms_for_client("antigravity"), None);
+
+        let mcp_custom =
+            WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Millis(45_000));
+        assert_eq!(
+            mcp_custom.default_timeout_ms_for_client("antigravity"),
+            Some(45_000)
+        );
+        assert_eq!(mcp_custom.default_timeout_ms_for_client("codex"), Some(45_000));
+
+        assert_eq!(
+            format_default_timeout_guard_hint(175_000),
+            "hit default 175s guard; pass a higher timeout_ms or use session"
+        );
+        assert_eq!(
+            format_default_timeout_guard_hint(250),
+            "hit default 250ms guard; pass a higher timeout_ms or use session"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_default_timeout_guard_applies_to_run_and_shared_batch_budget() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let path = std::env::temp_dir().join(format!(
+            "wyldsh_default_timeout_guard_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mcp = WyldshMcp::with_metrics_path(None, path.clone())
+            .with_default_timeout_env(DefaultTimeoutEnv::Millis(300));
+        let writer = mcp.metrics_writer();
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (reader_half, mut writer_half) = tokio::io::split(client_io);
+        let mut lines = BufReader::new(reader_half).lines();
+
+        for msg in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"antigravity","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            // 1) run without timeout_ms hits the 300ms default guard cleanly
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 5"}}}"#,
+            // 2) run with explicit timeout_ms overrides the 300ms guard
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 0.45 && echo explicit-ok","timeout_ms":5000}}}"#,
+            // 3) run_batch DAG shares the 300ms overall budget across None-timeout jobs
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"jobs":[{"id":"a","cmd":"sleep 0.15 && echo step-a"},{"id":"b","cmd":"sleep 5","after":["a"]}]}}}"#,
+            // 4) explicit timeout_ms: 0 under Antigravity guard still times out immediately without default-guard hint
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1","timeout_ms":0}}}"#,
+        ] {
+            writer_half.write_all(msg.as_bytes()).await.unwrap();
+            writer_half.write_all(b"\n").await.unwrap();
+        }
+        writer_half.flush().await.unwrap();
+
+        let mut replies: std::collections::HashMap<i64, serde_json::Value> =
+            std::collections::HashMap::new();
+        let batch_t0 = Instant::now();
+        while replies.len() < 5 {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if let Some(id) = v.get("id").and_then(|x| x.as_i64()) {
+                replies.insert(id, v);
+            }
+        }
+        let total_elapsed = batch_t0.elapsed();
+        drop(lines);
+        drop(writer_half);
+        let _ = server.await;
+        writer.shutdown();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("jsonl.lock"));
+
+        let r2 = &replies[&2]["result"];
+        let t2 = r2["content"][0]["text"].as_str().unwrap_or("");
+        assert_eq!(r2["isError"].as_bool(), Some(true), "default guard timeout must set isError: {t2}");
+        assert!(t2.contains("timed out"), "expected timed out footer: {t2}");
+        assert!(
+            t2.contains("hit default 300ms guard; pass a higher timeout_ms or use session"),
+            "expected default guard hint: {t2}"
+        );
+
+        let r3 = &replies[&3]["result"];
+        let t3 = r3["content"][0]["text"].as_str().unwrap_or("");
+        assert_ne!(r3["isError"].as_bool(), Some(true), "explicit timeout_ms must override guard: {t3}");
+        assert!(t3.contains("explicit-ok"), "expected explicit-ok output: {t3}");
+
+        let r4 = &replies[&4]["result"];
+        let t4 = r4["content"][0]["text"].as_str().unwrap_or("");
+        assert!(t4.contains("step-a"), "first DAG step should finish within budget: {t4}");
+        assert!(
+            t4.contains("timed out") && t4.contains("hit default 300ms guard"),
+            "second DAG step should hit remaining shared batch budget: {t4}"
+        );
+        assert!(
+            total_elapsed < std::time::Duration::from_secs(4),
+            "shared batch budget should not wait for full 5s sleep: {total_elapsed:?}"
+        );
+
+        let r5 = &replies[&5]["result"];
+        let t5 = r5["content"][0]["text"].as_str().unwrap_or("");
+        assert_eq!(r5["isError"].as_bool(), Some(true), "explicit timeout_ms=0 must set isError: {t5}");
+        assert!(t5.contains("timed out"), "explicit timeout_ms=0 must time out: {t5}");
+        assert!(
+            !t5.contains("hit default"),
+            "explicit timeout_ms=0 must not emit default guard hint: {t5}"
+        );
+
+        // Verify huge env value does not panic in run_batch Instant arithmetic, and Disabled disables Antigravity guard.
+        for mode in [
+            DefaultTimeoutEnv::Disabled,
+            parse_default_timeout_env(Some(&u64::MAX.to_string())),
+        ] {
+            let p2 = std::env::temp_dir().join(format!(
+                "wyldsh_default_timeout_mode_{:?}_{}.jsonl",
+                mode,
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&p2);
+            let mcp2 = WyldshMcp::with_metrics_path(None, p2.clone()).with_default_timeout_env(mode);
+            let w2 = mcp2.metrics_writer();
+            let (s_io, c_io) = tokio::io::duplex(64 * 1024);
+            let srv2 = tokio::spawn(async move {
+                let svc = mcp2.serve(s_io).await.unwrap();
+                let _ = svc.waiting().await;
+            });
+            let (rh, mut wh) = tokio::io::split(c_io);
+            let mut ls = BufReader::new(rh).lines();
+            for m in [
+                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"antigravity","version":"1"}}}"#,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo ok-batch"]}}}"#,
+            ] {
+                wh.write_all(m.as_bytes()).await.unwrap();
+                wh.write_all(b"\n").await.unwrap();
+            }
+            wh.flush().await.unwrap();
+            let mut got2 = None;
+            while got2.is_none() {
+                let ln = tokio::time::timeout(std::time::Duration::from_secs(5), ls.next_line())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_str(&ln).unwrap();
+                if v.get("id").and_then(|x| x.as_i64()) == Some(2) {
+                    got2 = Some(v);
+                }
+            }
+            drop(ls);
+            drop(wh);
+            let _ = srv2.await;
+            w2.shutdown();
+            let _ = std::fs::remove_file(&p2);
+            let _ = std::fs::remove_file(p2.with_extension("jsonl.lock"));
+            let txt = got2.unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert!(txt.contains("ok-batch"), "mode {mode:?} batch failed: {txt}");
+        }
     }
 }

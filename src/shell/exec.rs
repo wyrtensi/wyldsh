@@ -6291,7 +6291,7 @@ async fn try_direct_builtin(
 /// Upper bound for caller-supplied timeouts: one year, safely below Windows
 /// `Instant` overflow, Tokio's ~2.17-year timer-wheel cap, and the deno path's
 /// `ms + 200` arithmetic.
-const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
+pub(crate) const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
 pub(super) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
@@ -6548,6 +6548,31 @@ async fn run_command_with_root_env_and_files_cancel_core(
     }
     if !ast_info.externals.is_empty() {
         stats.used_external.store(true, Ordering::Relaxed);
+    }
+
+    if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+        return Ok(quick_error_output(start, "command cancelled", 124));
+    }
+    if timeout_ms == Some(0) {
+        let elapsed = start.elapsed();
+        return Ok(RunOutput {
+            stdout: String::new(),
+            raw_stdout_bytes: None,
+            stderr: String::new(),
+            exit_code: 124,
+            elapsed_ms: elapsed.as_millis(),
+            elapsed_us: elapsed.as_micros(),
+            used_builtin: true,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: true,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        });
     }
 
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);

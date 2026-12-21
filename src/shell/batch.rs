@@ -247,6 +247,51 @@ pub async fn run_batch_with_opts(
     run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None).await
 }
 
+fn timed_out_batch_job_output() -> RunOutput {
+    RunOutput {
+        stdout: String::new(),
+        raw_stdout_bytes: None,
+        stderr: String::new(),
+        exit_code: 124,
+        elapsed_ms: 0,
+        elapsed_us: 0,
+        used_builtin: true,
+        used_external: false,
+        reaped_helpers: 0,
+        timed_out: true,
+        web_tag: None,
+        hint: None,
+        source_ref: None,
+        web_raw_bytes: 0,
+        web_hits: 0,
+        web_cached_hits: 0,
+    }
+}
+
+enum BatchJobTimeout {
+    Ready(Option<u64>),
+    Expired,
+}
+
+/// Resolves a batch job's timeout against an optional shared default batch deadline.
+/// Returns `BatchJobTimeout::Expired` if the shared deadline has already elapsed for a job
+/// with `job_timeout == None`.
+fn resolve_batch_job_timeout(
+    job_timeout: Option<u64>,
+    default_deadline: Option<Instant>,
+) -> BatchJobTimeout {
+    if job_timeout.is_some() {
+        return BatchJobTimeout::Ready(job_timeout);
+    }
+    let Some(dl) = default_deadline else {
+        return BatchJobTimeout::Ready(None);
+    };
+    match dl.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => BatchJobTimeout::Ready(Some((rem.as_millis() as u64).max(1))),
+        _ => BatchJobTimeout::Expired,
+    }
+}
+
 /// Runs N commands in parallel or topological DAG order with cooperative cancellation.
 pub async fn run_batch_with_opts_cancel(
     jobs: Vec<BatchJob>,
@@ -254,6 +299,20 @@ pub async fn run_batch_with_opts_cancel(
     root: Option<&Path>,
     fail_fast: bool,
     cancel: Option<CancelHandle>,
+) -> BatchOutput {
+    run_batch_with_opts_cancel_and_deadline(jobs, max_concurrency, root, fail_fast, cancel, None)
+        .await
+}
+
+/// Runs N commands in parallel or topological DAG order with cooperative cancellation and an
+/// optional shared default deadline applied to jobs whose `timeout_ms` is `None`.
+pub async fn run_batch_with_opts_cancel_and_deadline(
+    jobs: Vec<BatchJob>,
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+    default_deadline: Option<Instant>,
 ) -> BatchOutput {
     let start = Instant::now();
     let default_conc = std::thread::available_parallelism()
@@ -282,10 +341,15 @@ pub async fn run_batch_with_opts_cancel(
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
+                let job_timeout = match resolve_batch_job_timeout(job.timeout_ms, default_deadline)
+                {
+                    BatchJobTimeout::Ready(t) => t,
+                    BatchJobTimeout::Expired => return Ok(timed_out_batch_job_output()),
+                };
                 run_command_with_root_cancel(
                     &job.cmd,
                     job.cwd.as_deref(),
-                    job.timeout_ms,
+                    job_timeout,
                     root,
                     cancel,
                 )
@@ -438,21 +502,26 @@ pub async fn run_batch_with_opts_cancel(
                         } else if ff_tripped() {
                             Err(FAIL_FAST_SKIP.to_string())
                         } else {
-                            run_command_with_root_env_and_files_cancel(
-                                &job.cmd,
-                                job.cwd.as_deref(),
-                                job.timeout_ms,
-                                root,
-                                if dep_env.is_empty() {
-                                    None
-                                } else {
-                                    Some(&dep_env)
-                                },
-                                dep_allowed_files,
-                                cancel.clone(),
-                            )
-                            .await
-                            .map_err(|e| e.to_string())
+                            match resolve_batch_job_timeout(job.timeout_ms, default_deadline) {
+                                BatchJobTimeout::Expired => Ok(timed_out_batch_job_output()),
+                                BatchJobTimeout::Ready(job_timeout) => {
+                                    run_command_with_root_env_and_files_cancel(
+                                        &job.cmd,
+                                        job.cwd.as_deref(),
+                                        job_timeout,
+                                        root,
+                                        if dep_env.is_empty() {
+                                            None
+                                        } else {
+                                            Some(&dep_env)
+                                        },
+                                        dep_allowed_files,
+                                        cancel.clone(),
+                                    )
+                                    .await
+                                    .map_err(|e| e.to_string())
+                                }
+                            }
                         }
                     }
                 }
@@ -714,5 +783,69 @@ mod tests {
             "after edge ignored: {needs_bad}"
         );
         assert!(out.results[4].is_err(), "{:?}", out.results[4]);
+    }
+
+    #[tokio::test]
+    async fn expired_default_deadline_short_circuits_compound_after_any_and_ps_jobs_without_side_effects() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh-expired-deadline-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let m_compound = dir.join("compound.marker");
+        let m_dag = dir.join("dag.marker");
+        let m_ps = dir.join("ps.marker");
+
+        let expired = Some(Instant::now() - std::time::Duration::from_millis(10));
+        let jobs = vec![
+            BatchJob {
+                id: Some("a".into()),
+                cmd: format!("echo LEAK > \"{}\" && echo ok", m_compound.display()),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: Some("b".into()),
+                cmd: format!("echo \"$OUT_a\" > \"{}\"", m_dag.display()),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec!["a".into()],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: Some("c".into()),
+                cmd: format!("ps: Set-Content -Path '{}' -Value 'LEAK'", m_ps.display()),
+                cwd: Some(cwd),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+
+        let t0 = Instant::now();
+        let out = run_batch_with_opts_cancel_and_deadline(jobs, Some(2), None, false, None, expired)
+            .await;
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(500),
+            "expired deadline must short-circuit without spawning PowerShell or deno_task_shell: {:?}",
+            t0.elapsed()
+        );
+        for idx in 0..3 {
+            let r = ok_stdout(&out, idx);
+            assert_eq!(r.exit_code, 124, "job {idx} should time out: {r:?}");
+            assert!(r.timed_out, "job {idx} must set timed_out: {r:?}");
+        }
+        assert!(!m_compound.exists(), "compound job must not execute post-deadline");
+        assert!(!m_dag.exists(), "after_any DAG job must not execute post-deadline");
+        assert!(!m_ps.exists(), "PowerShell job must not execute post-deadline");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -199,6 +199,7 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `WYLDSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; disables warm PowerShell; not an OS sandbox) | `C:\my\repo` |
 | `WYLDSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
 | `WYLDSH_MAX_OUTPUT_BYTES` | Override caps (`8800` Antigravity / `16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
+| `WYLDSH_DEFAULT_TIMEOUT_MS` | Default MCP timeout guard in ms when `timeout_ms` is omitted (`175000` on Antigravity to beat its 3m MCP deadline; `None` on other hosts; `0` disables) | `150000` |
 | `WYLDSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `WYLDSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |
 | `WYLDSH_QUIET` | Suppress interactive CLI `wyldsh run` timing footnote on stderr (`1`/`true`/`yes`; pipes/redirects are always clean) | `1` |
