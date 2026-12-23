@@ -368,7 +368,6 @@ impl<'a> DocProfile<'a> {
         let mut chatter_or_pass = 0usize;
         let mut hard_err_cnt = 0usize;
         let mut warn_cnt = 0usize;
-        let mut structured_err_cnt = 0usize;
         let mut heading_cnt = 0usize;
         let mut h2_plus_cnt = 0usize;
         let mut code_sym_cnt = 0usize;
@@ -402,7 +401,8 @@ impl<'a> DocProfile<'a> {
                 has_shebang = true;
             }
 
-            let skip_log_signals = kind_hint != Some("log") && is_source_comment_line(tr);
+            let skip_log_signals =
+                !matches!(kind_hint, Some("log" | "failed")) && is_source_comment_line(tr);
             if skip_log_signals {
                 line_signals.push(SIG_UNCOMPUTED);
             } else {
@@ -414,9 +414,6 @@ impl<'a> DocProfile<'a> {
                     match sig.level {
                         output::SignalLevel::Error => {
                             hard_err_cnt += 1;
-                            if sig.is_structured_error {
-                                structured_err_cnt += 1;
-                            }
                         }
                         output::SignalLevel::Warning => warn_cnt += 1,
                         output::SignalLevel::None => {}
@@ -479,6 +476,10 @@ impl<'a> DocProfile<'a> {
                         && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1))
                 {
                     DocKind::BuildLog
+                } else if kind_hint == Some("failed") && crit_cnt >= 1 {
+                    // Not a known build tool and no progress lines: a line that mentions an error
+                    // does not make other text a log. `Flat` shows start, end and the error lines.
+                    DocKind::Flat
                 } else {
                     let sample_non_empty = non_empty_cnt.min(200);
                     let max_csv = csv_cols.values().copied().max().unwrap_or(0);
@@ -504,8 +505,6 @@ impl<'a> DocProfile<'a> {
                         }
                     } else if heading_cnt >= 2 {
                         DocKind::Markdown
-                    } else if kind_hint.is_none() && structured_err_cnt >= 2 {
-                        DocKind::BuildLog
                     } else {
                         DocKind::Flat
                     }
@@ -581,6 +580,14 @@ struct MdDelimiters {
 fn precompute_md_delimiters(line: &str) -> MdDelimiters {
     let bytes = line.as_bytes();
     let n = bytes.len();
+    // Guard against huge minified single-line markdown inputs causing O(depth * 16 * len) allocations.
+    const MAX_MD_DELIM_LINE_BYTES: usize = 2 * 1024 * 1024;
+    if n > MAX_MD_DELIM_LINE_BYTES {
+        return MdDelimiters {
+            match_bracket: Vec::new(),
+            match_paren: Vec::new(),
+        };
+    }
     let mut match_bracket = vec![usize::MAX; n];
     let mut match_paren = vec![usize::MAX; n];
     let mut bracket_stack: Vec<usize> = Vec::new();
@@ -632,6 +639,9 @@ fn scan_md_links_line(
 ) -> String {
     let bytes = line.as_bytes();
     let delim = precompute_md_delimiters(line);
+    if delim.match_bracket.is_empty() && !line.is_empty() {
+        return line.to_string();
+    }
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut in_tick = 0usize;
@@ -1351,21 +1361,21 @@ fn settle_fence_bounds(
 
     if ft.closing_fence().is_none() {
         while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
+            // Do not step `hi` backward into a closed fence (scan lines directly, no join alloc).
             hi -= 1;
-            let sub: String = lines[lo..=hi].join("\n");
-            if !fence_is_closed(&sub) {
-                let mut f2 = FenceTracker::default();
-                let mut inner_open = None;
-                for (k, &l) in lines[lo..=hi].iter().enumerate() {
-                    let w = f2.closing_fence().is_some();
-                    f2.feed_line(l);
-                    let cur = f2.closing_fence().is_some();
-                    if !w && cur {
-                        inner_open = Some(lo + k);
-                    } else if w && !cur {
-                        inner_open = None;
-                    }
+            let mut f2 = FenceTracker::default();
+            let mut inner_open = None;
+            for (k, &l) in lines[lo..=hi].iter().enumerate() {
+                let w = f2.closing_fence().is_some();
+                f2.feed_line(l);
+                let cur = f2.closing_fence().is_some();
+                if !w && cur {
+                    inner_open = Some(lo + k);
+                } else if w && !cur {
+                    inner_open = None;
                 }
+            }
+            if f2.closing_fence().is_some() {
                 match inner_open {
                     Some(op) if op > lo => hi = op - 1,
                     _ => return None,
@@ -1516,7 +1526,13 @@ fn centered_snippet(
 #[derive(Debug, Clone)]
 pub enum JumpHint {
     Web { url: String, compact_only: bool },
-    SpillFile { path: String, is_batch: bool },
+    SpillFile {
+        path: String,
+        is_batch: bool,
+        handle: Option<u64>,
+        bytes: usize,
+        lines: usize,
+    },
     None,
 }
 
@@ -1531,6 +1547,7 @@ fn format_jump_line(
     match hint {
         JumpHint::None => String::new(),
         JumpHint::Web { url, compact_only } => {
+            let url = crate::web::hide_logins(url);
             if *compact_only || budget_bytes < 1_500 {
                 if is_json {
                     "[re-run with --query \"...\" | --find \"...\"]".to_string()
@@ -1547,13 +1564,21 @@ fn format_jump_line(
                 format!("[jump: `fetch \"{url}\" --lines {s}-{e}` | `--query \"...\"`]")
             }
         }
-        JumpHint::SpillFile { path, is_batch } => {
+        JumpHint::SpillFile {
+            path,
+            is_batch,
+            handle,
+            bytes,
+            lines,
+        } => {
             if *is_batch {
                 if budget_bytes < 1_500 {
                     format!("[see batch spill L{s}-{e}]")
                 } else {
                     format!("[see full batch file below (L{s}-{e})]")
                 }
+            } else if let Some(id) = handle {
+                crate::ledger::format_spill_footer(*id, *bytes, *lines, s, path)
             } else if is_json {
                 format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
             } else {
@@ -2973,7 +2998,15 @@ fn digest_flat_thread_with_profile(
     };
     let avail = budget_bytes.saturating_sub(jump.len() + 48);
     let (lead_budget, tail_budget) = if !error_blocks.is_empty() {
-        ((avail * 24) / 100, (avail * 24) / 100)
+        // Start and end share what the error lines do not need, at least 24 % each.
+        let need: usize = error_blocks
+            .iter()
+            .flat_map(|b| &all_lines[b.start_idx..=b.end_idx.min(all_lines.len() - 1)])
+            .map(|l| l.len().min(400) + 8)
+            .sum::<usize>()
+            + 160;
+        let ends = avail.saturating_sub(need).max(avail * 48 / 100);
+        (ends / 2, ends / 2)
     } else {
         ((avail * 36) / 100, (avail * 32) / 100)
     };
@@ -3267,7 +3300,7 @@ pub fn smart_digest(
         line_offset,
         jump_hint,
         BuildLogPolicy {
-            exit_failed: kind_hint == Some("log"),
+            exit_failed: matches!(kind_hint, Some("log" | "failed")),
             preserve_warnings: false,
             force_fold_warnings: false,
         },
@@ -3313,7 +3346,7 @@ pub fn smart_digest_with_structure(
         line_offset,
         jump_hint,
         BuildLogPolicy {
-            exit_failed: kind_hint == Some("log"),
+            exit_failed: matches!(kind_hint, Some("log" | "failed")),
             preserve_warnings: false,
             force_fold_warnings: false,
         },
@@ -3546,6 +3579,43 @@ fn smart_digest_with_policy_and_structure(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Notes, printed source or a status page that mention an error are not a build log: a failed
+    /// command that printed 23 KB of them once got 463 bytes back although 8,800 were allowed.
+    #[test]
+    fn text_that_mentions_an_error_is_not_cut_down_like_a_build_log() {
+        let notes = |marks: &[usize]| -> String {
+            (1..=300)
+                .map(|i| {
+                    if marks.contains(&i) {
+                        format!("n{i:03} next: check worker.log for error lines and Traceback, then stop\n")
+                    } else {
+                        format!("n{i:03} plain words about the plan, the budget and the people who read it\n")
+                    }
+                })
+                .collect()
+        };
+        for marks in [&[23usize][..], &[299], &[23, 90, 200, 280]] {
+            let text = notes(marks);
+            for hint in [None, Some("failed")] {
+                let d = smart_digest(&text, 8_800, hint, 0, &JumpHint::None);
+                assert!(!d.contains("[build/test log:"), "{marks:?} {hint:?}: {d}");
+                assert!(d.len() > 6_000 && d.len() <= 8_800, "{marks:?} {hint:?}: {} bytes", d.len());
+                assert!(d.contains("n001 ") && d.contains("n300 "), "{marks:?} {hint:?}: {d}");
+                for m in marks {
+                    assert!(d.contains(&format!("n{m:03} next")), "{marks:?} {hint:?} {m}: {d}");
+                }
+            }
+        }
+        // A real build log stays short and leads with its error, also from an unknown wrapper.
+        let mut log: String = (0..300).map(|i| format!("   Compiling crate_{i} v1.0.{i}\n")).collect();
+        log.push_str("error[E0308]: mismatched types\n  --> src/main.rs:4:5\n");
+        log.extend((0..200).map(|i| format!("   Compiling other_{i} v1.0.{i}\n")));
+        for hint in [None, Some("failed"), Some("log")] {
+            let d = smart_digest(&log, 8_800, hint, 0, &JumpHint::None);
+            assert!(d.contains("E0308") && d.len() < 1_500, "{hint:?}: {} {d}", d.len());
+        }
+    }
 
     #[test]
     fn cached_structure_matches_fresh_analyze_for_query_find_and_digest() {
