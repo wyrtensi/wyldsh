@@ -41,7 +41,7 @@ Strictly **3 tools** (flat validator-safe schemas: zero `anyOf`/`oneOf`/`$defs`/
 | `src/atomic_fs.rs` | Shared fenced atomic file writer (`SafeAtomicFile` / `write_atomic_safe`) with transient Windows lock retry |
 | `src/agents.rs` | Canonical `AgentSpec` registry for all 22 supported coding agents (`local-agent-mode-*` Claude Desktop matching) + Toolhelp32/`GetProcessTimes` parent-process attribution (no `ntdll`) |
 | `src/install.rs` | `AgentSpec`-driven 22-agent installer/uninstaller (`--only`, `--no-mcp`, `--print-config`, broken-config diagnostics, Antigravity `disabledTools` detection, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH/Strata YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
-| `src/metrics.rs`, `src/ui.rs`, `src/ui.html` | Privacy-safe `metrics.jsonl` (`WYLDSH_NO_METRICS=1`, symlink/size guards, known-verb allowlist, `stats --top [N]`), loopback `127.0.0.1` server + `BCryptGenRandom` CSRF/framing guards, v2.0 behavioral dashboard |
+| `src/metrics.rs`, `src/ui.rs`, `src/ui.html` | Privacy-safe `metrics.jsonl` (`WYLDSH_NO_METRICS=1`, symlink/size guards, known-verb allowlist, `stats --top [N]`), loopback `127.0.0.1` server + `BCryptGenRandom` CSRF/framing guards, redesigned behavioral dashboard |
 
 ---
 
