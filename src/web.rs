@@ -66,6 +66,7 @@ struct MemCacheEntry {
     final_url: String,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    strict_policy: bool,
     strict_verified: bool,
     cache_path: PathBuf,
     body: Arc<String>,
@@ -812,7 +813,11 @@ struct CacheMeta {
     x_markdown_tokens: Option<String>,
     #[serde(default)]
     is_link_hub: bool,
-    /// True only when the response was fetched after passing `SsrfPolicy::Strict` DNS validation.
+    /// True when the response was fetched under `SsrfPolicy::Strict` (never under `LoopbackOnly`).
+    #[serde(default)]
+    strict_policy: bool,
+    /// True only when the response was fetched after passing `SsrfPolicy::Strict` DNS validation
+    /// without custom proxy/CIDR routes.
     #[serde(default)]
     strict_verified: bool,
     /// Byte length of the `<key>.display.txt` sidecar (0 = absent).
@@ -884,22 +889,23 @@ fn insert_mem_cache(rt: &WebRuntime, key: String, mut entry: MemCacheEntry) {
 
 #[cfg(test)]
 fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
-    read_cache_status_for_policy(rt, url, raw, false)
+    read_cache_status_for_policy(rt, url, raw, false, false)
 }
 
 fn read_cache_status_for_policy(
     rt: &WebRuntime,
     url: &str,
     raw: bool,
-    require_strict: bool,
+    require_strict_policy: bool,
+    require_strict_verified: bool,
 ) -> CacheLookup {
     let key = cache_key(url, raw);
     let now = now_unix_secs();
     if let Ok(mut mem) = rt.mem_cache.lock() {
         if let Some(hit) = mem.get_mut(&key) {
-            if now.saturating_sub(hit.ts) < CACHE_TTL_SECS
-                && (!require_strict || hit.strict_verified)
-            {
+            let policy_ok = !require_strict_policy || hit.strict_policy || hit.strict_verified;
+            let verified_ok = !require_strict_verified || hit.strict_verified;
+            if now.saturating_sub(hit.ts) < CACHE_TTL_SECS && policy_ok && verified_ok {
                 hit.last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
                 return CacheLookup::Fresh(CachedRecord {
                     body: Arc::clone(&hit.body),
@@ -937,7 +943,10 @@ fn read_cache_status_for_policy(
     if meta.url != url || meta.cleaned_bytes != body_raw.len() {
         return CacheLookup::Miss;
     }
-    if require_strict && !meta.strict_verified {
+    if require_strict_policy && !(meta.strict_policy || meta.strict_verified) {
+        return CacheLookup::Miss;
+    }
+    if require_strict_verified && !meta.strict_verified {
         return CacheLookup::Miss;
     }
 
@@ -1008,6 +1017,7 @@ fn read_cache_status_for_policy(
                 final_url,
                 x_markdown_tokens: meta.x_markdown_tokens,
                 is_link_hub: meta.is_link_hub,
+                strict_policy: meta.strict_policy || meta.strict_verified,
                 strict_verified: meta.strict_verified,
                 cache_path: body_path,
                 body,
@@ -1139,6 +1149,7 @@ fn write_cache(
         x_markdown_tokens,
         is_link_hub,
         false,
+        false,
         body,
     )
 }
@@ -1155,6 +1166,7 @@ fn write_cache_with_policy(
     etag: Option<String>,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    strict_policy: bool,
     strict_verified: bool,
     body: Arc<String>,
 ) -> PathBuf {
@@ -1182,6 +1194,7 @@ fn write_cache_with_policy(
             final_url: final_url.to_string(),
             x_markdown_tokens: x_markdown_tokens.clone(),
             is_link_hub,
+            strict_policy: strict_policy || strict_verified,
             strict_verified,
             cache_path: body_path.clone(),
             body: Arc::clone(&body),
@@ -1206,6 +1219,7 @@ fn write_cache_with_policy(
         etag,
         x_markdown_tokens,
         is_link_hub,
+        strict_policy: strict_policy || strict_verified,
         strict_verified,
         display_bytes: display_body.as_ref().map_or(0, |d| d.len()),
         display_hash: if display_body.is_some() {
@@ -1248,6 +1262,7 @@ fn refresh_cache_meta_only(
     etag: Option<String>,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    strict_policy: bool,
     strict_verified: bool,
     body: Arc<String>,
     display_body: Option<Arc<String>>,
@@ -1269,6 +1284,7 @@ fn refresh_cache_meta_only(
             final_url: final_url.to_string(),
             x_markdown_tokens: x_markdown_tokens.clone(),
             is_link_hub,
+            strict_policy: strict_policy || strict_verified,
             strict_verified,
             cache_path: body_path.clone(),
             body: Arc::clone(&body),
@@ -1289,6 +1305,7 @@ fn refresh_cache_meta_only(
             etag,
             x_markdown_tokens,
             is_link_hub,
+            strict_policy: strict_policy || strict_verified,
             strict_verified,
             display_bytes: display_body.as_ref().map_or(0, |d| d.len()),
             display_hash: if display_body.is_some() {
@@ -1865,6 +1882,11 @@ pub(crate) async fn validate_and_route_url(
     let host_str = parsed.host_str().unwrap_or_default();
     let port = parsed.port_or_known_default().unwrap_or(443);
     if let Some(route) = route_opt {
+        if let HopRoute::Proxy(ref proxy) = route {
+            if proxy_cfg.set_by_command.contains(proxy) {
+                check_command_proxy(proxy, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
+            }
+        }
         let pinned = match &route {
             HopRoute::Proxy(_) => Vec::new(),
             HopRoute::Direct => {
@@ -2372,12 +2394,17 @@ async fn fetch_url_internal(
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
     if !opts.fresh && opts.out_file.is_none() {
-        let mut cached =
-            read_cache_status_for_policy(rt, &opts.url, opts.raw, is_strict_cache_entry);
+        let mut cached = read_cache_status_for_policy(
+            rt,
+            &opts.url,
+            opts.raw,
+            !allow_local_initial,
+            is_strict_cache_entry,
+        );
         // `fetch` may read addresses that a search result may not, and both share this cache.
-        // When `is_strict_cache_entry` is true, `read_cache_status_for_policy` already enforced
-        // `strict_verified == true` (so warm hits do not require live DNS). When custom routes
-        // relaxed `require_strict`, re-validate `final_url` under `initial_policy` here.
+        // `read_cache_status_for_policy` already rejects LoopbackOnly entries for Strict callers
+        // (`!allow_local_initial`); when custom routes relaxed `require_strict_verified`,
+        // re-validate `final_url` under `initial_policy` here.
         if !allow_local_initial && !is_strict_cache_entry {
             if let CacheLookup::Fresh(rec) | CacheLookup::Expired(rec) = &cached {
                 let check = validate_hop_and_route(&rec.final_url, initial_policy, &proxy_cfg);
@@ -2570,6 +2597,7 @@ async fn fetch_url_internal(
                 final_etag,
                 tokens.clone(),
                 rec.is_link_hub,
+                initial_policy == SsrfPolicy::Strict,
                 is_strict_cache_entry,
                 Arc::clone(&rec.body),
                 rec.display_body.clone(),
@@ -2890,6 +2918,7 @@ async fn fetch_url_internal(
                     resp_etag.clone(),
                     resp_md_tokens.clone(),
                     hub,
+                    initial_policy == SsrfPolicy::Strict,
                     is_strict_cache_entry,
                     Arc::clone(&canonical_arc),
                 );
@@ -2979,6 +3008,7 @@ async fn fetch_url_internal(
             resp_etag,
             resp_md_tokens.clone(),
             hub,
+            initial_policy == SsrfPolicy::Strict,
             is_strict_cache_entry,
             Arc::clone(&text_arc),
         );
@@ -6565,6 +6595,7 @@ mod tests {
                     final_url: format!("https://ex/{i}"),
                     x_markdown_tokens: None,
                     is_link_hub: false,
+                    strict_policy: true,
                     strict_verified: true,
                     cache_path: PathBuf::new(),
                     body: Arc::new(format!("body {i}")),
@@ -6667,6 +6698,7 @@ mod tests {
             None,
             None,
             false,
+            true,
             true,
             Arc::new("PUBLIC_DOC".to_string()),
         );
@@ -7136,6 +7168,7 @@ MIT
                 final_url: "http://127.0.0.1:9/".into(),
                 x_markdown_tokens: None,
                 is_link_hub: false,
+                strict_policy: false,
                 strict_verified: false,
                 cache_path: PathBuf::new(),
                 body: Arc::new("SECRET".into()),
@@ -7206,5 +7239,76 @@ MIT
                 && !allowed("fd00::/16", "fd00:ec2::254")
         );
         assert!(allowed("169.254.169.254", "169.254.169.254"));
+    }
+
+    #[tokio::test]
+    async fn validate_and_route_url_blocks_command_proxy_to_private_and_imds() {
+        for proxy_url in ["http://169.254.169.254:80", "http://10.0.0.1:3128"] {
+            let mut env = HashMap::new();
+            env.insert(OsString::from("HTTPS_PROXY"), OsString::from(proxy_url));
+            let res = validate_and_route_url(
+                "https://example.com/",
+                SsrfPolicy::LoopbackOnly,
+                Some(&env),
+            )
+            .await;
+            let Err(err) = res else {
+                panic!("command proxy {proxy_url} must be blocked");
+            };
+            assert!(
+                err.contains("SSRF guard"),
+                "expected SSRF guard error for {proxy_url}, got: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn strict_caller_with_custom_proxy_never_serves_loopback_cached_entry() {
+        let rt = web_runtime().unwrap();
+        let url = format!(
+            "http://proxy-cache-isolation-{}.invalid/doc",
+            std::process::id()
+        );
+        let key = cache_key(&url, false);
+        // Cached under LoopbackOnly (`strict_policy = false`, `strict_verified = false`).
+        let _ = write_cache(
+            rt,
+            &url,
+            "http://127.0.0.1:9/doc",
+            false,
+            200,
+            12,
+            "txt",
+            None,
+            None,
+            false,
+            Arc::new("LOOPBACK_ONLY_BODY".to_string()),
+        );
+        let mut env = HashMap::new();
+        // Configure an invalid/unreachable custom route so `has_custom_route == true` without
+        // actually hitting the network; the point is that cache lookup MUST miss.
+        env.insert(
+            OsString::from("WYLDSH_SSRF_ALLOW_CIDRS"),
+            OsString::from("203.0.113.1/32"),
+        );
+        let opts = FetchOptions {
+            url: url.clone(),
+            timeout_ms: Some(1500),
+            ..Default::default()
+        };
+        let res = fetch_url_internal(opts, false, false, None, Some(&env)).await;
+        assert!(
+            !res.from_cache && !res.stdout.contains("LOOPBACK_ONLY_BODY"),
+            "Strict caller with custom route served LoopbackOnly cache entry: code={} cached={} out={}",
+            res.exit_code,
+            res.from_cache,
+            res.stdout
+        );
+        if let Ok(mut mem) = rt.mem_cache.lock() {
+            mem.remove(&key);
+        }
+        for ext in [".txt", ".meta.json", ".display.txt", ".struct.json"] {
+            let _ = fs::remove_file(rt.cache_dir.join(format!("{key}{ext}")));
+        }
     }
 }

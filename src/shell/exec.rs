@@ -7312,8 +7312,10 @@ async fn run_command_core_inner(
             ) && !super::route_win::should_defer_powershell_to_route_win(
                 script,
                 &resolved_cwd,
-                runner_win::cached_process_env_ref(),
-            ) {
+                extra_env,
+            )
+            .await
+            {
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Ok(quick_error_output(start, "command cancelled", 124));
                 }

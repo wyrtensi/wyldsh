@@ -260,6 +260,43 @@ fn refuse_after(cutoff: Option<Instant>, requested_ms: Option<u64>) -> Option<St
     past.then(|| crate::HOST_NOT_STARTED.to_string())
 }
 
+/// Applies a shared `default_deadline` to a job with `job.timeout_ms == None`.
+/// Returns `Some(RunOutput)` if the shared deadline has already elapsed so the job is short-circuited
+/// without launching.
+fn apply_shared_default_deadline(
+    job: &mut BatchJob,
+    default_deadline: Option<Instant>,
+) -> Option<RunOutput> {
+    let dl = default_deadline?;
+    if job.timeout_ms.is_some() {
+        return None;
+    }
+    let rem = dl.saturating_duration_since(Instant::now());
+    if rem.is_zero() {
+        return Some(RunOutput {
+            stdout: String::new(),
+            raw_stdout_bytes: None,
+            stderr: "command timed out (shared batch deadline reached)\n".to_string(),
+            exit_code: 124,
+            elapsed_ms: 0,
+            elapsed_us: 0,
+            used_builtin: false,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: true,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        });
+    }
+    let rem_ms = (rem.as_millis().min(u128::from(u64::MAX)) as u64).max(1);
+    job.timeout_ms = Some(rem_ms);
+    None
+}
+
 /// Runs one job, which outlives the batch when the host's deadline comes first.
 async fn run_one(
     job: BatchJob,
@@ -305,6 +342,22 @@ pub async fn run_batch_with_opts_cancel(
     cancel: Option<CancelHandle>,
     host: Option<HostDeadline>,
 ) -> BatchOutput {
+    run_batch_with_opts_cancel_and_deadline(jobs, max_concurrency, root, fail_fast, cancel, host, None)
+        .await
+}
+
+/// Runs N commands in parallel or topological DAG order with cooperative cancellation, optional
+/// host handover deadline, and optional shared `default_deadline` governing all jobs whose
+/// `timeout_ms` is `None`.
+pub async fn run_batch_with_opts_cancel_and_deadline(
+    jobs: Vec<BatchJob>,
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+    host: Option<HostDeadline>,
+    default_deadline: Option<Instant>,
+) -> BatchOutput {
     let start = Instant::now();
     let cutoff = host.as_ref().map(|h| h.at);
     let host = host.as_ref();
@@ -320,7 +373,7 @@ pub async fn run_batch_with_opts_cancel(
 
     if !has_dag && !fail_fast {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
-        let futs = jobs.into_iter().map(|job| {
+        let futs = jobs.into_iter().map(|mut job| {
             let sem = sem.clone();
             let cancel = cancel.clone();
             async move {
@@ -336,6 +389,9 @@ pub async fn run_batch_with_opts_cancel(
                 }
                 if let Some(reason) = refuse_after(cutoff, job.timeout_ms) {
                     return Err(reason);
+                }
+                if let Some(timed_out_res) = apply_shared_default_deadline(&mut job, default_deadline) {
+                    return Ok(timed_out_res);
                 }
                 run_one(job, root, HashMap::new(), Vec::new(), None, cancel, host)
                     .await
@@ -396,7 +452,7 @@ pub async fn run_batch_with_opts_cancel(
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
         Arc::new(parking_lot::Mutex::new(vec![None; n]));
 
-    let futs = jobs.into_iter().map(|job| {
+    let futs = jobs.into_iter().map(|mut job| {
         let sem = sem.clone();
         let notify = notify.clone();
         let fail_fast_tripped = fail_fast_tripped.clone();
@@ -490,6 +546,10 @@ pub async fn run_batch_with_opts_cancel(
                             Err(FAIL_FAST_SKIP.to_string())
                         } else if let Some(reason) = refuse_after(cutoff, job.timeout_ms) {
                             Err(reason)
+                        } else if let Some(timed_out_res) =
+                            apply_shared_default_deadline(&mut job, default_deadline)
+                        {
+                            Ok(timed_out_res)
                         } else {
                             run_one(
                                 job,

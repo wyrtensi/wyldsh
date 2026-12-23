@@ -220,7 +220,7 @@ pub(crate) fn jq_has_wyldsh_only_flag(args: &[String]) -> bool {
             skip = 2;
             continue;
         }
-        if arg == "--indent" {
+        if matches!(arg.as_str(), "--indent" | "-f" | "--from-file" | "-L") {
             skip = 1;
             continue;
         }

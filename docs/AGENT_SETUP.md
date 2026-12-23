@@ -211,7 +211,7 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | --- | --- | --- |
 | `WYLDSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; disables warm PowerShell; not an OS sandbox) | `C:\my\repo` |
 | `WYLDSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
-| `WYLDSH_MAX_OUTPUT_BYTES` | Override caps (`8800` Antigravity / `16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
+| `WYLDSH_MAX_OUTPUT_BYTES` | Override caps (`7500` Antigravity `run` / `7200` Antigravity `run_batch` / `8800` conservative / `16384` large-host, `32768` exact reads; `0` disables) | `12000` |
 | `WYLDSH_ANTIGRAVITY_CALL_LIMIT_MS` | Antigravity host call limit in ms for graceful `run`/`run_batch` session handover (default `180000`, handing over 5 s early at `175 s`; `0` disables) | `180000` |
 | `WYLDSH_DEFAULT_TIMEOUT_MS` | Backward-compatible hard default MCP timeout guard in ms when `timeout_ms` is omitted (`0` also disables Antigravity default handover; explicit value overrides with a hard timeout) | `150000` |
 | `WYLDSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
@@ -222,7 +222,7 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `WYLDSH_LOCALES_DIR` | Override custom `wyldsh ui` JSON locale pack directory (default `%LOCALAPPDATA%\wyldsh\locales`) | `C:\path\to\locales` |
 | `WYLDSH_NO_DOUBLE_CLICK_UI` | Disable 0-arg Explorer double-click `wyldsh ui` launch (`1`/`true`/`yes`/`on`) | `1` |
 | `WYLDSH_DISABLE_HOOK` | Bypass `wyldsh hook` / guard enforcement (any value except `0`/`false`/`no`/`off`; or use `# allow-shell`) | `1` |
-| `WYLDSH_SSRF_ALLOW_CIDRS` | Comma-separated IPv4/IPv6 CIDRs explicitly permitted on direct `fetch`/`http`/`tls` (never bypasses `Strict` cross-origin redirects or `websearch --fetch`) | `10.20.0.0/16` |
+| `WYLDSH_SSRF_ALLOW_CIDRS` | Comma-separated IPv4/IPv6 CIDRs explicitly permitted on `fetch`/`http`/`tls` (wildcards `< /8` IPv4 / `< /16` IPv6 rejected; cloud metadata IPs stay blocked unless listed individually as `/32` or `/128`) | `10.20.0.0/16` |
 | `WYLDSH_PS_EXE` | Override the PowerShell executable used by the warm PowerShell worker pool | `C:\Program Files\PowerShell\7\pwsh.exe` |
 | `WYLDSH_REDACT_SECRETS` | Enable pre-spill/pre-cache secret redaction (`1`/`true`/`yes`) for tokens, JWTs, API keys, and URI credentials | `1` |
 | `WYLDSH_SAFE_RM` | Enable soft-delete trash mode for built-in `rm` (`1`/`true`/`yes`; bypass with `rm --permanent`) | `1` |

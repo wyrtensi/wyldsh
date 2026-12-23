@@ -1488,17 +1488,47 @@ fn is_clixml_start_line(trimmed: &str) -> bool {
         || (trimmed.starts_with("<Objs ") && trimmed.contains("schemas.microsoft.com/powershell"))
 }
 
+fn is_ps_table_header_token(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.starts_with('-')
+        && tok.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '_' | '-' | '.' | '(' | ')' | '%' | '/' | '#')
+        })
+        && tok.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+fn token_spans(line: &str) -> Vec<(usize, usize, &str)> {
+    let mut spans = Vec::new();
+    let mut start: Option<(usize, usize)> = None;
+    let mut col = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        if ch == ' ' || ch == '\t' {
+            if let Some((b_start, c_start)) = start.take() {
+                spans.push((c_start, col - c_start, &line[b_start..byte_idx]));
+            }
+        } else if start.is_none() {
+            start = Some((byte_idx, col));
+        }
+        col += 1;
+    }
+    if let Some((b_start, c_start)) = start {
+        spans.push((c_start, col - c_start, &line[b_start..]));
+    }
+    spans
+}
+
 fn is_ps_table_separator(prev_line: &str, sep_line: &str, next_line: Option<&str>) -> bool {
     let sep_tr = sep_line.trim();
     if sep_tr.len() < 2 || !sep_tr.bytes().all(|b| b == b'-' || b == b' ' || b == b'\t') {
         return false;
     }
-    let dash_tokens: Vec<&str> = sep_tr.split_whitespace().collect();
-    if dash_tokens.is_empty()
-        || !dash_tokens
+    let dash_spans = token_spans(sep_line);
+    if dash_spans.is_empty()
+        || !dash_spans
             .iter()
-            .all(|t| !t.is_empty() && t.bytes().all(|b| b == b'-'))
-        || !dash_tokens.iter().any(|t| t.len() >= 2)
+            .all(|(_, _, t)| !t.is_empty() && t.bytes().all(|b| b == b'-'))
+        || !dash_spans.iter().any(|(_, len, _)| *len >= 2)
     {
         return false;
     }
@@ -1507,20 +1537,43 @@ fn is_ps_table_separator(prev_line: &str, sep_line: &str, next_line: Option<&str
         || prev_tr.starts_with('|')
         || prev_tr.starts_with('+')
         || prev_tr.starts_with("---")
+        || prev_tr.starts_with("--")
+        || prev_tr.starts_with("- ")
+        || prev_tr.starts_with("@@")
+        || prev_tr.starts_with('#')
+        || prev_tr.starts_with("* ")
+        || prev_tr.starts_with("> ")
         || prev_tr.bytes().all(|b| b == b'-' || b == b'=' || b == b' ')
     {
         return false;
     }
-    if dash_tokens.len() >= 2 {
-        return true;
+    let Some(next_tr) = next_line.map(str::trim).filter(|n| !n.is_empty()) else {
+        return false;
+    };
+    let prev_spans = token_spans(prev_line);
+    if dash_spans.len() >= 2 {
+        // Real PowerShell Format-Table puts one dash run directly beneath each column header
+        // with matching column start and length (avoiding false positives on arbitrary `-- --`).
+        if prev_spans.len() != dash_spans.len() {
+            return false;
+        }
+        return prev_spans
+            .iter()
+            .zip(dash_spans.iter())
+            .all(|(&(p_col, p_len, p_tok), &(d_col, d_len, _))| {
+                is_ps_table_header_token(p_tok) && p_col == d_col && p_len == d_len
+            });
     }
-    // Single-column Format-Table (e.g. `Name\n----\nfoo`): exact underline match + non-empty row.
-    !prev_tr.contains(char::is_whitespace)
-        && prev_tr.chars().count() == dash_tokens[0].len()
+    // Single-column Format-Table (e.g. `Name\n----\nfoo`): exact underline match on a single
+    // identifier header, and the first data row must not look like Markdown prose (Setext H2).
+    prev_spans.len() == 1
+        && prev_spans[0].0 == dash_spans[0].0
+        && prev_spans[0].1 == dash_spans[0].1
         && prev_tr
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        && next_line.is_some_and(|n| !n.trim().is_empty())
+        && !next_tr.contains(". ")
+        && !(next_tr.split_whitespace().count() > 4 && next_tr.ends_with('.'))
 }
 
 fn collapse_table_row_whitespace(line: &str) -> String {
@@ -1749,7 +1802,6 @@ fn try_fold_ps7_concise_block(lines: &[String], idx: usize) -> Option<(usize, Ve
 
 /// Fast check used by `digest.rs` so overflowing PowerShell CLIXML / verbose error outputs
 /// route through `BuildLog` -> `fold_compact`.
-#[allow(dead_code)]
 pub(crate) fn has_powershell_log_signature(text: &str) -> bool {
     text.contains("#< CLIXML")
         || text.contains("schemas.microsoft.com/powershell")
@@ -2852,7 +2904,20 @@ pub(crate) fn first_subcommand_skipping<'a>(
     None
 }
 
+fn strip_explicit_ps_prefix(cmd: &str) -> &str {
+    let trimmed = cmd.trim_start();
+    for prefix in ["ps:", "pwsh:"] {
+        if let Some(rest) = trimmed.get(..prefix.len()) {
+            if rest.eq_ignore_ascii_case(prefix) {
+                return trimmed[prefix.len()..].trim_start();
+            }
+        }
+    }
+    trimmed
+}
+
 fn final_stage_verb_and_args(cmd: &str) -> Option<(String, Vec<String>, bool)> {
+    let cmd = strip_explicit_ps_prefix(cmd);
     let cmds = split_shell_top_level(cmd, false);
     let &last_cmd = cmds.last()?;
     let stages = split_shell_top_level(last_cmd, true);
@@ -2958,7 +3023,7 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
                 single_file: None,
             }
         }
-        "cat" => {
+        "cat" | "get-content" | "gc" => {
             let mut squeezes = false;
             let mut files: Vec<&str> = Vec::new();
             let mut after_dd = false;
@@ -7960,6 +8025,40 @@ error[E0425]: cannot find value `x`
         .text;
         assert!(raw_opt_out.contains("----"), "compact:false must not compact:\n{raw_opt_out}");
         assert!(raw_opt_out.contains("#< CLIXML"), "compact:false must not strip CLIXML:\n{raw_opt_out}");
+
+        // Warm PS exact-read commands (`Get-Content`, `gc`, `ps: cat`, `ps: git diff`) and
+        // Markdown Setext H2 / arbitrary `-- --` text must NOT be mangled by auto PS compaction.
+        let md_doc = "Overview\n--------\nThis document explains the architecture in detail.\n\n  indented   code\n  -- --\n  still   indented\n";
+        let md_run = mk_run(md_doc);
+        for exact_cmd in [
+            "Get-Content README.md",
+            "gc README.md",
+            "ps: cat README.md",
+            "ps: git diff",
+        ] {
+            let out = format_capped_run_measured_for_cmd_opt(
+                &md_run,
+                Some(exact_cmd),
+                DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+                None,
+            )
+            .text;
+            assert!(out.contains("--------"), "{exact_cmd} mangled Setext H2:\n{out}");
+            assert!(out.contains("  indented   code"), "{exact_cmd} mangled indent:\n{out}");
+            assert!(out.contains("  -- --"), "{exact_cmd} mangled dashes:\n{out}");
+        }
+        // Even on non-exact PS output, Setext H2 prose and mismatched `-- --` lines stay intact.
+        let direct_compacted = compact_powershell_noise(md_doc);
+        assert!(direct_compacted.contains("--------"), "{direct_compacted}");
+        assert!(direct_compacted.contains("  -- --"), "{direct_compacted}");
+        assert!(direct_compacted.contains("  still   indented"), "{direct_compacted}");
+
+        // `digest::classify_doc` routes PowerShell CLIXML / error stacks to `DocKind::BuildLog`.
+        let ps_wrapper_err = "Get-Item : Cannot find path\nAt line:1 char:1\n+ CategoryInfo : ObjectNotFound\n";
+        assert_eq!(
+            crate::digest::classify_doc(ps_wrapper_err, None),
+            crate::digest::DocKind::BuildLog
+        );
     }
 
     #[test]

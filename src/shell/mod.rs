@@ -16,9 +16,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
+pub use batch::{run_batch, run_batch_with_opts_cancel_and_deadline, run_batch_with_root};
 #[allow(unused_imports)]
-pub use batch::run_batch_with_opts;
+pub use batch::{run_batch_with_opts, run_batch_with_opts_cancel};
 pub(crate) use exec::run_command_with_root_env_and_files_cancel as run_job;
 pub(crate) use route_win::without_comments as cmd_without_comments;
 use crate::session::Stream;
@@ -51,6 +51,17 @@ pub(crate) use fs_ops::{
 };
 pub use preprocess::preprocess_command;
 pub(crate) use preprocess::{to_native_env_value, to_native_program_arg};
+
+/// Returns true if `name` (after stripping any trailing `+` append marker or array index)
+/// is an environment variable that must not be reassigned or exported under `--root`.
+pub(crate) fn is_blocked_root_env_var(name: &str) -> bool {
+    let base = name.strip_suffix('+').unwrap_or(name);
+    let base = base.split('[').next().unwrap_or(base);
+    base.eq_ignore_ascii_case("PWD")
+        || base.eq_ignore_ascii_case("PATH")
+        || base.eq_ignore_ascii_case("PATHEXT")
+        || base.eq_ignore_ascii_case("COMSPEC")
+}
 pub(crate) use text_ops::{
     read_stdin, read_text_inputs_with_eol, read_text_records, sed_pattern_is_exact, RUN_TIME_ARG,
     RegexClassMode, RegexClassState, LINE_RECORD, MAX_STDIN,

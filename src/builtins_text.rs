@@ -3122,6 +3122,11 @@ pub(crate) fn run_env_sync(
         }
     }
     for (k, v) in assigns {
+        if ctx.root.is_some() && crate::shell::is_blocked_root_env_var(&k) {
+            let msg = format!("[blocked by --root: cannot set {k} under --root]\n");
+            pipe_bytes(stdout, stderr, b"", msg.as_bytes());
+            return 1;
+        }
         let stale: Vec<_> = env_map
             .keys()
             .filter(|ek| ek.to_string_lossy().eq_ignore_ascii_case(&k))

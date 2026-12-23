@@ -1058,27 +1058,52 @@ const MAX_CMD_LINE: usize = 8_000;
 const CMD_TEXT_VAR: &str = "WYLDSH_CMD_TEXT";
 
 /// Whether `script` should skip the warm PowerShell pool and go through `route_win::launch`
-/// instead (e.g., it references a wyldsh-only built-in not on PATH or uses `&&`/`||` when only
-/// PowerShell 5.1 is installed, so `route_win` can report its actionable refusal).
-pub(super) fn should_defer_powershell_to_route_win(
+/// instead (e.g., it uses `&&`/`||` which Windows PowerShell 5.1 lacks, or references a
+/// wyldsh-only built-in not on PATH so `route_win` can report its actionable refusal).
+/// Offloads PATH probing to `spawn_blocking` so the `LocalSet` never blocks on filesystem I/O.
+pub(super) async fn should_defer_powershell_to_route_win(
     script: &str,
     cwd: &Path,
-    env: &HashMap<OsString, OsString>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
 ) -> bool {
     let Some((commands, marks)) = parse(script) else {
         return false;
     };
-    let missing_wyldsh = commands.iter().filter_map(|c| c.word(0)).any(|name| {
-        FASTSH_COMMANDS.contains(&name)
-            && runner_win::resolve_executable(OsStr::new(name), cwd, env).is_err()
-    });
-    if missing_wyldsh {
-        return true;
-    }
     // The warm PowerShell pool always runs Windows PowerShell 5.1, which has no `&&`/`||`.
     // Deferring to `plan`/`route_win` lets native Bash (e.g. `cat nope 2> $null || echo none`),
     // PowerShell 7 (when installed), or the PS 5.1 refusal handle it cleanly.
-    marks.and_or
+    if marks.and_or {
+        return true;
+    }
+    let candidates: Vec<String> = commands
+        .iter()
+        .filter_map(|c| c.word(0))
+        .filter(|name| FASTSH_COMMANDS.contains(name))
+        .map(str::to_string)
+        .collect();
+    if candidates.is_empty() {
+        return false;
+    }
+    let cwd = cwd.to_path_buf();
+    let extra_env = extra_env.cloned();
+    tokio::task::spawn_blocking(move || {
+        let env = match extra_env {
+            Some(extra) if !extra.is_empty() => {
+                let mut merged = runner_win::cached_process_env();
+                for (k, v) in extra {
+                    merged.retain(|ek, _| !ek.eq_ignore_ascii_case(&k));
+                    merged.insert(k, v);
+                }
+                std::borrow::Cow::Owned(merged)
+            }
+            _ => std::borrow::Cow::Borrowed(runner_win::cached_process_env_ref()),
+        };
+        candidates
+            .iter()
+            .any(|name| runner_win::resolve_executable(OsStr::new(name), &cwd, &env).is_err())
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Prepares `script` for `dialect`. An error means that nothing ran and says why.

@@ -2269,6 +2269,9 @@ pub(super) fn run_sed_sync(
         }
         let mut code = 0;
         for f in &files {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return 124;
+            }
             if is_null_device(f) {
                 let _ = stderr.write_line(&format!("sed: couldn't edit {f}: not a regular file"));
                 code = 2;
@@ -2319,6 +2322,9 @@ pub(super) fn run_sed_sync(
                         .map(|(line, eol)| (line.to_string(), !eol.is_empty()))
                         .collect();
                     let (updated, quit) = apply_lines(lines, eol, false);
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
                         Ok(b) => b,
                         Err(msg) => {
@@ -2431,6 +2437,9 @@ pub(super) fn run_sed_sync(
             Err(code) => return code,
         }
     };
+    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        return 124;
+    }
     if !out.is_empty() {
         let _ = stdout.write_all(out.as_bytes());
     }
@@ -3466,6 +3475,52 @@ mod tests {
             // A lossless legacy code page round-trips the raw byte exactly.
             assert_eq!(after, b"a\xff\nb\n", "lossless rewrite must keep raw bytes");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sed_in_place_abort_preserves_original_file_and_returns_124() {
+        let dir = temp_dir("sed_abort");
+        let target = dir.join("keep.txt");
+        let original = b"alpha\nbeta\ngamma\n";
+        fs::write(&target, original).unwrap();
+
+        let stats = std::sync::Arc::new(crate::shell::ExecStats::default());
+        stats
+            .abort_flag
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let ctx = crate::shell::ExecCtx {
+            stats,
+            root: None,
+            abort_event: None,
+            allowed_read_files: std::sync::Arc::default(),
+        };
+        let (out_r, mut out_w) = deno_task_shell::pipe();
+        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let (in_r, in_w) = deno_task_shell::pipe();
+        drop(in_w);
+        let out_h = out_r.pipe_to_string_handle();
+        let err_h = err_r.pipe_to_string_handle();
+        let args = vec![
+            "-i".to_string(),
+            "s/alpha/CHANGED/g".to_string(),
+            "keep.txt".to_string(),
+        ];
+        let code = super::run_sed_sync(&args, &dir, &ctx, in_r, &mut out_w, &mut err_w);
+        drop(out_w);
+        drop(err_w);
+        let out_buf = out_h.await.unwrap_or_default();
+        let err_buf = err_h.await.unwrap_or_default();
+
+        assert_eq!(
+            code, 124,
+            "aborted sed -i must return 124 (stdout={out_buf}, stderr={err_buf})"
+        );
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            original,
+            "aborted sed -i must never truncate or overwrite the original file"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -557,8 +557,11 @@ impl WyldshMcp {
         }
         let limit = self.host_limit?;
         let connected = self.budget_client_name.get().map(String::as_str);
-        (request_client == "antigravity" && connected == Some("antigravity"))
-            .then(|| t0 + limit - HOST_LIMIT_RESERVE)
+        if request_client == "antigravity" && connected == Some("antigravity") {
+            t0.checked_add(limit.saturating_sub(HOST_LIMIT_RESERVE))
+        } else {
+            None
+        }
     }
 
     fn session_cap(&self, budget_client: &str, explicit: Option<usize>) -> usize {
@@ -674,8 +677,10 @@ pub(crate) const HOST_NOT_STARTED: &str = "not started: host deadline reached";
 
 fn parse_host_limit(raw: Option<&str>) -> Option<Duration> {
     let limit = raw
-        .and_then(|raw| raw.trim().parse().ok())
-        .map_or(ANTIGRAVITY_CALL_LIMIT, Duration::from_millis);
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map_or(ANTIGRAVITY_CALL_LIMIT, |ms| {
+            Duration::from_millis(ms.min(shell::MAX_TIMEOUT_MS))
+        });
     (limit > HOST_LIMIT_RESERVE).then_some(limit)
 }
 
@@ -1074,22 +1079,18 @@ impl WyldshMcp {
         }
         let default_timeout_ms = self.explicit_default_timeout_ms();
         let defaulted_jobs: Vec<bool> = jobs.iter().map(|j| j.timeout_ms.is_none()).collect();
-        if let Some(guard_ms) = default_timeout_ms {
-            for job in &mut jobs {
-                if job.timeout_ms.is_none() {
-                    job.timeout_ms = Some(guard_ms);
-                }
-            }
-        }
+        let batch_deadline = default_timeout_ms
+            .and_then(|guard_ms| t0.checked_add(Duration::from_millis(guard_ms)));
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
-        let mut batch_out = shell::run_batch_with_opts_cancel(
+        let mut batch_out = shell::run_batch_with_opts_cancel_and_deadline(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
             Some(cancel),
             self.host_deadline(&budget_client, t0),
+            batch_deadline,
         )
         .await;
         if let Some(guard_ms) = default_timeout_ms {
@@ -1556,6 +1557,62 @@ fn write_cli_run_output(
     Ok(())
 }
 
+fn format_cli_run_json(out: &shell::RunOutput, redact: bool) -> String {
+    if !redact {
+        return format!("{}\n", out.to_json());
+    }
+    let mut redacted = out.clone();
+    if !redacted.stdout.is_empty() {
+        redacted.stdout = output::redact_secrets(&redacted.stdout);
+    }
+    if !redacted.stderr.is_empty() {
+        redacted.stderr = output::redact_secrets(&redacted.stderr);
+    }
+    redacted.raw_stdout_bytes = None;
+    format!("{}\n", redacted.to_json())
+}
+
+fn format_cli_batch_output(
+    batch_out: &shell::BatchOutput,
+    jobs: &[BatchJob],
+    json: bool,
+    redact: bool,
+) -> String {
+    if !redact {
+        return if json {
+            batch_out.to_json(jobs).to_string()
+        } else {
+            batch_out.format_output(jobs)
+        };
+    }
+    let redacted = shell::BatchOutput {
+        results: batch_out
+            .results
+            .iter()
+            .map(|r| match r {
+                Ok(run) => {
+                    let mut c = run.clone();
+                    if !c.stdout.is_empty() {
+                        c.stdout = output::redact_secrets(&c.stdout);
+                    }
+                    if !c.stderr.is_empty() {
+                        c.stderr = output::redact_secrets(&c.stderr);
+                    }
+                    c.raw_stdout_bytes = None;
+                    Ok(c)
+                }
+                Err(e) => Err(output::redact_secrets(e)),
+            })
+            .collect(),
+        total_elapsed_ms: batch_out.total_elapsed_ms,
+    };
+    if json {
+        redacted.to_json(jobs).to_string()
+    } else {
+        redacted.format_output(jobs)
+    }
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let Some(cmd) = cli.command else {
         use clap::CommandFactory;
@@ -1603,7 +1660,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let suppress_footer = quiet || env_flag_compat("WYLDSH_QUIET", "FASTSH_QUIET");
             let stdout_is_tty = stdout.is_terminal();
             let sent_bytes = if json {
-                let text = format!("{}\n", out.to_json());
+                let text = format_cli_run_json(&out, output::redaction_enabled());
                 stdout.write_all(text.as_bytes())?;
                 stdout.flush()?;
                 text.len()
@@ -1709,11 +1766,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
-            let formatted_text = if json {
-                batch_out.to_json(&jobs).to_string()
-            } else {
-                batch_out.format_output(&jobs)
-            };
+            let formatted_text =
+                format_cli_batch_output(&batch_out, &jobs, json, output::redaction_enabled());
             let measured = output::FormattedOutput {
                 text: formatted_text.clone(),
                 raw_bytes: formatted_text.len(),
@@ -3559,6 +3613,144 @@ mod tests {
                 .unwrap_or("")
                 .to_string();
             assert!(txt.contains("ok-batch"), "mode {mode:?} batch failed: {txt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_default_timeout_batch_budget_short_circuits_post_deadline_jobs() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh_shared_batch_deadline_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("should_not_exist.txt");
+        let cwd = dir.to_string_lossy().into_owned();
+        let marker_s = marker.to_string_lossy().replace('\\', "/");
+
+        // 3-stage sequential queue (`max_concurrency = 1`) sharing a 250ms deadline:
+        // job 1 sleeps 180ms, job 2 sleeps 3s (hits remaining ~70ms), job 3 must short-circuit
+        // with exit 124 and zero side effects without running at all.
+        let t0 = Instant::now();
+        let deadline = t0.checked_add(Duration::from_millis(250));
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "sleep 0.18 && echo first-ok".into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: None,
+                cmd: "sleep 3 && echo second-never".into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: None,
+                cmd: format!("echo side-effect > '{marker_s}'"),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+        let out = shell::run_batch_with_opts_cancel_and_deadline(
+            jobs,
+            Some(1),
+            None,
+            false,
+            None,
+            None,
+            deadline,
+        )
+        .await;
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "shared 250ms budget should not multiply across 3 jobs: {elapsed:?}"
+        );
+        let r0 = out.results[0].as_ref().unwrap();
+        let r1 = out.results[1].as_ref().unwrap();
+        let r2 = out.results[2].as_ref().unwrap();
+        assert_eq!(r0.exit_code, 0);
+        assert!(r0.stdout.contains("first-ok"));
+        assert!(r1.timed_out && r1.exit_code == 124);
+        assert!(r2.timed_out && r2.exit_code == 124);
+        assert!(!marker.exists(), "post-deadline job must not execute side effects");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_host_limit_clamps_u64_max_without_panicking_in_host_cutoff() {
+        let limit = parse_host_limit(Some(&u64::MAX.to_string())).expect("clamped limit");
+        assert_eq!(limit, Duration::from_millis(shell::MAX_TIMEOUT_MS));
+        let path = std::env::temp_dir().join(format!(
+            "wyldsh_host_cutoff_max_{}.jsonl",
+            std::process::id()
+        ));
+        let mut mcp = WyldshMcp::with_metrics_path(None, path.clone());
+        mcp.host_limit = Some(limit);
+        let _ = mcp.budget_client_name.set("antigravity".to_string());
+        let cutoff = mcp.host_cutoff("antigravity", Instant::now());
+        assert!(cutoff.is_some(), "clamped u64::MAX must produce a valid cutoff without panic");
+        mcp.metrics_writer().shutdown();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("jsonl.lock"));
+    }
+
+    #[test]
+    fn cli_json_and_batch_redaction_strips_secrets_when_enabled() {
+        let secret_tok = "ghp_1234567890abcdefghijklmnopqrstuv1234";
+        let secret_uri = "https://alice:supersecretpass@example.com/repo";
+        let run = shell::RunOutput {
+            stdout: format!("token={secret_tok}\n"),
+            raw_stdout_bytes: None,
+            stderr: format!("url={secret_uri}\n"),
+            exit_code: 0,
+            elapsed_ms: 1,
+            elapsed_us: 1000,
+            used_builtin: true,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        };
+        let redacted_json = format_cli_run_json(&run, true);
+        assert!(!redacted_json.contains(secret_tok), "{redacted_json}");
+        assert!(!redacted_json.contains("supersecretpass"), "{redacted_json}");
+        assert!(redacted_json.contains("***REDACTED:"), "{redacted_json}");
+
+        let jobs = vec![BatchJob {
+            id: None,
+            cmd: "echo hi".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = shell::BatchOutput {
+            results: vec![Ok(run)],
+            total_elapsed_ms: 1,
+        };
+        for as_json in [false, true] {
+            let rendered = format_cli_batch_output(&batch, &jobs, as_json, true);
+            assert!(!rendered.contains(secret_tok), "json={as_json}: {rendered}");
+            assert!(!rendered.contains("supersecretpass"), "json={as_json}: {rendered}");
+            assert!(rendered.contains("***REDACTED:"), "json={as_json}: {rendered}");
         }
     }
 

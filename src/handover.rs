@@ -63,6 +63,7 @@ pub(crate) async fn run(
     let start = Instant::now();
     let (_, host_decides) = crate::timeout_before(Some(host.at), job.timeout_ms);
     let label = (job.cmd.clone(), job.cwd.clone());
+    let job_root = job.root.clone();
     let twin = host.sessions.still_running(&label);
     let output = RunningOutput::new();
     let cancel = CancelHandle::with_tap(output.tap());
@@ -119,7 +120,7 @@ pub(crate) async fn run(
             return Ok(out);
         }
         First::Cancelled => false,
-        First::Deadline => match host.sessions.adopt(&output, &cancel, label) {
+        First::Deadline => match host.sessions.adopt(&output, &cancel, label, job_root) {
             Some(adopted) => {
                 unowned.0 = None;
                 host.sessions.follow(output, cancel, task);

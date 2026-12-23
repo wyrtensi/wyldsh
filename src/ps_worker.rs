@@ -629,7 +629,7 @@ foreach ($__de in [Environment]::GetEnvironmentVariables('Process').GetEnumerato
 }
 
 # Pre-declare all loop-internal variables before snapshotting Global scope so cleanup preserves them.
-$__line = $null; $__id = ''; $__exit = 0; $__req = $null; $__cwd = ''; $__script = ''
+$__line = $null; $__id = ''; $__exit = 0; $__completed = $false; $__req = $null; $__cwd = ''; $__script = ''
 $__psErr = $false; $__sb = $null; $__objBuf = $null; $__fqid = ''; $__curEnv = $null
 $__k = $null; $__ks = ''; $__p = $null; $__v = $null; $__f = $null
 $__baseVars = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
@@ -644,6 +644,7 @@ while ($true) {
 
     $__id = ''
     $__exit = 0
+    $__completed = $false
     try {
         $__req = $__line | ConvertFrom-Json
         $__id = [string]$__req.id
@@ -666,35 +667,37 @@ while ($true) {
         $__objBuf = New-Object System.Collections.Generic.List[object]
 
         try {
-            & $__sb 2>&1 6>&1 | ForEach-Object {
-                if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                    [Console]::Error.WriteLine($_.ToString())
-                    $__fqid = [string]$_.FullyQualifiedErrorId
-                    if ($__fqid -ne 'NativeCommandError' -and $__fqid -ne 'NativeCommandErrorMessage') {
-                        $__psErr = $true
-                    }
-                } elseif ($_ -is [System.Management.Automation.InformationRecord]) {
-                    if ($__objBuf.Count -gt 0) {
-                        $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
-                            [Console]::Out.WriteLine($_.TrimEnd())
+            do {
+                & $__sb 2>&1 6>&1 | ForEach-Object {
+                    if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                        [Console]::Error.WriteLine($_.ToString())
+                        $__fqid = [string]$_.FullyQualifiedErrorId
+                        if ($__fqid -ne 'NativeCommandError' -and $__fqid -ne 'NativeCommandErrorMessage') {
+                            $__psErr = $true
                         }
-                        $__objBuf.Clear()
-                    }
-                    [Console]::Out.WriteLine($_.ToString())
-                    [Console]::Out.Flush()
-                } elseif ($_ -is [string]) {
-                    if ($__objBuf.Count -gt 0) {
-                        $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
-                            [Console]::Out.WriteLine($_.TrimEnd())
+                    } elseif ($_ -is [System.Management.Automation.InformationRecord]) {
+                        if ($__objBuf.Count -gt 0) {
+                            $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
+                                [Console]::Out.WriteLine($_.TrimEnd())
+                            }
+                            $__objBuf.Clear()
                         }
-                        $__objBuf.Clear()
+                        [Console]::Out.WriteLine($_.ToString())
+                        [Console]::Out.Flush()
+                    } elseif ($_ -is [string]) {
+                        if ($__objBuf.Count -gt 0) {
+                            $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
+                                [Console]::Out.WriteLine($_.TrimEnd())
+                            }
+                            $__objBuf.Clear()
+                        }
+                        [Console]::Out.WriteLine($_)
+                        [Console]::Out.Flush()
+                    } else {
+                        $__objBuf.Add($_)
                     }
-                    [Console]::Out.WriteLine($_)
-                    [Console]::Out.Flush()
-                } else {
-                    $__objBuf.Add($_)
                 }
-            }
+            } while ($false)
         } finally {
             # Flush any buffered formatting/table objects (e.g. Format-Table / Select-Object)
             # even if the script terminated early via `exit` or a terminating error.
@@ -713,9 +716,11 @@ while ($true) {
         } else {
             $__exit = 0
         }
+        $__completed = $true
     } catch {
         [Console]::Error.WriteLine($_.ToString())
         $__exit = 1
+        $__completed = $true
     } finally {
         # Release any directory handle lock so callers can delete temp/project folders.
         try { Set-Location -LiteralPath $__idleDir -ErrorAction SilentlyContinue } catch {}
@@ -748,7 +753,7 @@ while ($true) {
         }
         [Console]::Out.Flush()
         [Console]::Error.Flush()
-        if ($__id) {
+        if ($__id -and $__completed) {
             [Console]::Error.Write(([char]0x1e) + '__WYLDSH_PS_DONE_' + $__id + "`n")
             [Console]::Error.Flush()
             [Console]::Out.Write(([char]0x1e) + '__WYLDSH_PS_DONE_' + $__id + ':' + $__exit + "`n")
@@ -1786,5 +1791,59 @@ mod tests {
                 out.stdout
             );
         }
+    }
+
+    #[tokio::test]
+    async fn warm_powershell_exit_code_propagates_retires_worker_and_contains_break() {
+        let _guard = lock_ps_tests().await;
+        let cwd = std::env::current_dir().unwrap();
+
+        // 1. `exit 42` must propagate exit code 42 (not 0), flush output, and retire the dead worker.
+        let out_exit = run_powershell(
+            "Write-Output 'before-exit'; exit 42",
+            &cwd,
+            None,
+            Some(30_000),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_exit.exit_code, 42, "stderr={}", out_exit.stderr);
+        assert!(out_exit.stdout.contains("before-exit"), "{:?}", out_exit.stdout);
+
+        // Follow-up command after `exit 42` spawns a fresh healthy worker.
+        let out_after = run_powershell(
+            "Write-Output 'after-retire'",
+            &cwd,
+            None,
+            Some(30_000),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_after.exit_code, 0, "stderr={}", out_after.stderr);
+        assert_eq!(out_after.stdout.trim(), "after-retire");
+
+        // 2. Top-level `break` is contained inside `do { ... } while ($false)` and keeps worker alive.
+        let mut worker = PsWorker::spawn().expect("spawn ps worker");
+        let (code_brk, out_brk, err_brk, _, _) = worker
+            .run(
+                "Write-Output 'before-break'; break; Write-Output 'after-break'",
+                &cwd,
+                None,
+                Some(15_000),
+                None,
+            )
+            .expect("break ps run");
+        assert_eq!(code_brk, 0, "stderr={err_brk}");
+        assert!(out_brk.contains("before-break"), "{out_brk:?}");
+        assert!(!out_brk.contains("after-break"), "{out_brk:?}");
+        assert!(worker.alive, "top-level break must not terminate bootstrap loop");
+
+        let (code_next, out_next, err_next, _, _) = worker
+            .run("Write-Output 'still-warm'", &cwd, None, Some(10_000), None)
+            .expect("post-break ps run");
+        assert_eq!(code_next, 0, "stderr={err_next}");
+        assert_eq!(out_next.trim(), "still-warm");
     }
 }

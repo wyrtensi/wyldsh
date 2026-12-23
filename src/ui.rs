@@ -350,7 +350,11 @@ fn read_events_cached_gen(
         guard.mtime = mtime;
 
         if trailing.is_empty() {
-            guard.len = len;
+            guard.len = if actual_start + (tail_buf.len() as u64) >= len {
+                len
+            } else {
+                guard.parsed_offset
+            };
             current(&guard)
         } else {
             // Keep `guard.len` behind `len` until the trailing partial line ends with `\n`.
@@ -942,7 +946,7 @@ fn is_double_click_ui_disabled_val(v: &str) -> bool {
 
 #[cfg(windows)]
 pub fn launched_by_explorer_double_click() -> bool {
-    if crate::env_flag_compat("WYLDSH_NO_DOUBLE_CLICK_UI", "WYLDSH_NO_DOUBLE_CLICK_UI") {
+    if crate::env_flag_compat("WYLDSH_NO_DOUBLE_CLICK_UI", "FASTSH_NO_DOUBLE_CLICK_UI") {
         return false;
     }
     let mut pids = [0u32; 4];
@@ -1151,10 +1155,10 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
         if state.active.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
-            let active_c = state.active.clone();
+            let guard = ActiveConnGuard(state.active.clone());
             let state_c = state.clone();
             thread::spawn(move || {
-                let _guard = ActiveConnGuard(active_c);
+                let _guard = guard;
                 handle_connection(&mut stream, &state_c);
             });
         } else {

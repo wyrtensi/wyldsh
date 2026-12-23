@@ -1136,6 +1136,7 @@ impl SessionManager {
         output: &RunningOutput,
         cancel: &CancelHandle,
         label: CommandLabel,
+        root: Option<PathBuf>,
     ) -> Option<AdoptedSession> {
         self.ensure_capacity_before_spawn().ok()?;
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event().ok()?);
@@ -1156,7 +1157,7 @@ impl SessionManager {
             }),
             orig_cmd,
             orig_cwd,
-            orig_root: None,
+            orig_root: root,
         };
         let mut sessions = lock_unpoisoned(&self.sessions);
         if sessions.len() >= self.max_sessions {
@@ -1321,6 +1322,13 @@ impl SessionManager {
         }
         let old = {
             let mut guard = lock_unpoisoned(&self.sessions);
+            if let Some(existing) = guard.get(id) {
+                if existing.adopted.is_some() {
+                    return Err(format!(
+                        "session '{id}' was handed over from a running command and cannot be restarted; start a new session instead"
+                    ));
+                }
+            }
             guard
                 .remove(id)
                 .ok_or_else(|| unknown_session(id))?
@@ -5482,16 +5490,31 @@ mod tests {
         // Fill the single available slot; a second adopt must fail without draining output.
         let full = SessionManager::with_max_sessions(1);
         let filler = RunningOutput::new();
-        assert!(full.adopt(&filler, &cancel, label.clone()).is_some());
-        assert!(full.adopt(&output, &cancel, label.clone()).is_none());
+        assert!(full.adopt(&filler, &cancel, label.clone(), None).is_some());
+        assert!(full.adopt(&output, &cancel, label.clone(), None).is_none());
         let buf_bytes: Vec<u8> = lock_unpoisoned(&output.0 .0).buf.iter().copied().collect();
         assert_eq!(buf_bytes, b"prefix line\n");
 
-        // With capacity, adopt drains the initial prefix atomically before inserting the session.
+        // With capacity, adopt drains the initial prefix atomically before inserting the session
+        // and records `orig_root` while refusing `restart` without removing the live session.
         let mgr = SessionManager::with_max_sessions(2);
-        let adopted = mgr.adopt(&output, &cancel, label).expect("adopt succeeds");
+        let root_dir = std::env::temp_dir().join("wyldsh_adopt_root_guard");
+        let adopted = mgr
+            .adopt(&output, &cancel, label, Some(root_dir.clone()))
+            .expect("adopt succeeds");
         assert_eq!(adopted.text, "prefix line\n");
         assert_eq!(adopted.dropped, 0);
+        {
+            let guard = lock_unpoisoned(&mgr.sessions);
+            assert_eq!(guard[&adopted.id].orig_root.as_ref(), Some(&root_dir));
+        }
+        let restart_err = mgr
+            .restart_with_opts_cancel_cap(&adopted.id, None, None, None, None)
+            .unwrap_err();
+        assert!(
+            restart_err.contains("cannot be restarted"),
+            "adopted session restart must be rejected: {restart_err}"
+        );
         // Immediate session read sees only bytes written after adoption, never the drained prefix.
         lock_unpoisoned(&output.0 .0).push_stream(
             Stream::Stdout,

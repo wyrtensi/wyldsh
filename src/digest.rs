@@ -474,6 +474,9 @@ impl<'a> DocProfile<'a> {
                     || (crit_cnt >= 2 && chatter_or_pass >= 2)
                     || (kind_hint == Some("log")
                         && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1))
+                    || (kind_hint != Some("md")
+                        && kind_hint != Some("csv")
+                        && crate::output::has_powershell_log_signature(text))
                 {
                     DocKind::BuildLog
                 } else if kind_hint == Some("failed") && crit_cnt >= 1 {

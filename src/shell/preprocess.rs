@@ -5192,11 +5192,11 @@ fn collect_sequence_inner(
 ) -> Result<(), String> {
     match seq {
         Sequence::ShellVar(ev) => {
-            if root.is_some() && ev.name.eq_ignore_ascii_case("PWD") {
-                return Err(
-                    "[blocked by --root: direct PWD assignment is not allowed under --root]"
-                        .to_string(),
-                );
+            if root.is_some() && super::is_blocked_root_env_var(&ev.name) {
+                return Err(format!(
+                    "[blocked by --root: direct {} assignment is not allowed under --root]",
+                    ev.name
+                ));
             }
             if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
                 let upper = ev.name.to_ascii_uppercase();
@@ -5364,13 +5364,10 @@ fn check_export_pwd_under_root(
     for arg_w in args.iter().skip(1) {
         if let Some(raw) = literal_word_text(arg_w) {
             let var_name = raw.split('=').next().unwrap_or("");
-            if var_name.eq_ignore_ascii_case("PWD")
-                || var_name.eq_ignore_ascii_case("PATH")
-                || var_name.eq_ignore_ascii_case("PATHEXT")
-                || var_name.eq_ignore_ascii_case("COMSPEC")
-            {
+            if super::is_blocked_root_env_var(var_name) {
+                let clean = var_name.strip_suffix('+').unwrap_or(var_name);
                 return Err(format!(
-                    "[blocked by --root: cannot export {var_name} under --root]"
+                    "[blocked by --root: cannot export {clean} under --root]"
                 ));
             }
         } else {
@@ -5499,11 +5496,11 @@ fn collect_command(
     match inner {
         CommandInner::Simple(simple) => {
             for ev in &simple.env_vars {
-                if root.is_some() && ev.name.eq_ignore_ascii_case("PWD") {
-                    return Err(
-                        "[blocked by --root: direct PWD assignment is not allowed under --root]"
-                            .to_string(),
-                    );
+                if root.is_some() && super::is_blocked_root_env_var(&ev.name) {
+                    return Err(format!(
+                        "[blocked by --root: direct {} assignment is not allowed under --root]",
+                        ev.name
+                    ));
                 }
                 if let Some(r) = root {
                     check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;

@@ -2887,7 +2887,6 @@ const FASTSH_ONLY_COMMANDS: &[&str] = &[
     "memo",
     "jsonl",
     "with-lock",
-    "ps",
 ];
 
 /// Bash built-ins that the evaluator does not implement.
@@ -3789,6 +3788,19 @@ impl<'a> Preflight<'a> {
         let only_here = FASTSH_ONLY_COMMANDS.contains(&name)
             || name == "rg" && rest.iter().any(|a| a == "--counts")
             || name == "fd" && rest.iter().any(|a| a.starts_with("--max-results"))
+            || name == "jq" && crate::jq::jq_has_wyldsh_only_flag(rest)
+            || name == "rm"
+                && rest.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "--trash"
+                            | "--restore"
+                            | "--trash-list"
+                            | "--trash-purge"
+                            | "--permanent"
+                            | "--no-trash"
+                    )
+                })
             || rest.iter().any(|a| {
                 a.strip_prefix('@')
                     .is_some_and(|n| n.starts_with(|c: char| c.is_ascii_digit()))
@@ -9857,15 +9869,11 @@ fn eval_simple_expanded(
             frame.stats.used_builtin.store(true, Ordering::Relaxed);
             for a in rest_args {
                 if let Some((k, v)) = a.split_once('=') {
-                    if frame.root.is_some()
-                        && (k.eq_ignore_ascii_case("PWD")
-                            || k.eq_ignore_ascii_case("PATH")
-                            || k.eq_ignore_ascii_case("PATHEXT")
-                            || k.eq_ignore_ascii_case("COMSPEC"))
-                    {
+                    if frame.root.is_some() && super::is_blocked_root_env_var(k) {
+                        let clean_k = k.strip_suffix('+').unwrap_or(k);
                         sink.push_stderr(
                             format!(
-                                "[blocked by --root: cannot export {k} under --root]\n"
+                                "[blocked by --root: cannot export {clean_k} under --root]\n"
                             )
                             .as_bytes(),
                         );
@@ -9879,6 +9887,16 @@ fn eval_simple_expanded(
                         frame.export_var(k, Some(v.to_string()));
                     }
                 } else if is_valid_ident(a) {
+                    if frame.root.is_some() && super::is_blocked_root_env_var(a) {
+                        sink.push_stderr(
+                            format!(
+                                "[blocked by --root: cannot export {a} under --root]\n"
+                            )
+                            .as_bytes(),
+                        );
+                        frame.last_status = 1;
+                        return Ok(Flow::Exit(1));
+                    }
                     frame.export_var(a, None);
                 }
             }
@@ -12399,10 +12417,10 @@ fn check_assign_var_policy_parts(
 ) -> Option<String> {
     let lhs = lhs.strip_suffix('+').unwrap_or(lhs);
     let base = parse_indexed_lhs(lhs).map(|(n, _)| n).unwrap_or(lhs);
-    if has_root && base == "PWD" {
-        return Some(
-            "[blocked by --root: direct PWD assignment is not allowed under --root]".to_string(),
-        );
+    if has_root && super::is_blocked_root_env_var(base) {
+        return Some(format!(
+            "[blocked by --root: direct {base} assignment is not allowed under --root]"
+        ));
     }
     None
 }
@@ -12708,13 +12726,10 @@ fn validate_plan_static_stmts(
                             for a_raw in &cmd_words[1..] {
                                 if let Some(a) = unquote_static_literal(a_raw) {
                                     let k = a.split_once('=').map(|(k, _)| k).unwrap_or(&a);
-                                    if k.eq_ignore_ascii_case("PWD")
-                                        || k.eq_ignore_ascii_case("PATH")
-                                        || k.eq_ignore_ascii_case("PATHEXT")
-                                        || k.eq_ignore_ascii_case("COMSPEC")
-                                    {
+                                    if super::is_blocked_root_env_var(k) {
+                                        let clean_k = k.strip_suffix('+').unwrap_or(k);
                                         return Err(format!(
-                                            "[blocked by --root: cannot export {k} under --root]"
+                                            "[blocked by --root: cannot export {clean_k} under --root]"
                                         ));
                                     }
                                 }
@@ -13976,21 +13991,22 @@ mod tests {
             ("(sleep 0.3; echo late) & wait; echo end", "late\nend\n", 0),
         ];
         check(&cases, &dir).await;
-        // Other tests of this process may hand scripts over at the same time.
-        let leftover = || {
-            let prefix = format!("wyldsh-{}-", std::process::id());
-            std::fs::read_dir(std::env::temp_dir())
-                .unwrap()
-                .flatten()
-                .any(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    name.starts_with(&prefix) && name.ends_with(".sh")
-                })
-        };
+        // Other tests of this process may hand scripts over at the same time: snapshot only the
+        // files present right after our cases finish so newly started sibling tests cannot starve
+        // this wait loop, while any leaked file from our own run stays present and fails.
+        let prefix = format!("wyldsh-{}-", std::process::id());
+        let snapshot: Vec<std::path::PathBuf> = std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                (name.starts_with(&prefix) && name.ends_with(".sh")).then(|| e.path())
+            })
+            .collect();
         let start = std::time::Instant::now();
-        while leftover() {
+        while snapshot.iter().any(|p| p.exists()) {
             assert!(
-                start.elapsed().as_secs() < 10,
+                start.elapsed().as_secs() < 15,
                 "a script file was left behind"
             );
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -16661,5 +16677,43 @@ mod tests {
         assert!(
             super::lacks_command("wyldsh_definitely_nonexistent_cmd_9f8e7d6c", &[], &cwd).await
         );
+    }
+
+    #[tokio::test]
+    async fn root_blocks_all_path_pathext_comspec_override_forms() {
+        let dir = spaced_dir("root_env_block");
+        let cwd = dir.to_string_lossy().into_owned();
+        for cmd in [
+            r#"export PATH+=';C:\outside'"#,
+            r#"PATH='C:\outside' echo hi"#,
+            r#"PATH='C:\outside'; echo hi"#,
+            r#"declare -x PATH='C:\outside'"#,
+            r#"export PATH"#,
+            r#"env PATH='C:\outside' echo hi"#,
+            r#"PATHEXT='.EXE' echo hi"#,
+            r#"export COMSPEC='C:\outside\cmd.exe'"#,
+        ] {
+            let out = crate::shell::run_command_with_root(cmd, Some(&cwd), Some(5_000), Some(&dir))
+                .await
+                .unwrap();
+            assert_ne!(out.exit_code, 0, "expected --root block for `{cmd}`: stdout={}", out.stdout);
+            assert!(
+                out.stderr.contains("blocked by --root"),
+                "expected --root block stderr for `{cmd}`, got stderr={:?} stdout={:?}",
+                out.stderr,
+                out.stdout
+            );
+        }
+        // Also confirm `jq_has_wyldsh_only_flag` skips `-f` filename argument and marks `--jsonc` only_here.
+        assert!(!crate::jq::jq_has_wyldsh_only_flag(&[
+            "-f".into(),
+            "--jsonc".into(),
+            "a.json".into()
+        ]));
+        assert!(crate::jq::jq_has_wyldsh_only_flag(&[
+            "--jsonc".into(),
+            ".".into()
+        ]));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
