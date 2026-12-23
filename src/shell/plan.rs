@@ -9085,6 +9085,7 @@ where
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn open_redir_write_file(
     target: &str,
     append: bool,
@@ -14095,7 +14096,8 @@ mod tests {
         use crate::output::{plan_budget, ToolKind};
         assert_eq!(plan_budget("claude-code", ToolKind::Batch, false, None, None), 16_384);
         assert_eq!(plan_budget("codex", ToolKind::Batch, true, None, None), 32_768);
-        assert_eq!(plan_budget("antigravity", ToolKind::Run, true, None, None), 8_800);
+        assert_eq!(plan_budget("antigravity", ToolKind::Run, true, None, None), 7_500);
+        assert_eq!(plan_budget("antigravity", ToolKind::Batch, true, None, None), 7_200);
         assert_eq!(plan_budget("unknown", ToolKind::Batch, true, None, None), 8_800);
         assert_eq!(plan_budget("claude-code", ToolKind::Run, true, Some(0), None), 0);
         assert_eq!(plan_budget("claude-code", ToolKind::Run, true, None, Some(5_000)), 5_000);

@@ -473,7 +473,7 @@ fn has_powershell_markers(s: &str) -> bool {
                     .as_bytes()
                     .first()
                     .is_some_and(u8::is_ascii_digit);
-                let is_bash_bound = bash_vars.iter().any(|v| *v == raw_name);
+                let is_bash_bound = bash_vars.contains(&raw_name);
                 let is_ps_assign = k < len
                     && ((bytes[k] == b'=' && (k + 1 >= len || bytes[k + 1] != b'='))
                         || (k + 1 < len

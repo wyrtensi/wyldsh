@@ -5016,10 +5016,11 @@ mod tests {
         let mut lru = ContentLru::new(16 * 1024);
         lru.insert(
             r"c:\a\b.txt".to_string(),
-            CachedContent::Text(Arc::new(b"hello".to_vec())),
-            FileStamp::default(),
+            5,
             0,
-            None,
+            0,
+            0,
+            Arc::new(b"hello".to_vec()),
         );
         assert_eq!(lru.total_bytes, 5);
         lru.remove_under(r"\");

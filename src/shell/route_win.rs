@@ -440,9 +440,6 @@ pub(crate) fn classify(script: &str) -> Option<Dialect> {
     let mut posix = false;
     let mut posix_named_alias = false;
     let mut for_f = false;
-    if marks.null_variable_redirect {
-        powershell = Some("> $null");
-    }
     if marks.here_string {
         powershell = Some("here-string");
     }
@@ -479,6 +476,9 @@ pub(crate) fn classify(script: &str) -> Option<Dialect> {
             Role::PowerShellAlias => posix_named_alias = true,
             Role::Neutral => {}
         }
+    }
+    if marks.null_variable_redirect {
+        powershell = powershell.or(Some("> $null"));
     }
 
     let powershell_can = !posix && !marks.input_redirect && !marks.background;
@@ -1075,7 +1075,10 @@ pub(super) fn should_defer_powershell_to_route_win(
     if missing_wyldsh {
         return true;
     }
-    marks.and_or && find_pwsh(cwd, env).is_none()
+    // The warm PowerShell pool always runs Windows PowerShell 5.1, which has no `&&`/`||`.
+    // Deferring to `plan`/`route_win` lets native Bash (e.g. `cat nope 2> $null || echo none`),
+    // PowerShell 7 (when installed), or the PS 5.1 refusal handle it cleanly.
+    marks.and_or
 }
 
 /// Prepares `script` for `dialect`. An error means that nothing ran and says why.

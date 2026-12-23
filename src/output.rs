@@ -375,6 +375,7 @@ pub fn host_default_run_mtu(client: &str) -> usize {
 
 /// Returns the default `run_batch` wire MTU for a normalized client slug.
 /// Only Antigravity is tightened to `7,200 B`; all other hosts keep `8,800 B`.
+#[cfg(test)]
 pub fn host_default_batch_mtu(client: &str) -> usize {
     match client {
         "antigravity" => ANTIGRAVITY_BATCH_MTU_BYTES,

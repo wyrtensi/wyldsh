@@ -672,33 +672,30 @@ fn render_antigravity_always_on_rule(
     let mut out = String::new();
     if always_on_frontmatter {
         out.push_str(
-            "---\ntrigger: always_on\ndescription: \"Route Windows shell, search, and web doc tasks to wyldsh MCP.\"\n---\n\n",
+            "---\ntrigger: always_on\ndescription: \"Route Windows shell/search/web to wyldsh MCP.\"\n---\n\n",
         );
     }
-    out.push_str("# wyldsh Usage (Windows)\n");
+    out.push_str("# wyldsh (Windows)\n");
     out.push_str(&format!(
-        "- Use `wyldsh` MCP ({ANTIGRAVITY_TOOL_ROUTE}) instead of `run_command` for local searches, file/log inspection, git/build/test runs, warm PowerShell cmdlets (`Get-ChildItem`, `$env:`, `ps:`), and web doc fetches.\n"
+        "- Use `wyldsh` MCP ({ANTIGRAVITY_TOOL_ROUTE}) over `run_command` for search, files, git/build/test, warm PS (`Get-ChildItem`, `$env:`, `ps:`), and web `fetch`.\n"
     ));
     out.push_str(
-        "- Batch independent lookups in 1 `run_batch` call; pass `compact: true`, `max_output_bytes`, or `outline`/`slice`/`rg --counts` to stay within context budgets.\n",
-    );
-    out.push_str(
-        "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+        "- Batch in `run_batch`; use `compact: true`, `max_output_bytes`, `outline`/`slice`/`rg --counts`. Prefer built-in `which` over `where`, `fetch` over `curl`/`iwr` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(&format!(
-        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"wyldsh\"`); without MCP tools, {WYLDSH_CLI_FALLBACK}.\n"
+        "- Subagents/`/swarm`: `EnableMCPTools: true` (`TypeName: \"self\"`) + `call_mcp_tool` (`ServerName: \"wyldsh\"`); else {WYLDSH_CLI_FALLBACK}.\n"
     ));
-    out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
     out.push_str(
-        "- Antigravity drops calls after 180s (wyldsh hands over at 175s to a live session). For >2 min work, `session` `start` then `read` with `wait_for: \"@exit\"`.\n",
+        "- Write normal Bash (loops, `[[ ]]`, heredocs) or warm PS; other scripts go to Git Bash/PS/cmd or `shell parse error`. On `unsupported flag`, set `WYLDSH_NO_BUILTIN=<tool>`. `ls` omits `total` header lines.\n",
+    );
+    out.push_str(
+        "- 180s host limit (175s auto-handover); for >2m work, `session` `start` then `read` (`@exit`).\n",
     );
     if include_allow_shell {
-        out.push_str(
-            "- For `run_command` itself (interactive TTYs, host-only shell env), add `# allow-shell`.\n",
-        );
+        out.push_str("- For `run_command` (TTY/host env), add `# allow-shell`.\n");
     }
     out.push_str(
-        "- Activate `/wyldsh` skill (`skills/wyldsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
+        "- Load `/wyldsh` (`skills/wyldsh/SKILL.md`) for built-ins, DAG `run_batch`, `fetch` cache, `session`.\n",
     );
     out
 }
@@ -724,46 +721,48 @@ fn render_antigravity_skill_content(naming: RuleNaming, include_allow_shell: boo
 
     let mut out = String::new();
     out.push_str(
-        "---\nname: wyldsh\ndescription: Use /wyldsh for Windows shell, warm PowerShell pool, built-ins, DAG jobs, cached web docs and sessions via MCP.\n---\n\n",
+        "---\nname: wyldsh\ndescription: Windows shell, warm PS pool, built-ins, DAG batch, cached fetch, sessions via MCP.\n---\n\n",
     );
     out.push_str("# wyldsh (Windows)\n");
     if antigravity {
-        out.push_str(&format!("- Tools: {ANTIGRAVITY_TOOL_ROUTE}; same args:\n"));
+        out.push_str(&format!("- Tools: {ANTIGRAVITY_TOOL_ROUTE}; args:\n"));
     }
     out.push_str(&format!(
-        "{indent}- `{run_label}`: `cmd` (+ optional `cwd timeout_ms compact max_output_bytes`). `compact` auto-folds build/test/PS noise; `false`=raw, `true`=summaries.\n"
+        "{indent}- `{run_label}`: `cmd` (`cwd timeout_ms compact max_output_bytes`). `compact` auto-folds build/test/PS noise (`false`=raw, `true`=summaries).\n"
     ));
     out.push_str(&format!(
-        "{indent}- `{batch_label}`: parallel `cwd`+`cmds:[...]` or DAG `jobs:[{{id:\"a\",cmd:\"...\"}},{{id:\"b\",cmd:\"...\",after:[\"a\"]}}]` (`$OUT_a`/`\"$FILE_a\"`, `reserve_output_bytes`).\n"
+        "{indent}- `{batch_label}`: `cwd`+`cmds:[...]` or DAG `jobs:[{{id:\"a\",cmd:\"...\"}},{{id:\"b\",cmd:\"...\",after:[\"a\"]}}]` (`$OUT_a`/`\"$FILE_a\"`, `reserve_output_bytes`).\n"
     ));
     out.push_str(&format!(
-        "{indent}- `{session_label}`: background servers/REPLs (`action:\"start\", wait_for:\"READY\"|\"port:3000\"`, then `read` with `peek`/`tail_lines`/`match`/`exclude`, `write`, `restart`, `kill`).\n"
+        "{indent}- `{session_label}`: servers/REPLs (`start`, `wait_for:\"READY\"|\"port:3000\"`; `read` with `peek`/`tail_lines`/`match`/`exclude`, `write`, `restart`, `kill`).\n"
     ));
     out.push_str(
-        "- Built-ins (64MB cache): `rg --counts -F -e p1 -e p2`, `fd -e py .`, `outline FILE --match SYM`, `slice a:1-80 b:20-90`, `diff`; pipes `awk cut tr wc sort head tail`; data `jq` (`--jsonc`/`--schema`) `yq tomlq jsoncq csv jsonl arc doc2md sqlite`; sys/net `http tls dns ports ps clip paste winlog imginfo mem memo with-lock`; warm PS (`Get-*`, `$env:`, `ps:`).\n",
+        "- Built-ins (64MB cache): `rg --counts -F -e p1 -e p2`, `fd`, `outline FILE --match SYM`, `slice a:1-80 b:20-90`, `diff`, `awk cut tr wc sort head tail`, `jq` (`--jsonc`/`--schema`), `yq tomlq jsoncq csv jsonl arc doc2md sqlite`, `http tls dns ports ps clip paste winlog imginfo mem memo with-lock`; warm PS (`Get-*`, `$env:`, `ps:`).\n",
     );
     out.push_str(
         "- Web (1h cache): `fetch <url>` (`--llms`, GitHub blob/Issue/PR), then `--query|--find|--section|--lines A-B`.\n",
     );
     out.push_str(
-        "- Budgets & spills: `compact: true` for logs/diffs, `max_output_bytes: 4000-8000` on large reads; spills mint `@1`..`@64` handles (`slice @1:1-200`, `rg -n PAT @1`).\n",
+        "- Budgets/spills: `compact: true` for logs/diffs, `max_output_bytes: 4000-8000`; spills mint `@1`..`@64` (`slice @1:1-200`, `rg -n PAT @1`).\n",
     );
     if antigravity {
         out.push_str(
-            "- Pairing: pair `wyldsh` with `agy-fast` (`batch_search`, `quick_outline`) for batched search/outlines and native `read_file`/`edit_file` for file edits.\n",
+            "- Pairing: use `agy-fast` (`batch_search`, `quick_outline`) for batched search/outlines, native `read_file`/`edit_file` for edits.\n",
         );
         out.push_str(&format!(
-            "- Subagents, /swarm: MCP via `define_subagent(..., EnableMCPTools: true)` / `TypeName: \"self\"` + `call_mcp_tool`; without MCP, {WYLDSH_CLI_FALLBACK}.\n"
+            "- Subagents/`/swarm`: `EnableMCPTools: true` / `TypeName: \"self\"` + `call_mcp_tool`; else {WYLDSH_CLI_FALLBACK}.\n"
         ));
     }
     let native = if antigravity { "`run_command`" } else { "the native shell" };
-    out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
+    out.push_str(
+        "- Normal Bash (loops, `[[ ]]`, heredocs) or warm PS; other scripts go to Git Bash/PS/cmd or `shell parse error`; `WYLDSH_NO_BUILTIN=<tool>` on `unsupported flag`.\n",
+    );
     out.push_str(&format!(
-        "- Over 2 min (175s auto-handover on Antigravity): `{session_label}` start, then read with `wait_for: \"@exit\"`, `timeout_ms` up to 170000.\n"
+        "- Over 2m (175s handover): `{session_label}` start, `read` (`wait_for: \"@exit\"`, `timeout_ms` <=170000).\n"
     ));
     if include_allow_shell {
         out.push_str(&format!(
-            "- Add `# allow-shell` to use {native} itself (interactive TTYs or host-only env).\n"
+            "- Add `# allow-shell` for {native} (TTY/host env).\n"
         ));
     }
     out
@@ -2765,13 +2764,19 @@ fn unreadable_entry(what: &str) -> String {
 /// The arguments the config passes to wyldsh today; `None` without an entry. An error means they
 /// could not be read completely, so rewriting the entry could lose one.
 fn registered_args(t: &AgentTarget) -> Result<Option<Vec<String>>, String> {
-    let strings = |v: Option<&Value>| match v {
-        None | Some(Value::Null) => Ok(None),
-        Some(v) => v
-            .as_array()
-            .and_then(|a| a.iter().map(|a| a.as_str().map(str::to_owned)).collect())
-            .map(Some)
-            .ok_or_else(|| unreadable_entry("its arguments are not a list of text")),
+    let strings = |v: Option<&Value>| -> Result<Option<Vec<String>>, String> {
+        match v {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v
+                .as_array()
+                .and_then(|a| {
+                    a.iter()
+                        .map(|a| a.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<String>>>()
+                })
+                .map(Some)
+                .ok_or_else(|| unreadable_entry("its arguments are not a list of text")),
+        }
     };
     let Ok(raw) = fs::read_to_string(&t.config_path) else {
         return Ok(None);
@@ -7503,7 +7508,8 @@ model:
         assert!(hermes_after_install.contains("tools:\n  wyldsh:\n    enabled: true"));
         assert!(hermes_after_install.contains("model:\n  default: x"));
         assert!(!hermes_after_install.contains("old_wyldsh.exe"));
-        assert!(!hermes_after_install.contains("KEEP_SCOPE_CHECK"));
+        // In-place YAML patching preserves user-added sibling keys (like `env:`) inside `wyldsh:`.
+        assert!(hermes_after_install.contains("KEEP_SCOPE_CHECK"));
 
         // Reinstall twice is byte-for-byte idempotent on Hermes YAML
         run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
@@ -7519,6 +7525,7 @@ model:
 
         let hermes_after_uninstall = fs::read_to_string(&hermes_cfg).unwrap();
         assert!(!has_yaml_map_entry(&hermes_after_uninstall, "mcp_servers", "wyldsh"));
+        assert!(!hermes_after_uninstall.contains("KEEP_SCOPE_CHECK"));
         assert!(hermes_after_uninstall.contains("github:\n    command: npx"));
         assert!(hermes_after_uninstall.contains("# local fs server\n  filesystem:"));
         assert!(hermes_after_uninstall.contains("tools:\n  wyldsh:\n    enabled: true"));

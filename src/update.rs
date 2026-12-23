@@ -508,9 +508,15 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         return Err(e);
     }
     cleanup_stale_exe_artifacts(&exe_path);
+    let repairs = crate::install::repair_known_bad_configs();
+    let repair_note = if repairs.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", repairs.join("\n"))
+    };
 
     Ok(format!(
-        "Updated wyldsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\nNote: restart any running MCP clients/sessions to load the updated binary.\n",
+        "Updated wyldsh v{current_str} -> v{latest_clean} ({dl_bytes} bytes, SHA-256 verified: {actual_sha})\nBinary: {}\n{repair_note}Note: restart any running MCP clients/sessions to load the updated binary.\n",
         exe_path.display()
     ))
 }

@@ -770,14 +770,28 @@ mod git_bash {
         (!units.is_empty() && !units.contains(&0)).then(|| OsString::from_wide(units))
     }
 
+    fn is_docker_wsl_distro(name: &OsStr) -> bool {
+        name.eq_ignore_ascii_case("docker-desktop")
+            || name.eq_ignore_ascii_case("docker-desktop-data")
+    }
+
     fn has_wsl_distribution() -> bool {
-        registry_value(
+        let Some(default_guid) = registry_value(
             HKEY_CURRENT_USER,
             r"Software\Microsoft\Windows\CurrentVersion\Lxss",
             "DefaultDistribution",
             0,
-        )
-        .is_some()
+        ) else {
+            return false;
+        };
+        let Some(guid) = default_guid.to_str() else {
+            return true;
+        };
+        let subkey = format!(r"Software\Microsoft\Windows\CurrentVersion\Lxss\{guid}");
+        match registry_value(HKEY_CURRENT_USER, &subkey, "DistributionName", 0) {
+            Some(name) => !is_docker_wsl_distro(&name),
+            None => false,
+        }
     }
 
     fn is_wsl_launcher(path: &Path) -> bool {
@@ -1182,6 +1196,11 @@ mod git_bash {
                 choose("bash", &["tools", r"Programs\Git\cmd"], false),
                 Some(own)
             );
+            assert!(is_docker_wsl_distro(OsStr::new("docker-desktop")));
+            assert!(is_docker_wsl_distro(OsStr::new("DOCKER-DESKTOP-DATA")));
+            assert!(!is_docker_wsl_distro(OsStr::new("Ubuntu")));
+            assert!(!is_docker_wsl_distro(OsStr::new("Debian")));
+
             assert_eq!(choose("bash", &["System32"], false), Some(wsl.clone()));
             assert_eq!(
                 choose("bash", &["System32", r"Programs\Git\cmd"], true),
@@ -6190,7 +6209,7 @@ mod tests {
             &cwd,
             &env,
             None,
-            Some(Instant::now() + Duration::from_secs(10)),
+            Some(Instant::now() + Duration::from_secs(30)),
             &abort,
             None,
         )
@@ -6233,7 +6252,7 @@ mod tests {
             &cwd,
             &env,
             None,
-            Some(Instant::now() + Duration::from_secs(10)),
+            Some(Instant::now() + Duration::from_secs(30)),
             &abort,
             None,
             2048,

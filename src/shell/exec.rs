@@ -7307,7 +7307,8 @@ async fn run_command_core_inner(
         if let Some(ps_script) = crate::ps_worker::detect_powershell(script) {
             if matches!(
                 super::route_win::classify(script),
-                Some(super::route_win::Dialect::PowerShell { .. })
+                Some(super::route_win::Dialect::PowerShell { ref evidence })
+                    if evidence != "> $null"
             ) && !super::route_win::should_defer_powershell_to_route_win(
                 script,
                 &resolved_cwd,

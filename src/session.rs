@@ -1209,6 +1209,7 @@ impl SessionManager {
         twin.map(|(id, _)| id.clone())
     }
 
+    #[cfg(test)]
     pub fn list(&self) -> Result<String, String> {
         self.list_cap(None)
     }

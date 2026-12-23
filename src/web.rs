@@ -2375,13 +2375,16 @@ async fn fetch_url_internal(
         let mut cached =
             read_cache_status_for_policy(rt, &opts.url, opts.raw, is_strict_cache_entry);
         // `fetch` may read addresses that a search result may not, and both share this cache.
-        if let (false, CacheLookup::Fresh(rec) | CacheLookup::Expired(rec)) =
-            (allow_local_initial, &cached)
-        {
-            let check = validate_hop_and_route(&rec.final_url, initial_policy, &proxy_cfg);
-            let allowed = tokio::time::timeout(Duration::from_secs(5), check).await;
-            if !matches!(allowed, Ok(Ok(_))) {
-                cached = CacheLookup::Miss;
+        // When `is_strict_cache_entry` is true, `read_cache_status_for_policy` already enforced
+        // `strict_verified == true` (so warm hits do not require live DNS). When custom routes
+        // relaxed `require_strict`, re-validate `final_url` under `initial_policy` here.
+        if !allow_local_initial && !is_strict_cache_entry {
+            if let CacheLookup::Fresh(rec) | CacheLookup::Expired(rec) = &cached {
+                let check = validate_hop_and_route(&rec.final_url, initial_policy, &proxy_cfg);
+                let allowed = tokio::time::timeout(Duration::from_secs(5), check).await;
+                if !matches!(allowed, Ok(Ok(_))) {
+                    cached = CacheLookup::Miss;
+                }
             }
         }
         match cached {

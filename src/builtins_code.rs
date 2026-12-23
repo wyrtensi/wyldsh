@@ -17,11 +17,10 @@ use crate::workspace_cache;
 
 const MAX_OUTLINE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-// The `jq` built-in lives in `jq/`; re-exported for the shell dispatch tables and wyldsh ops.
-pub(crate) use crate::jq::{
-    eval_jq_json_str, jq_has_wyldsh_only_flag, jq_unsupported_filter_reason, run_jq_sync,
-    JqCommand, JQ_SPECS,
-};
+// The `jq` built-in lives in `jq/`; re-exported for wyldsh data/net ops.
+pub(crate) use crate::jq::eval_jq_json_str;
+#[cfg(test)]
+use crate::jq::{jq_unsupported_filter_reason, run_jq_sync};
 
 // ============================================================================
 // Built-in: `outline` (multi-language structural code skeleton)
