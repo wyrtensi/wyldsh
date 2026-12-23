@@ -1,3 +1,4 @@
+use serde::Serialize;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -66,7 +67,47 @@ impl Drop for UiServerHandle {
     }
 }
 
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn generate_csrf_token() -> String {
+    let mut buf = [0u8; 16];
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        // SAFETY: `buf` is valid writable memory of `buf.len()` bytes; system RNG needs no handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return buf.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
     let mix = |seed: u64| -> u64 {
         let mut h = RandomState::new().build_hasher();
         h.write_u64(seed);
@@ -108,6 +149,31 @@ struct AgentStatusCache {
     agents: Vec<install::AgentStatus>,
 }
 
+/// Connections whose `wyldsh.exe` was started before the installed file was last replaced: they
+/// keep running the previous version until their agent is restarted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+struct SetupInfo {
+    version: &'static str,
+    /// Connections running the installed `wyldsh.exe`.
+    connections: usize,
+    outdated: Vec<OutdatedConnection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OutdatedConnection {
+    /// Executable names above the connection, nearest first (names only, never paths).
+    started_by: String,
+    count: usize,
+}
+
+/// The snapshot plus setup facts that do not come from the ledger.
+#[derive(Serialize)]
+struct SnapshotResponse<'a> {
+    #[serde(flatten)]
+    snapshot: &'a metrics::DashboardSnapshot,
+    setup: &'a SetupInfo,
+}
+
 /// Everything a `/api/snapshot` response depends on. `now_bucket` (10 s)
 /// bounds how stale the cached relative-time fields can get.
 #[derive(PartialEq)]
@@ -121,6 +187,7 @@ struct SnapshotCacheKey {
     project: Option<String>,
     alerts_since_ms: u64,
     agents_hash: u64,
+    setup: SetupInfo,
     now_bucket: u64,
 }
 
@@ -155,6 +222,7 @@ struct UiServerState {
     ledger_path: PathBuf,
     ledger_cache: Mutex<LedgerCache>,
     agent_cache: Mutex<Option<AgentStatusCache>>,
+    setup_cache: Mutex<Option<(Instant, SetupInfo)>>,
     snapshot_cache: Mutex<Option<SnapshotCacheEntry>>,
     active: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
@@ -263,8 +331,12 @@ fn read_events_cached_gen(
         }
     }
 
+    const MAX_UI_LEDGER_TAIL_READ: u64 = 16 * 1024 * 1024;
     let mut tail_buf = Vec::new();
-    if file.read_to_end(&mut tail_buf).is_err() {
+    if std::io::Read::take(&mut file, MAX_UI_LEDGER_TAIL_READ)
+        .read_to_end(&mut tail_buf)
+        .is_err()
+    {
         return current(&guard);
     }
     if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
@@ -386,6 +458,8 @@ fn known_en_locale_keys() -> &'static HashSet<String> {
             "unit.batch",
             "unit.run",
             "unit.web",
+            "unit.call",
+            "unit.agent",
         ] {
             keys.insert(single.to_string());
         }
@@ -521,6 +595,189 @@ fn load_custom_locales_from_dir(dir: &Path) -> Vec<CustomLocalePack> {
     packs
 }
 
+fn setup_info_cached(cache: &Mutex<Option<(Instant, SetupInfo)>>, ttl: Duration) -> SetupInfo {
+    if let Ok(guard) = cache.lock() {
+        if let Some((fetched_at, info)) = guard.as_ref() {
+            if fetched_at.elapsed() < ttl {
+                return info.clone();
+            }
+        }
+    }
+    let info = inspect_setup();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), info.clone()));
+    }
+    info
+}
+
+fn inspect_setup() -> SetupInfo {
+    let running = connections::running_wyldsh();
+    summarize_connections(&running)
+}
+
+/// `(started before the installed file was written, starter executable name)` per connection.
+fn summarize_connections(running: &[(bool, String)]) -> SetupInfo {
+    let mut outdated: Vec<OutdatedConnection> = Vec::new();
+    for (_, started_by) in running.iter().filter(|(old, _)| *old) {
+        match outdated.iter_mut().find(|o| &o.started_by == started_by) {
+            Some(o) => o.count += 1,
+            None => outdated.push(OutdatedConnection {
+                started_by: started_by.clone(),
+                count: 1,
+            }),
+        }
+    }
+    outdated.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| a.started_by.cmp(&b.started_by))
+    });
+    SetupInfo {
+        version: env!("CARGO_PKG_VERSION"),
+        connections: running.len(),
+        outdated,
+    }
+}
+
+#[cfg(not(windows))]
+mod connections {
+    pub(super) fn running_wyldsh() -> Vec<(bool, String)> {
+        Vec::new()
+    }
+}
+
+#[cfg(windows)]
+mod connections {
+    use std::collections::HashMap;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// Shells and runtimes that sit between an agent and its MCP server. Editor language servers
+    /// (`language_server*.exe`) count too: the editor above them is the name people know.
+    const LAUNCHERS: &[&str] = &["cmd", "conhost", "node", "powershell", "pwsh"];
+
+    /// Running copies of the installed `wyldsh.exe`, except this window, flagged when they run an
+    /// earlier file (see [`runs_earlier_file`]).
+    pub(super) fn running_wyldsh() -> Vec<(bool, String)> {
+        let Some(installed) = std::env::var_os("LOCALAPPDATA").map(|base| {
+            std::path::PathBuf::from(base)
+                .join("wyldsh")
+                .join("wyldsh.exe")
+        }) else {
+            return Vec::new();
+        };
+        let Ok(meta) = std::fs::metadata(&installed) else {
+            return Vec::new();
+        };
+        let written = meta.last_write_time();
+        let installed = installed.to_string_lossy().to_lowercase();
+        let processes = process_table();
+        let own = std::process::id();
+        processes
+            .iter()
+            .filter(|(pid, (_, name))| **pid != own && name.as_str() == "wyldsh.exe")
+            .filter_map(|(pid, (parent, _))| {
+                let (started, image) = start_time_and_image(*pid)?;
+                let earlier = runs_earlier_file(&image, &installed, started < written)?;
+                Some((earlier, starter_name(&processes, *parent)))
+            })
+            .collect()
+    }
+
+    /// `None` when the process is not a copy from the install folder. An update renames the running
+    /// file and Windows then reports the new name, so a `wyldsh.exe` process whose image has
+    /// another name was started before the update. So was one older than the installed file.
+    pub(super) fn runs_earlier_file(
+        image: &str,
+        installed: &str,
+        started_before_install: bool,
+    ) -> Option<bool> {
+        let folder = |p: &str| p.rsplit_once('\\').map(|(dir, _)| dir.to_string());
+        if folder(image)? != folder(installed)? {
+            return None;
+        }
+        Some(image != installed || started_before_install)
+    }
+
+    pub(super) fn starter_name(processes: &HashMap<u32, (u32, String)>, mut pid: u32) -> String {
+        let mut nearest = String::new();
+        for _ in 0..6 {
+            let Some((parent, name)) = processes.get(&pid) else {
+                break;
+            };
+            let stem = name.strip_suffix(".exe").unwrap_or(name);
+            if nearest.is_empty() {
+                nearest = name.clone();
+            }
+            if !LAUNCHERS.contains(&stem) && !stem.starts_with("language_server") {
+                return name.clone();
+            }
+            pid = *parent;
+        }
+        nearest
+    }
+
+    /// pid -> (parent pid, lowercased executable name).
+    fn process_table() -> HashMap<u32, (u32, String)> {
+        let mut table = HashMap::new();
+        // SAFETY: the snapshot handle is checked, used only here and closed once.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+                return table;
+            }
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut more = Process32FirstW(snapshot, &mut entry);
+            while more != 0 {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                table.insert(entry.th32ProcessID, (entry.th32ParentProcessID, name));
+                more = Process32NextW(snapshot, &mut entry);
+            }
+            CloseHandle(snapshot);
+        }
+        table
+    }
+
+    fn start_time_and_image(pid: u32) -> Option<(u64, String)> {
+        // SAFETY: the process handle is checked, used only here and closed once.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+            let timed = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user);
+            let mut buf = vec![0u16; 32_768];
+            let mut len = buf.len() as u32;
+            let named = QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len);
+            CloseHandle(handle);
+            (timed != 0 && named != 0).then(|| {
+                let started =
+                    (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+                (
+                    started,
+                    String::from_utf16_lossy(&buf[..len as usize]).to_lowercase(),
+                )
+            })
+        }
+    }
+}
+
 fn escape_json_for_inline_script(raw_json: &str) -> String {
     let mut out = String::with_capacity(raw_json.len());
     for ch in raw_json.chars() {
@@ -540,12 +797,10 @@ fn render_ui_html(token: &str, locales_dir: &Path) -> String {
     let packs = load_custom_locales_from_dir(locales_dir);
     let raw_json = serde_json::to_string(&packs).unwrap_or_else(|_| "[]".to_string());
     let safe_json = escape_json_for_inline_script(&raw_json);
-    let savings_raw = serde_json::to_string(&metrics::DEFAULT_SAVINGS_CONFIG)
-        .unwrap_or_else(|_| "null".to_string());
-    let safe_savings = escape_json_for_inline_script(&savings_raw);
     UI_HTML_TEMPLATE
         .replace("__WYLDSH_CSRF_TOKEN__", token)
-        .replace("__WYLDSH_SAVINGS_CONFIG__", &safe_savings)
+        // Locale packs last: they are user-authored text, and a pack holding a literal
+        // placeholder must not be substituted.
         .replace("__WYLDSH_CUSTOM_LOCALES__", &safe_json)
 }
 
@@ -569,6 +824,7 @@ pub fn start_ui_server_background(
         ledger_path,
         ledger_cache: Mutex::new(LedgerCache::default()),
         agent_cache: Mutex::new(None),
+        setup_cache: Mutex::new(None),
         snapshot_cache: Mutex::new(None),
         active: Arc::new(AtomicUsize::new(0)),
         stop: stop.clone(),
@@ -633,7 +889,7 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
                 .args([
                     app_arg.as_str(),
                     profile_arg.as_str(),
-                    "--window-size=860,580",
+                    "--window-size=960,760",
                     "--no-first-run",
                     "--no-default-browser-check",
                     "--disable-features=Translate",
@@ -653,6 +909,8 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // `cmd /C` re-parses its tail: an unquoted `&` in the URL query would
+        // split the command. Pass the URL as one explicitly quoted argument.
         cmd.raw_arg(format!("\"{url}\""));
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
@@ -684,7 +942,7 @@ fn is_double_click_ui_disabled_val(v: &str) -> bool {
 
 #[cfg(windows)]
 pub fn launched_by_explorer_double_click() -> bool {
-    if crate::env_flag_compat("WYLDSH_NO_DOUBLE_CLICK_UI", "FASTSH_NO_DOUBLE_CLICK_UI") {
+    if crate::env_flag_compat("WYLDSH_NO_DOUBLE_CLICK_UI", "WYLDSH_NO_DOUBLE_CLICK_UI") {
         return false;
     }
     let mut pids = [0u32; 4];
@@ -892,8 +1150,7 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-        if state.active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
-            state.active.fetch_add(1, Ordering::SeqCst);
+        if state.active.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
             let active_c = state.active.clone();
             let state_c = state.clone();
             thread::spawn(move || {
@@ -901,6 +1158,7 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
                 handle_connection(&mut stream, &state_c);
             });
         } else {
+            state.active.fetch_sub(1, Ordering::SeqCst);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
             write_response(
                 &mut stream,
@@ -989,10 +1247,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    if headers.contains_key("transfer-encoding") {
+        return Err("transfer-encoding not supported");
+    }
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| "invalid content-length")?,
+        None => 0,
+    };
     if content_len > MAX_BODY_BYTES {
         return Err("body too large");
     }
@@ -1074,7 +1337,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
 
     if req.method == "POST" {
         let supplied = req.headers.get("x-wyldsh-token").map(String::as_str);
-        if supplied != Some(state.csrf_token.as_str()) {
+        if !supplied.is_some_and(|tok| ct_eq_str(tok, &state.csrf_token)) {
             write_response(
                 stream,
                 403,
@@ -1134,6 +1397,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 read_events_cached_gen(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
+            let setup = setup_info_cached(&state.setup_cache, AGENT_STATUS_TTL);
             let now_ms = metrics::now_unix_ms();
             let (ledger_len, ledger_mtime) = match fs::metadata(&state.ledger_path) {
                 Ok(m) => (m.len(), m.modified().ok()),
@@ -1149,8 +1413,11 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 project: project.map(ToOwned::to_owned),
                 alerts_since_ms,
                 agents_hash: agents_status_hash(&agents),
+                setup: setup.clone(),
                 now_bucket: now_ms / 10_000,
             };
+            // Dashboard polling re-requests identical snapshots: serve the
+            // serialized JSON while nothing it depends on has changed.
             let cached_json = state.snapshot_cache.lock().ok().and_then(|guard| {
                 guard
                     .as_ref()
@@ -1171,7 +1438,10 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 now_ms,
                 alerts_since_ms,
             );
-            match serde_json::to_vec(&snap) {
+            match serde_json::to_vec(&SnapshotResponse {
+                snapshot: &snap,
+                setup: &setup,
+            }) {
                 Ok(json) => {
                     let json = Arc::new(json);
                     if let Ok(mut guard) = state.snapshot_cache.lock() {
@@ -1183,7 +1453,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                     write_response(stream, 200, "OK", "application/json", &json)
                 }
                 Err(e) => {
-                    let msg = format!("{{\"error\":\"{}\"}}", e);
+                    let msg = serde_json::json!({ "error": e.to_string() }).to_string();
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
                 }
             }
@@ -1467,7 +1737,8 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(val["total_ledger_events"], 0);
         assert_eq!(val["buckets"].as_array().unwrap().len(), 24);
-        assert_eq!(val["savings_config"]["preset"], "gemini");
+        assert_eq!(val["savings_estimate"]["usd"], 0.0);
+        assert_eq!(val["agent_totals"]["calls"], 0);
         assert!(val["agents"]
             .as_array()
             .unwrap()
@@ -1703,6 +1974,18 @@ mod tests {
     }
 
     #[test]
+    fn time_lead_keeps_bold_from_the_template_only() {
+        let code = UI_HTML_TEMPLATE.split("function trBold(").nth(1).unwrap();
+        let code = code.split("function fmtUnit(").next().unwrap();
+        let (unescape, values) = (code.find("\"<$1b>\"").unwrap(), code.find("esc(vars[k])").unwrap());
+        assert!(unescape < values, "log values must be inserted, escaped, after <b> is restored");
+        let render = UI_HTML_TEMPLATE.split("function renderTime(").nth(1).unwrap();
+        let lead = render.split("setHTML($(\"timeLead\")").next().unwrap();
+        assert_eq!(lead.matches("trBold(").count(), 2);
+        assert!(render.contains("setHTML($(\"timeLead\"), lead.join(\" \"));"));
+    }
+
+    #[test]
     fn ui_html_localizes_replaceable_external_alert_in_every_builtin_locale() {
         // en, ja, zh each carry both keys; the retired ratio-based strings are gone.
         assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.title\":").count(), 3);
@@ -1720,7 +2003,7 @@ mod tests {
         // Valid custom locale + prototype/non-string/script-breakout edge cases
         fs::write(
             dir.join("ko.json"),
-            r#"{"name":"한국어","locale":"ko-KR","strings":{"hdr.share":"공유","__proto__":"bad","bad_num":123,"hero.timeSaved":"</script><img src=x>"}}"#,
+            r#"{"name":"한국어","locale":"ko-KR","strings":{"hdr.share":"공유","__proto__":"bad","bad_num":123,"hero.sent":"</script><img src=x>"}}"#,
         )
         .unwrap();
         // Regional code preserved as lowercase stem
@@ -1766,6 +2049,29 @@ mod tests {
     }
 
     #[test]
+    fn locale_pack_text_is_not_re_substituted_as_a_placeholder() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh-locales-placeholder-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("fr.json"),
+            r#"{"name":"Placeholder","locale":"fr-FR","strings":{"hdr.share":"__WYLDSH_CSRF_TOKEN__"}}"#,
+        )
+        .unwrap();
+
+        let rendered = render_ui_html("tok", &dir);
+        // The user-authored pack value survives verbatim inside the locales JSON...
+        assert!(rendered.contains(r#""hdr.share":"__WYLDSH_CSRF_TOKEN__""#));
+        // ...and the real token slot is still filled exactly once.
+        assert_eq!(rendered.matches("\"tok\"").count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn custom_locales_filter_unknown_keys_and_ui_html_invariants_hold() {
         let dir = std::env::temp_dir().join(format!("wyldsh-locales-filter-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1787,16 +2093,13 @@ mod tests {
         assert!(!rendered.contains("unknown.injected.key"));
         assert!(!rendered.contains("arbitraryPayload"));
         assert!(!rendered.contains("should_not_appear"));
-        assert!(!rendered.contains("__WYLDSH_SAVINGS_CONFIG__"));
-        assert!(rendered.contains("\"shell_bytes_per_token\":3.3"));
-        assert!(rendered.contains("\"web_bytes_per_token\":4.2"));
 
         // Verify ui.html P1 fixes & Wave 2 compression invariants
         assert!(!UI_HTML_TEMPLATE.contains("drawShareCard"));
         assert!(UI_HTML_TEMPLATE.contains("if ($(\"shareModal\").classList.contains(\"open\")) renderShareCard();"));
         assert!(UI_HTML_TEMPLATE.contains("traceIdBase(ev)"));
         assert!(UI_HTML_TEMPLATE.contains("if (!document.hidden && !st.pollingPaused) refresh(false);"));
-        assert!(UI_HTML_TEMPLATE.contains("clientLabel(st.client)"));
+        assert!(UI_HTML_TEMPLATE.contains("clientLabel(a.client)"));
         assert!(UI_HTML_TEMPLATE.contains("formatAlertText(a)"));
         assert!(UI_HTML_TEMPLATE.contains("alert.failureLoop.title"));
         assert!(UI_HTML_TEMPLATE.contains("snap?.agents"));
@@ -1805,12 +2108,11 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("/api/alerts/clear"));
         assert!(UI_HTML_TEMPLATE.contains("menu.clearAlerts"));
         assert!(UI_HTML_TEMPLATE.contains("savings_estimate"));
-        assert!(UI_HTML_TEMPLATE.contains("inpShellBpt"));
-        assert!(UI_HTML_TEMPLATE.contains("estMeasMapped"));
-        assert!(UI_HTML_TEMPLATE.contains("overrideFlags"));
+        // Prices live in `metrics::MODEL_PRICES` only; the page prints what the snapshot says.
+        assert!(!UI_HTML_TEMPLATE.contains("rate_per_m"));
+        assert!(UI_HTML_TEMPLATE.contains("prices_checked"));
         assert!(UI_HTML_TEMPLATE.contains("href=\"/favicon.svg\""));
-        assert!(UI_HTML_TEMPLATE.contains("preset_id"));
-        assert!(UI_HTML_TEMPLATE.contains("\"est.mixed\""));
+        assert!(UI_HTML_TEMPLATE.contains("price_known"));
         assert!(!UI_HTML_TEMPLATE.contains("/api/reset"));
         assert!(!UI_HTML_TEMPLATE.contains("Reset ledger"));
         assert!(!UI_HTML_TEMPLATE.contains("Telemetry Ledger"));
@@ -1995,6 +2297,134 @@ mod tests {
     }
 
     #[test]
+    fn ledger_generation_changes_exactly_when_events_change() {
+        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-ledger-gen-{}.jsonl", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let cache = Mutex::new(LedgerCache::default());
+        let line = |ts: u64| {
+            format!(
+                "{{\"v\":1,\"ts\":{ts},\"client\":\"cli\",\"project\":\"p\",\"tool\":\"run\",\"ops\":[],\"op_sig\":\"s\",\"jobs\":1,\"builtin\":1,\"external\":0,\"failed\":0,\"timed_out\":0,\"reaped\":0,\"dag\":false,\"web_hits\":0,\"web_cached\":0,\"effective_raw_b\":1,\"web_raw_b\":0,\"sent_b\":1,\"spilled\":false,\"host_spill_risk\":false,\"ms\":1,\"slowest_ms\":1}}\n"
+            )
+        };
+
+        fs::write(&tmp, line(1000)).unwrap();
+        let (e1, g1) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(e1.len(), 1, "fixture line must parse as a MetricEvent");
+        let (e2, g2) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(g1, g2, "unchanged ledger keeps its generation");
+        assert!(Arc::ptr_eq(&e1, &e2));
+
+        // Drop every outstanding Arc so the allocator may reuse the address:
+        // the generation must still differ (pointer identity would not).
+        drop((e1, e2));
+        fs::write(&tmp, format!("{}{}", line(1000), line(2000))).unwrap();
+        let (e3, g3) = read_events_cached_gen(&tmp, &cache);
+        assert_eq!(e3.len(), 2);
+        assert!(g3 > g2, "appended events get a new, larger generation");
+
+        // A trailing partial line yields a transient, never-reused generation.
+        let mut f = fs::OpenOptions::new().append(true).open(&tmp).unwrap();
+        f.write_all(b"{\"v\":1,\"ts\":3000").unwrap();
+        drop(f);
+        let (_, g4) = read_events_cached_gen(&tmp, &cache);
+        let (_, g5) = read_events_cached_gen(&tmp, &cache);
+        assert!(g4 != g3 && g5 != g4, "transient results are never cache-equal");
+
+        let _ = fs::remove_file(&tmp);
+        let (e6, g6) = read_events_cached_gen(&tmp, &cache);
+        assert!(e6.is_empty());
+        assert!(g6 > g5);
+    }
+
+    #[test]
+    fn setup_summary_groups_only_outdated_connections_by_starter() {
+        let info = summarize_connections(&[
+            (true, "codex.exe".into()),
+            (false, "claude.exe".into()),
+            (true, "codex.exe".into()),
+            (true, "agy.exe".into()),
+        ]);
+        assert_eq!(info.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(info.connections, 4);
+        let got: Vec<(&str, usize)> = info
+            .outdated
+            .iter()
+            .map(|o| (o.started_by.as_str(), o.count))
+            .collect();
+        assert_eq!(got, [("codex.exe", 2), ("agy.exe", 1)]);
+        assert!(summarize_connections(&[(false, "claude.exe".into())])
+            .outdated
+            .is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn starter_is_the_app_above_shells_and_language_servers() {
+        let table = HashMap::from([
+            (10, (1, "antigravity.exe".to_string())),
+            (11, (10, "language_server.exe".to_string())),
+            (12, (11, "cmd.exe".to_string())),
+            (20, (99, "node.exe".to_string())),
+        ]);
+        assert_eq!(connections::starter_name(&table, 12), "antigravity.exe");
+        assert_eq!(connections::starter_name(&table, 20), "node.exe");
+        assert_eq!(connections::starter_name(&table, 77), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn renamed_or_older_images_count_as_an_earlier_wyldsh() {
+        let installed = r"c:\apps\wyldsh\wyldsh.exe";
+        let check = |image, older| connections::runs_earlier_file(image, installed, older);
+        assert_eq!(check(installed, false), Some(false));
+        assert_eq!(check(installed, true), Some(true));
+        assert_eq!(
+            check(r"c:\apps\wyldsh\wyldsh.exe.old.42", false),
+            Some(true)
+        );
+        assert_eq!(check(r"c:\work\target\debug\wyldsh.exe", true), None);
+    }
+
+    #[test]
+    fn every_builtin_locale_translates_every_english_string() {
+        fn keys(lang: &str) -> Vec<String> {
+            let open = format!("\n    {lang}: {{");
+            let body = &UI_HTML_TEMPLATE[UI_HTML_TEMPLATE.find(&open).unwrap() + open.len()..];
+            let end = body.find("\n    }").unwrap();
+            let mut keys: Vec<String> = body[..end]
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix('"')?.split_once("\":"))
+                // Plural forms differ per language: `unit.turn.one`/`.many` or just `unit.turn`.
+                .map(|(k, _)| {
+                    k.trim_end_matches(".one")
+                        .trim_end_matches(".many")
+                        .to_string()
+                })
+                .collect();
+            keys.sort();
+            keys.dedup();
+            keys
+        }
+        let en = keys("en");
+        assert!(en.len() > 100);
+        for lang in ["ja", "zh"] {
+            assert_eq!(keys(lang), en, "{lang} does not match the English key set");
+        }
+        // Every key the page asks for by literal name exists.
+        for (at, _) in UI_HTML_TEMPLATE.match_indices("tr(\"") {
+            let key = UI_HTML_TEMPLATE[at + 4..].split('"').next().unwrap();
+            assert!(en.iter().any(|k| k == key), "missing locale key {key}");
+        }
+    }
+
+    #[test]
+    fn page_makes_no_external_requests() {
+        for needle in ["http://", "https://", "@import", "url("] {
+            assert!(!UI_HTML_TEMPLATE.contains(needle), "found {needle}");
+        }
+    }
+
+    #[test]
     fn agent_status_cache_respects_ttl() {
         let cache = Mutex::new(None);
         let first = inspect_agent_status_cached(&cache, Duration::from_secs(15));
@@ -2113,64 +2543,6 @@ mod tests {
     }
 
     #[test]
-    fn locale_pack_text_is_not_re_substituted_as_savings_placeholder() {
-        let dir = std::env::temp_dir().join(format!(
-            "wyldsh-locales-placeholder-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(
-            dir.join("fr.json"),
-            r#"{"name":"Placeholder","locale":"fr-FR","strings":{"hdr.share":"__WYLDSH_SAVINGS_CONFIG__"}}"#,
-        )
-        .unwrap();
-
-        let rendered = render_ui_html("tok", &dir);
-        assert!(rendered.contains(r#""hdr.share":"__WYLDSH_SAVINGS_CONFIG__""#));
-        assert_eq!(rendered.matches("\"shell_bytes_per_token\":3.3").count(), 1);
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ledger_generation_changes_exactly_when_events_change() {
-        let tmp = std::env::temp_dir().join(format!("wyldsh-ui-ledger-gen-{}.jsonl", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-        let cache = Mutex::new(LedgerCache::default());
-        let line = |ts: u64| {
-            format!(
-                "{{\"v\":1,\"ts\":{ts},\"client\":\"cli\",\"project\":\"p\",\"tool\":\"run\",\"ops\":[],\"op_sig\":\"s\",\"jobs\":1,\"builtin\":1,\"external\":0,\"failed\":0,\"timed_out\":0,\"reaped\":0,\"dag\":false,\"web_hits\":0,\"web_cached\":0,\"effective_raw_b\":1,\"web_raw_b\":0,\"sent_b\":1,\"spilled\":false,\"host_spill_risk\":false,\"ms\":1,\"slowest_ms\":1}}\n"
-            )
-        };
-
-        fs::write(&tmp, line(1000)).unwrap();
-        let (e1, g1) = read_events_cached_gen(&tmp, &cache);
-        assert_eq!(e1.len(), 1, "fixture line must parse as a MetricEvent");
-        let (e2, g2) = read_events_cached_gen(&tmp, &cache);
-        assert_eq!(g1, g2, "unchanged ledger keeps its generation");
-        assert!(Arc::ptr_eq(&e1, &e2));
-
-        drop((e1, e2));
-        fs::write(&tmp, format!("{}{}", line(1000), line(2000))).unwrap();
-        let (e3, g3) = read_events_cached_gen(&tmp, &cache);
-        assert_eq!(e3.len(), 2);
-        assert!(g3 > g2, "appended events get a new, larger generation");
-
-        let mut f = fs::OpenOptions::new().append(true).open(&tmp).unwrap();
-        f.write_all(b"{\"v\":1,\"ts\":3000").unwrap();
-        drop(f);
-        let (_, g4) = read_events_cached_gen(&tmp, &cache);
-        let (_, g5) = read_events_cached_gen(&tmp, &cache);
-        assert!(g4 != g3 && g5 != g4, "transient results are never cache-equal");
-
-        let _ = fs::remove_file(&tmp);
-        let (e6, g6) = read_events_cached_gen(&tmp, &cache);
-        assert!(e6.is_empty());
-        assert!(g6 > g5);
-    }
-
-    #[test]
     fn snapshot_exposes_cancelled_metrics_localized_in_all_builtin_locales_and_honest_token_labels() {
         let tmp = std::env::temp_dir().join(format!(
             "wyldsh-ui-cancelled-{}.jsonl",
@@ -2224,16 +2596,15 @@ mod tests {
         srv.stop_and_join();
         let _ = fs::remove_file(&tmp);
 
-        assert_eq!(UI_HTML_TEMPLATE.matches("\"est.measCancelled\":").count(), 3);
+        // Localized in all 3 built-in locales (en, ja, zh) and registered in KNOWN_EN_LOCALE_KEYS.
         assert_eq!(UI_HTML_TEMPLATE.matches("\"trace.detailCancelled\":").count(), 3);
-        assert!(UI_HTML_TEMPLATE.contains("data-i18n=\"est.measCancelled\""));
         assert!(UI_HTML_TEMPLATE.contains("tr(\"trace.detailCancelled\")"));
-        assert!(known_en_locale_keys().contains("est.measCancelled"));
         assert!(known_en_locale_keys().contains("trace.detailCancelled"));
 
+        // Every heuristic token figure in ui.html is honestly labeled as estimated, never measured.
         let lower_html = UI_HTML_TEMPLATE.to_ascii_lowercase();
         assert!(!lower_html.contains("tok measured"));
         assert!(!lower_html.contains("tokens (measured)"));
-        assert!(UI_HTML_TEMPLATE.contains("est. tok"));
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"hero.basis\": \"<b>").count(), 3);
     }
 }

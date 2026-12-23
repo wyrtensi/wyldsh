@@ -271,6 +271,8 @@ pub const AGENTS: &[AgentSpec] = &[
             ClientMatcher::Contains("claude-code"),
             ClientMatcher::Contains("claude_code"),
             ClientMatcher::Contains("claude code"),
+            // The Claude desktop app's name for its agent sessions (Code tab), which run Claude Code.
+            ClientMatcher::Prefix("local-agent-mode-"),
         ],
         runtime_env_rules: &[
             RuntimeEnvRule::RuntimePrefix("CLAUDE_CODE_"),
@@ -1538,6 +1540,8 @@ mod tests {
         assert_eq!(normalize_client("Claude Code"), "claude-code");
         assert_eq!(normalize_client("claude_code_cli"), "claude-code");
         assert_eq!(normalize_client("Claude Desktop"), "claude-desktop");
+        assert_eq!(normalize_client("local-agent-mode-wyldsh"), "claude-code");
+        assert_eq!(normalize_client("local-agent-mode-fastsh"), "claude-code");
         assert_eq!(normalize_client("agy"), "antigravity");
         assert_eq!(normalize_client("agy-cli"), "antigravity");
         assert_eq!(normalize_client("wyldsh-cli"), "cli");

@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -353,6 +354,13 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
     env_max_output_bytes().unwrap_or(default_bytes)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolKind {
+    Run,
+    Batch,
+    Session,
+}
+
 /// Returns the default MCP wire MTU for a normalized client slug.
 /// Antigravity gets `7,500 B` so JSON-RPC escaping overhead never crosses its ~8–10 KB inline
 /// spill cliff; confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
@@ -493,6 +501,38 @@ pub(crate) fn enforce_wire_budget<F: FnMut(usize) -> String>(
     trim_utf8_fence_safe_to_wire_budget(&out, max_wire_bytes)
 }
 
+/// Turn-cost budget planner shared across `run`, `run_batch`, and `session`.
+/// - Explicit `max_output_bytes` always wins (`0` = unlimited).
+/// - `WYLDSH_MAX_OUTPUT_BYTES` / `FASTSH_MAX_OUTPUT_BYTES` env override wins next.
+/// - Base cap preserves Antigravity's conservative 7,500 B (`run`/`session`) and 7,200 B (`batch`)
+///   caps, `8,800 B` for conservative hosts, and `16,384 B` for confirmed large-window hosts.
+/// - Exact-intent lift (`2x` = `32,768 B`) applies ONLY to exact-read commands (`Slice` / `ExactRead`,
+///   or batches where every job is exact-read) on 16 KB hosts; conservative hosts never lift.
+pub fn plan_budget(
+    client: &str,
+    tool: ToolKind,
+    all_exact_read: bool,
+    explicit: Option<usize>,
+    env_override: Option<usize>,
+) -> usize {
+    if let Some(cap) = explicit {
+        return cap;
+    }
+    if let Some(cap) = env_override {
+        return cap;
+    }
+    let base = match tool {
+        ToolKind::Batch if client == "antigravity" => ANTIGRAVITY_BATCH_MTU_BYTES,
+        _ => host_default_run_mtu(client),
+    };
+    match tool {
+        ToolKind::Run | ToolKind::Batch if all_exact_read && base >= DEFAULT_RUN_MAX_OUTPUT_BYTES => {
+            base.saturating_mul(2)
+        }
+        _ => base,
+    }
+}
+
 fn is_wyldsh_overflow_filename(name: &str) -> bool {
     let Some(stem) = name
         .strip_prefix("wyldsh-out-")
@@ -554,11 +594,122 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
     }
 }
 
+pub fn save_overflow_file_registered(
+    text: &str,
+) -> Result<(PathBuf, Option<u64>, usize, usize), std::io::Error> {
+    save_overflow_file_registered_with_writer(|w| w.write_all(text.as_bytes()))
+}
+
+/// Saves `text` without an `@N` handle: for internal files such as `$FILE_<id>` job inputs.
 pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     save_overflow_file_with_writer(|w| w.write_all(text.as_bytes()))
 }
 
-/// Creates a unique spill file and streams its content through `write_fn`, so callers with
+/// Path, `@N` handle, bytes and lines of one saved full output.
+type SavedSpill = (PathBuf, Option<u64>, usize, usize);
+
+thread_local! {
+    /// `Some` while one tool result is being rendered; holds the file it already saved.
+    static SHARED_SPILL: RefCell<Option<Option<SavedSpill>>> = const { RefCell::new(None) };
+}
+
+/// Runs every render pass of ONE tool result (budget retries included) so that they all point at
+/// the same saved file and `@N` handle instead of saving the full output again on each pass.
+pub(crate) fn with_shared_spill<T>(render: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Option<SavedSpill>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARED_SPILL.set(self.0.take());
+        }
+    }
+    let _restore = Restore(SHARED_SPILL.replace(Some(None)));
+    render()
+}
+
+/// Renders a tool result within `cap` raw bytes and, for conservative caps, within the
+/// JSON-escaped wire ceiling (see [`antigravity_wire_cap`]).
+pub(crate) fn render_within_wire<F: FnMut(usize) -> FormattedOutput>(
+    cap: usize,
+    mut render: F,
+) -> FormattedOutput {
+    with_shared_spill(|| {
+        let mut out = render(cap);
+        if let Some(wire_cap) = antigravity_wire_cap(cap) {
+            if json_escaped_len(&out.text) > wire_cap {
+                let mut spilled = out.spilled;
+                out.text = enforce_wire_budget(cap, wire_cap, |b| {
+                    let pass = render(b);
+                    spilled |= pass.spilled;
+                    pass.text
+                });
+                out.spilled = spilled;
+                out.sent_bytes = out.text.len();
+            }
+        }
+        out
+    })
+}
+
+/// Streams content into a unique spill file and registers it as an `@N` handle.
+/// Returns `(path, handle, bytes, lines)`.
+pub fn save_overflow_file_registered_with_writer<F>(
+    write_fn: F,
+) -> Result<(PathBuf, Option<u64>, usize, usize), std::io::Error>
+where
+    F: FnOnce(&mut dyn Write) -> Result<(), std::io::Error>,
+{
+    if let Some(saved) = SHARED_SPILL.with_borrow(|s| s.clone().flatten()) {
+        return Ok(saved);
+    }
+    let mut bytes = 0usize;
+    let mut newlines = 0usize;
+    let mut open_line = false;
+    let path = save_overflow_file_with_writer(|w| {
+        let mut counted = CountingWriter {
+            inner: w,
+            bytes: 0,
+            newlines: 0,
+            open_line: false,
+        };
+        write_fn(&mut counted)?;
+        (bytes, newlines, open_line) = (counted.bytes, counted.newlines, counted.open_line);
+        Ok(())
+    })?;
+    let id = crate::ledger::register_spill(path.clone());
+    let saved = (path, id, bytes, newlines + usize::from(open_line));
+    SHARED_SPILL.with_borrow_mut(|s| {
+        if let Some(slot) = s.as_mut() {
+            *slot = Some(saved.clone());
+        }
+    });
+    Ok(saved)
+}
+
+struct CountingWriter<'a> {
+    inner: &'a mut dyn Write,
+    bytes: usize,
+    newlines: usize,
+    open_line: bool,
+}
+
+impl Write for CountingWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        let done = &buf[..n];
+        self.bytes += n;
+        self.newlines += memchr::memchr_iter(b'\n', done).count();
+        if let Some(&last) = done.last() {
+            self.open_line = last != b'\n';
+        }
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Creates a unique file and streams its content through `write_fn`, so callers with
 /// several pieces (stdout + stderr, batch jobs) never render a full-body copy just to spill it.
 pub fn save_overflow_file_with_writer<F>(write_fn: F) -> Result<PathBuf, std::io::Error>
 where
@@ -738,10 +889,16 @@ pub(crate) fn strip_ansi_only_with_offset(input: &str, split_byte: usize) -> (St
                             closed = true;
                             break;
                         }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            closed = true;
-                            break;
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() {
+                            if bytes[j + 1] == b'\\' {
+                                j += 2;
+                                closed = true;
+                                break;
+                            }
+                            if matches!(bytes[j + 1], b']' | b'P' | b'_' | b'^' | b'X') {
+                                // Stop before a nested string-sequence introducer to prevent O(N * 4096) rescan.
+                                break;
+                            }
                         }
                         if bytes[j] == b'\n' {
                             closed = true;
@@ -1276,10 +1433,496 @@ fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     is_passing_test_shape(trimmed, lower_buf.as_str())
 }
 
-/// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
-/// while preserving 100% of failure/error/panic diagnostics.
-pub fn fold_compact(input: &str) -> String {
+fn decode_clixml_escapes(s: &str) -> String {
+    let mut out = s
+        .replace("_x000D__x000A_", "\n")
+        .replace("_x000A_", "\n")
+        .replace("_x000D_", "")
+        .replace("_x0009_", "\t");
+    if out.contains('&') {
+        out = out
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+    }
+    out
+}
+
+/// Extracts `<S S="Error">...</S>` and `<S S="warning">...</S>` text from a CLIXML `<Objs>` block
+/// while discarding `<Obj S="progress">...</Obj>` and other progress/verbose XML chatter.
+fn extract_clixml_signal_lines(xml: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<S ") {
+        let after_open = &rest[pos + 3..];
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
+        let attrs = &after_open[..gt];
+        let body_start = &after_open[gt + 1..];
+        let Some(close) = body_start.find("</S>") else {
+            break;
+        };
+        let is_signal = attrs.contains("S=\"Error\"")
+            || attrs.contains("S=\"error\"")
+            || attrs.contains("S=\"Warning\"")
+            || attrs.contains("S=\"warning\"");
+        if is_signal {
+            let decoded = decode_clixml_escapes(&body_start[..close]);
+            for line in decoded.lines() {
+                if !line.trim().is_empty() {
+                    kept.push(line.trim_end().to_string());
+                }
+            }
+        }
+        rest = &body_start[close + 4..];
+    }
+    kept
+}
+
+fn is_clixml_start_line(trimmed: &str) -> bool {
+    trimmed.starts_with("#< CLIXML")
+        || (trimmed.starts_with("<Objs ") && trimmed.contains("schemas.microsoft.com/powershell"))
+}
+
+fn is_ps_table_separator(prev_line: &str, sep_line: &str, next_line: Option<&str>) -> bool {
+    let sep_tr = sep_line.trim();
+    if sep_tr.len() < 2 || !sep_tr.bytes().all(|b| b == b'-' || b == b' ' || b == b'\t') {
+        return false;
+    }
+    let dash_tokens: Vec<&str> = sep_tr.split_whitespace().collect();
+    if dash_tokens.is_empty()
+        || !dash_tokens
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b == b'-'))
+        || !dash_tokens.iter().any(|t| t.len() >= 2)
+    {
+        return false;
+    }
+    let prev_tr = prev_line.trim();
+    if prev_tr.is_empty()
+        || prev_tr.starts_with('|')
+        || prev_tr.starts_with('+')
+        || prev_tr.starts_with("---")
+        || prev_tr.bytes().all(|b| b == b'-' || b == b'=' || b == b' ')
+    {
+        return false;
+    }
+    if dash_tokens.len() >= 2 {
+        return true;
+    }
+    // Single-column Format-Table (e.g. `Name\n----\nfoo`): exact underline match + non-empty row.
+    !prev_tr.contains(char::is_whitespace)
+        && prev_tr.chars().count() == dash_tokens[0].len()
+        && prev_tr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && next_line.is_some_and(|n| !n.trim().is_empty())
+}
+
+fn collapse_table_row_whitespace(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut space_run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            space_run += 1;
+        } else {
+            if space_run >= 2 {
+                out.push_str("  ");
+            } else if space_run == 1 {
+                out.push(' ');
+            }
+            space_run = 0;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_ps_at_location_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("At ") else {
+        return false;
+    };
+    let Some((_, after_char)) = rest.split_once(" char:") else {
+        return false;
+    };
+    after_char
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit())
+}
+
+fn is_ps_category_info_line(trimmed: &str) -> bool {
+    let s = trimmed.strip_prefix("+ ").unwrap_or(trimmed).trim_start();
+    s.starts_with("CategoryInfo") && s.contains(':')
+}
+
+fn is_ps_fqid_line(trimmed: &str) -> bool {
+    let s = trimmed.strip_prefix("+ ").unwrap_or(trimmed).trim_start();
+    s.starts_with("FullyQualifiedErrorId") && s.contains(':')
+}
+
+fn is_ps_tilde_underline(trimmed: &str) -> bool {
+    let body = trimmed.strip_prefix('+').unwrap_or(trimmed).trim();
+    body.len() >= 2 && body.bytes().all(|b| b == b'~' || b == b' ') && body.contains('~')
+}
+
+fn extract_ps_error_id(fqid_line: &str) -> Option<String> {
+    let (_, rhs) = fqid_line.split_once(':')?;
+    let id = rhs.trim().split(',').next()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn extract_ps_category_exception(cat_line: &str) -> Option<String> {
+    let (_, rhs) = cat_line.split_once(':')?;
+    let exc = rhs.rsplit(',').next()?.trim();
+    if exc.is_empty() || exc.contains(' ') {
+        None
+    } else {
+        Some(exc.to_string())
+    }
+}
+
+/// Attempts to parse a verbose PowerShell 5.1/NormalView error diagnostic trailer starting at `idx`.
+/// Returns `Some((next_idx, compact_summary))` when a genuine PowerShell error block is matched.
+fn try_fold_ps_error_trailer(lines: &[String], idx: usize) -> Option<(usize, String)> {
+    let first_tr = lines[idx].trim();
+    let starts_at = is_ps_at_location_line(first_tr);
+    let starts_meta = is_ps_category_info_line(first_tr) || is_ps_fqid_line(first_tr);
+    if !starts_at && !starts_meta {
+        return None;
+    }
+
+    let mut location: Option<String> = None;
+    let mut error_id: Option<String> = None;
+    let mut category_exc: Option<String> = None;
+    let mut saw_ps_trailer_evidence = starts_meta;
+    let mut in_meta_continuation = false;
+    let mut stack_frames = 0usize;
+    let mut i = idx;
+
+    if starts_at {
+        location = Some(first_tr.to_string());
+        i += 1;
+    }
+
+    while i < lines.len() {
+        let raw = &lines[i];
+        let tr = raw.trim();
+        if tr.is_empty() {
+            break;
+        }
+        if is_ps_fqid_line(tr) {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = true;
+            if error_id.is_none() {
+                error_id = extract_ps_error_id(tr);
+            }
+            i += 1;
+            continue;
+        }
+        if is_ps_category_info_line(tr) {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = true;
+            if category_exc.is_none() {
+                category_exc = extract_ps_category_exception(tr);
+            }
+            i += 1;
+            continue;
+        }
+        if tr.starts_with("+ ") || tr == "+" {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = !is_ps_tilde_underline(tr);
+            i += 1;
+            continue;
+        }
+        if tr == "ScriptStackTrace:" || tr.starts_with("ScriptStackTrace:") {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = false;
+            i += 1;
+            while i < lines.len() {
+                let frame_tr = lines[i].trim();
+                if frame_tr.starts_with("at ") || frame_tr.starts_with("At ") {
+                    stack_frames += 1;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        // PowerShell wraps long `+ CategoryInfo` / `+ FullyQualifiedErrorId` / `+ <cmd>` lines
+        // at column 80 using leading spaces.
+        if in_meta_continuation
+            && (raw.starts_with("  ") || raw.starts_with('\t'))
+            && !is_ps_at_location_line(tr)
+        {
+            if error_id.is_none() && tr.contains(',') {
+                if let Some(tok) = tr.split(',').next().map(str::trim) {
+                    if !tok.is_empty() && !tok.contains(' ') {
+                        error_id = Some(tok.to_string());
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    if !saw_ps_trailer_evidence || i <= idx {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(id) = error_id.or(category_exc) {
+        parts.push(id);
+    }
+    if let Some(loc) = location {
+        parts.push(loc);
+    }
+    if stack_frames > 0 {
+        parts.push(format!("{stack_frames} stack frame(s) folded"));
+    }
+    let summary = if parts.is_empty() {
+        "[ps error details folded]".to_string()
+    } else {
+        format!("[ps error: {}]", parts.join(" · "))
+    };
+    Some((i, summary))
+}
+
+/// Compacts PowerShell 7 `ConciseView` `Line | ... | ~~~~ | <message>` blocks while keeping
+/// the meaningful error message lines.
+fn try_fold_ps7_concise_block(lines: &[String], idx: usize) -> Option<(usize, Vec<String>)> {
+    if lines[idx].trim() != "Line |" {
+        return None;
+    }
+    let mut i = idx + 1;
+    let mut saw_tilde = false;
+    let mut messages = Vec::new();
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        let Some((lhs, rhs)) = tr.split_once('|') else {
+            break;
+        };
+        let lhs_tr = lhs.trim();
+        let rhs_tr = rhs.trim();
+        if !lhs_tr.is_empty() && lhs_tr.bytes().all(|b| b.is_ascii_digit()) {
+            // Source echo line (`42 | Get-Item ...`)
+            i += 1;
+            continue;
+        }
+        if lhs_tr.is_empty() {
+            if rhs_tr.len() >= 2
+                && rhs_tr.bytes().all(|b| b == b'~' || b == b' ')
+                && rhs_tr.contains('~')
+            {
+                saw_tilde = true;
+                i += 1;
+                continue;
+            }
+            if saw_tilde && !rhs_tr.is_empty() {
+                messages.push(rhs_tr.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if !saw_tilde {
+        return None;
+    }
+    Some((i, messages))
+}
+
+/// Fast check used by `digest.rs` so overflowing PowerShell CLIXML / verbose error outputs
+/// route through `BuildLog` -> `fold_compact`.
+#[allow(dead_code)]
+pub(crate) fn has_powershell_log_signature(text: &str) -> bool {
+    text.contains("#< CLIXML")
+        || text.contains("schemas.microsoft.com/powershell")
+        || (text.contains(" char:")
+            && (text.contains("CategoryInfo") || text.contains("FullyQualifiedErrorId")))
+}
+
+/// Compacts Windows PowerShell / pwsh noise while preserving meaningful output and error messages:
+/// - strips `#< CLIXML` progress XML (preserving embedded error/warning strings),
+/// - removes `Format-Table` dash separator lines and collapses excessive horizontal padding / blanks,
+/// - collapses verbose `At line:...` / `CategoryInfo` / `FullyQualifiedErrorId` / `ScriptStackTrace`
+///   blocks into a single concise summary line.
+pub(crate) fn compact_powershell_noise<'a>(input: &'a str) -> Cow<'a, str> {
+    if input.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    let may_have_ps_noise = input.contains("#< CLIXML")
+        || input.contains("schemas.microsoft.com/powershell")
+        || input.contains("CategoryInfo")
+        || input.contains("FullyQualifiedErrorId")
+        || input.contains(" char:")
+        || input.contains("Line |")
+        || input.contains("--");
+    if !may_have_ps_noise {
+        return Cow::Borrowed(input);
+    }
+
+    // Pass 1: Strip `#< CLIXML` progress blocks, expanding any embedded Error/Warning strings.
     let raw_lines: Vec<&str> = input.lines().collect();
+    let mut stage1: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let tr = raw_lines[i].trim();
+        if is_clixml_start_line(tr) {
+            changed = true;
+            let mut xml = String::new();
+            if let Some(after) = tr.strip_prefix("#< CLIXML") {
+                let after_tr = after.trim();
+                if !after_tr.is_empty() {
+                    xml.push_str(after_tr);
+                }
+                i += 1;
+                if xml.is_empty()
+                    && i < raw_lines.len()
+                    && raw_lines[i].trim_start().starts_with("<Objs")
+                {
+                    xml.push_str(raw_lines[i]);
+                    i += 1;
+                }
+            } else {
+                xml.push_str(raw_lines[i]);
+                i += 1;
+            }
+            while !xml.is_empty()
+                && !xml.contains("</Objs>")
+                && !xml.contains("/>")
+                && i < raw_lines.len()
+            {
+                xml.push('\n');
+                xml.push_str(raw_lines[i]);
+                i += 1;
+            }
+            stage1.extend(extract_clixml_signal_lines(&xml));
+            continue;
+        }
+        stage1.push(raw_lines[i].to_string());
+        i += 1;
+    }
+
+    // Pass 2: Fold `Format-Table` separators/padding and verbose PowerShell error stack blocks.
+    let mut out: Vec<String> = Vec::with_capacity(stage1.len());
+    let mut in_ps_table = false;
+    let mut i = 0usize;
+    while i < stage1.len() {
+        let line = &stage1[i];
+        let tr = line.trim();
+
+        if !tr.is_empty() {
+            if let Some((next_i, summary)) = try_fold_ps_error_trailer(&stage1, i) {
+                in_ps_table = false;
+                changed = true;
+                out.push(summary);
+                i = next_i;
+                continue;
+            }
+            if let Some((next_i, msgs)) = try_fold_ps7_concise_block(&stage1, i) {
+                in_ps_table = false;
+                changed = true;
+                out.extend(msgs);
+                i = next_i;
+                continue;
+            }
+        }
+
+        if let Some(prev) = out.last() {
+            let next_line = stage1.get(i + 1).map(String::as_str);
+            if is_ps_table_separator(prev, line, next_line) {
+                let compact_hdr = collapse_table_row_whitespace(prev);
+                if let Some(last) = out.last_mut() {
+                    *last = compact_hdr;
+                }
+                in_ps_table = true;
+                changed = true;
+                i += 1;
+                continue;
+            }
+        }
+
+        if in_ps_table {
+            if tr.is_empty() {
+                in_ps_table = false;
+                out.push(String::new());
+                i += 1;
+                continue;
+            }
+            // If the next line starts a new Format-Table header+separator, emit this line as-is
+            // so the next iteration recognizes it as the new table header.
+            if stage1.get(i + 1).is_some_and(|nxt| {
+                is_ps_table_separator(line, nxt, stage1.get(i + 2).map(String::as_str))
+            }) {
+                in_ps_table = false;
+                out.push(line.clone());
+                i += 1;
+                continue;
+            }
+            let compact_row = collapse_table_row_whitespace(line);
+            if compact_row != *line {
+                changed = true;
+            }
+            out.push(compact_row);
+            i += 1;
+            continue;
+        }
+
+        out.push(line.clone());
+        i += 1;
+    }
+
+    if !changed {
+        return Cow::Borrowed(input);
+    }
+
+    // Normalize excess blank lines introduced/left behind by PowerShell tables or stripped CLIXML.
+    let mut normalized: Vec<String> = Vec::with_capacity(out.len());
+    let mut prev_blank = true; // trim leading blank lines
+    for line in out {
+        if line.trim().is_empty() {
+            if !prev_blank {
+                normalized.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            normalized.push(line);
+            prev_blank = false;
+        }
+    }
+    while normalized.last().is_some_and(|l| l.is_empty()) {
+        normalized.pop();
+    }
+
+    let mut joined = normalized.join("\n");
+    if input.ends_with('\n') && !joined.is_empty() {
+        joined.push('\n');
+    }
+    Cow::Owned(joined)
+}
+
+/// Deterministic CLI noise compressor: folds verbose build/test chatter, PowerShell noise
+/// (`Format-Table` padding/dividers, `CLIXML` progress, verbose error trailers), and exact
+/// duplicates while preserving 100% of failure/error/panic diagnostics.
+pub fn fold_compact(input: &str) -> String {
+    let ps_cleaned = compact_powershell_noise(input);
+    let raw_lines: Vec<&str> = ps_cleaned.lines().collect();
     if raw_lines.is_empty() {
         return String::new();
     }
@@ -1289,6 +1932,16 @@ pub fn fold_compact(input: &str) -> String {
     let mut i = 0;
     while i < raw_lines.len() {
         let trimmed = raw_lines[i].trim();
+
+        if trimmed.is_empty() {
+            while i < raw_lines.len() && raw_lines[i].trim().is_empty() {
+                i += 1;
+            }
+            if !out.is_empty() && i < raw_lines.len() {
+                out.push(String::new());
+            }
+            continue;
+        }
 
         if is_build_chatter_buf(trimmed, &mut lower_buf) {
             let start = i;
@@ -1786,6 +2439,54 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
     fit_head_tail_with_note(text, max_bytes, note)
 }
 
+fn close_unclosed_fence_str(s: &str) -> Cow<'_, str> {
+    if let Some((_, close)) = scan_unclosed_fence(s) {
+        let trimmed = s.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            Cow::Owned(close)
+        } else {
+            Cow::Owned(format!("{trimmed}\n{close}"))
+        }
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+fn close_unclosed_fence(s: String) -> String {
+    match close_unclosed_fence_str(&s) {
+        Cow::Borrowed(_) => s,
+        Cow::Owned(closed) => closed,
+    }
+}
+
+/// Strict final envelope guard for error messages, session envelopes, and lists:
+/// enforces valid UTF-8, balanced Markdown fences, and `len() <= max_bytes` (when > 0)
+/// without creating spill files for tiny envelopes. Caps at or below the conservative MTU also
+/// stay within the JSON-escaped wire ceiling (see [`antigravity_wire_cap`]).
+pub fn cap_strict_envelope(text: String, max_bytes: usize) -> String {
+    let capped = cap_strict_envelope_raw(text, max_bytes);
+    match antigravity_wire_cap(max_bytes) {
+        Some(wire_cap) if json_escaped_len(&capped) > wire_cap => {
+            trim_utf8_fence_safe_to_wire_budget(&capped, wire_cap)
+        }
+        _ => capped,
+    }
+}
+
+fn cap_strict_envelope_raw(text: String, max_bytes: usize) -> String {
+    let cleaned = strip_ansi(&text);
+    if max_bytes == 0 {
+        return close_unclosed_fence_str(&cleaned).into_owned();
+    }
+    if cleaned.len() <= max_bytes {
+        let closed = close_unclosed_fence_str(&cleaned);
+        if closed.len() <= max_bytes {
+            return closed.into_owned();
+        }
+    }
+    fit_head_utf8_fence_safe(&cleaned, max_bytes)
+}
+
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     // No ESC byte or bare `\r`: reuse the owned input instead of copying it.
     let cleaned = if text.as_bytes().contains(&0x1b) || has_bare_cr(&text) {
@@ -1793,14 +2494,28 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     } else {
         text
     };
-    if max_bytes == 0 || cleaned.len() <= max_bytes {
-        return cleaned;
+    if max_bytes == 0 {
+        return close_unclosed_fence(cleaned);
     }
-    let saved_note = match save_overflow_file(&cleaned) {
-        Ok(p) => format!(
-            "full output saved to: {} — inspect with rg/head/slice",
-            p.display()
-        ),
+    if cleaned.len() <= max_bytes {
+        let closed = close_unclosed_fence_str(&cleaned);
+        if closed.len() <= max_bytes {
+            return closed.into_owned();
+        }
+        return fit_head_utf8_fence_safe(&cleaned, max_bytes);
+    }
+    let saved_note = match save_overflow_file_registered(&cleaned) {
+        Ok((p, Some(id), bytes, lines)) => {
+            let total_lines = lines.max(1);
+            let end = 200usize.min(total_lines);
+            format!(
+                "spilled {bytes}B, {lines} lines → @{id} · next: slice @{id}:1-{end} · grep: rg -n PAT @{id} · file: {}",
+                p.display()
+            )
+        }
+        Ok((p, None, bytes, lines)) => {
+            format!("spilled {bytes}B, {lines} lines · file: {}", p.display())
+        }
         Err(e) => format!("failed to save full output: {e}"),
     };
     truncate_head_tail_strict(&cleaned, max_bytes, &saved_note)
@@ -1835,6 +2550,10 @@ impl OutputCodec {
         )
     }
 
+    pub(crate) fn is_exact_read(&self) -> bool {
+        matches!(self, OutputCodec::Slice | OutputCodec::ExactRead { .. })
+    }
+
     fn preserve_warnings(&self) -> bool {
         matches!(
             self,
@@ -1851,7 +2570,7 @@ pub(crate) fn resolve_compact_for_codec(explicit: Option<bool>, codec: &OutputCo
     explicit.unwrap_or(matches!(codec, OutputCodec::BuildLog { .. }))
 }
 
-fn split_shell_top_level(cmd: &str, split_pipes: bool) -> Vec<&str> {
+pub(crate) fn split_shell_top_level(cmd: &str, split_pipes: bool) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -1943,7 +2662,7 @@ fn split_shell_top_level(cmd: &str, split_pipes: bool) -> Vec<&str> {
     parts
 }
 
-fn tokenize_stage_without_redirects(stage: &str) -> Vec<String> {
+pub(crate) fn tokenize_stage_without_redirects(stage: &str) -> Vec<String> {
     let mut raw_tokens: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_single = false;
@@ -2071,7 +2790,7 @@ fn is_env_assignment_tok(tok: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn normalize_cmd_verb(raw: &str) -> String {
+pub(crate) fn normalize_cmd_verb(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
     let low = base.to_ascii_lowercase();
     low.strip_suffix(".exe")
@@ -2109,7 +2828,7 @@ fn args_request_warnings(args: &[String], env_has_warnings: bool) -> bool {
     false
 }
 
-fn first_subcommand_skipping<'a>(
+pub(crate) fn first_subcommand_skipping<'a>(
     args: &'a [String],
     flags_with_val: &[&str],
 ) -> Option<(usize, &'a str)> {
@@ -2132,18 +2851,14 @@ fn first_subcommand_skipping<'a>(
     None
 }
 
-pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
+fn final_stage_verb_and_args(cmd: &str) -> Option<(String, Vec<String>, bool)> {
     let cmds = split_shell_top_level(cmd, false);
-    let Some(&last_cmd) = cmds.last() else {
-        return OutputCodec::Auto;
-    };
+    let &last_cmd = cmds.last()?;
     let stages = split_shell_top_level(last_cmd, true);
-    let Some(&final_stage) = stages.last() else {
-        return OutputCodec::Auto;
-    };
+    let &final_stage = stages.last()?;
     let tokens = tokenize_stage_without_redirects(final_stage);
     if tokens.is_empty() {
-        return OutputCodec::Auto;
+        return None;
     }
 
     let mut idx = 0usize;
@@ -2157,7 +2872,7 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
             idx += 1;
         }
         if idx >= tokens.len() {
-            return OutputCodec::Auto;
+            return None;
         }
         let v = normalize_cmd_verb(&tokens[idx]);
         match v.as_str() {
@@ -2197,7 +2912,8 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
             "timeout" => {
                 idx += 1;
                 while idx < tokens.len() && tokens[idx].starts_with('-') {
-                    let take_val = matches!(tokens[idx].as_str(), "-k" | "-s" | "--kill-after" | "--signal");
+                    let take_val =
+                        matches!(tokens[idx].as_str(), "-k" | "-s" | "--kill-after" | "--signal");
                     idx += if take_val { 2 } else { 1 };
                 }
                 if idx < tokens.len() {
@@ -2208,11 +2924,25 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
         }
     }
     if idx >= tokens.len() {
-        return OutputCodec::Auto;
+        return None;
     }
 
     let verb = normalize_cmd_verb(&tokens[idx]);
-    let args = &tokens[idx + 1..];
+    let args = tokens[idx + 1..].to_vec();
+    Some((verb, args, env_has_warnings))
+}
+
+pub(crate) fn is_powershell_cmd(cmd: &str) -> bool {
+    crate::ps_worker::detect_powershell(cmd).is_some()
+        || final_stage_verb_and_args(cmd)
+            .is_some_and(|(verb, _, _)| matches!(verb.as_str(), "powershell" | "pwsh"))
+}
+
+pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
+    let Some((verb, args_vec, env_has_warnings)) = final_stage_verb_and_args(cmd) else {
+        return OutputCodec::Auto;
+    };
+    let args = args_vec.as_slice();
 
     match verb.as_str() {
         "slice" => OutputCodec::Slice,
@@ -2444,12 +3174,39 @@ impl<'a> StreamBody<'a> {
         cmd: Option<&str>,
         codec: &OutputCodec,
     ) -> Self {
+        Self::from_run_for_codec_full(out, compact_opt, cmd, codec, true)
+    }
+
+    fn from_run_for_codec_full(
+        out: &'a RunOutput,
+        compact_opt: Option<bool>,
+        cmd: Option<&str>,
+        codec: &OutputCodec,
+        allow_opt_in_summary: bool,
+    ) -> Self {
         let compact = resolve_compact_for_codec(compact_opt, codec);
         let is_exact = codec.is_exact();
         let fold_stdout = compact && !is_exact;
         let fold_diff_locks = should_fold_git_diff_locks(cmd, compact_opt, codec);
+        // Honor explicit `compact == Some(false)` opt-out; otherwise auto-compact PowerShell noise
+        // for both direct `powershell`/`pwsh` invocations and warm `ps_worker` commands.
+        let auto_compact_ps =
+            compact_opt != Some(false) && cmd.is_some_and(is_powershell_cmd);
+        let opt_in_summary = if allow_opt_in_summary
+            && compact_opt == Some(true)
+            && out.source_ref.is_none()
+        {
+            cmd.and_then(crate::output_summary::OptInSummary::classify)
+        } else {
+            None
+        };
         let redact = redaction_enabled();
-        let clean_stream = |raw: &'a str, do_fold: bool, preserve_cr: bool, fold_locks: bool| -> Cow<'a, str> {
+        let clean_stream = |raw: &'a str,
+                            do_fold: bool,
+                            preserve_cr: bool,
+                            fold_locks: bool,
+                            ps_auto: bool|
+         -> Cow<'a, str> {
             if raw.is_empty() {
                 return Cow::Borrowed("");
             }
@@ -2458,8 +3215,21 @@ impl<'a> StreamBody<'a> {
             } else {
                 strip_ansi_cow(raw)
             };
-            let folded = if do_fold {
+            let folded = if let Some(summary) = opt_in_summary {
+                if let Some(short) = summary.render(&cleaned) {
+                    Cow::Owned(short)
+                } else if do_fold {
+                    Cow::Owned(fold_compact(&cleaned))
+                } else {
+                    cleaned
+                }
+            } else if do_fold {
                 Cow::Owned(fold_compact(&cleaned))
+            } else if ps_auto {
+                match compact_powershell_noise(&cleaned) {
+                    Cow::Borrowed(_) => cleaned,
+                    Cow::Owned(compacted) => Cow::Owned(compacted),
+                }
             } else if fold_locks {
                 Cow::Owned(fold_noisy_git_diff(&cleaned))
             } else {
@@ -2472,8 +3242,14 @@ impl<'a> StreamBody<'a> {
             }
         };
         Self {
-            stdout: clean_stream(&out.stdout, fold_stdout, is_exact, fold_diff_locks),
-            stderr: clean_stream(&out.stderr, compact, false, false),
+            stdout: clean_stream(
+                &out.stdout,
+                fold_stdout,
+                is_exact,
+                fold_diff_locks,
+                auto_compact_ps && !is_exact,
+            ),
+            stderr: clean_stream(&out.stderr, compact, false, false, auto_compact_ps),
         }
     }
 
@@ -2579,6 +3355,42 @@ impl<'a> StreamBody<'a> {
     }
 }
 
+/// Lines of the cached document that come before `body`, the part a filtered `fetch`
+/// (`--section`, `--lines`) printed, so jump hints name lines of the document. 0 if `body` is
+/// not a run of document lines (`--find`, `--query`) or its place is ambiguous.
+fn filtered_line_offset(src: &SourceRef, body: &str) -> usize {
+    const PROBE_LINES: usize = 64;
+    let Some(full) = web::read_cached_display_body(
+        &src.url,
+        src.kind == "raw",
+        src.keep_links,
+        src.cache_path.as_deref(),
+    ) else {
+        return 0;
+    };
+    let shown = ["\n\n[showing lines ", "\n\n[truncated at "]
+        .iter()
+        .filter_map(|note| body.rfind(note))
+        .min()
+        .map_or(body, |end| &body[..end]);
+    let doc: Vec<&str> = full.lines().collect();
+    let part: Vec<&str> = shown.lines().collect();
+    if part.is_empty() || part.len() > doc.len() {
+        return 0;
+    }
+    let probe = &part[..part.len().min(PROBE_LINES)];
+    let mut starts: Vec<usize> = (0..=doc.len() - part.len())
+        .filter(|&at| doc[at..].starts_with(probe))
+        .collect();
+    if starts.len() > 1 {
+        starts.retain(|&at| doc[at..].starts_with(&part));
+    }
+    match starts[..] {
+        [only] => only,
+        _ => 0,
+    }
+}
+
 pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
     let hint = JumpHint::Web {
         url: src.url.clone(),
@@ -2599,10 +3411,16 @@ pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> S
                 digest::extract_query_chunks(body, q, budget, kind_hint, 0, &hint)
             }
         } else {
-            digest::extract_query_chunks(body, q, budget, kind_hint, 0, &hint)
+            let offset = filtered_line_offset(src, body);
+            digest::extract_query_chunks(body, q, budget, kind_hint, offset, &hint)
         }
     } else {
-        digest::smart_digest(body, budget, kind_hint, 0, &hint)
+        let offset = if src.filtered {
+            filtered_line_offset(src, body)
+        } else {
+            0
+        };
+        digest::smart_digest(body, budget, kind_hint, offset, &hint)
     };
     if budget > 0 && rendered.len() > budget {
         fit_utf8_fence_safe(&rendered, budget, CutMode::HeadTail)
@@ -2664,20 +3482,38 @@ pub fn format_capped_run_measured_for_cmd_opt(
     let raw_bytes = body_len + sep_len + timing_footer.len();
 
     if max_bytes == 0 || raw_bytes <= max_bytes {
-        let mut text = streams.render_combined();
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
+        let body_raw = streams.render_combined();
+        let body_closed = close_unclosed_fence_str(&body_raw);
+        let need_sep = !body_closed.is_empty() && !body_closed.ends_with('\n');
+        let total_len = body_closed.len() + usize::from(need_sep) + timing_footer.len();
+        if max_bytes == 0 || total_len <= max_bytes {
+            let mut text = String::with_capacity(total_len);
+            text.push_str(&body_closed);
+            if need_sep {
+                text.push('\n');
+            }
+            text.push_str(&timing_footer);
+            let sent_bytes = text.len();
+            return FormattedOutput {
+                text,
+                raw_bytes,
+                sent_bytes,
+                spilled: false,
+            };
         }
-        text.push_str(&timing_footer);
-        let sent_bytes = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes,
-            sent_bytes,
-            spilled: false,
-        };
     }
 
+    // Oversized opt-in summaries must not replace the source of line-addressed spills.
+    let streams = if compact == Some(true)
+        && out.source_ref.is_none()
+        && cmd
+            .and_then(crate::output_summary::OptInSummary::classify)
+            .is_some()
+    {
+        StreamBody::from_run_for_codec_full(out, Some(false), cmd, &codec, false)
+    } else {
+        streams
+    };
     let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() {
         timing_footer.clone()
@@ -2736,11 +3572,23 @@ pub fn format_capped_run_measured_for_cmd_opt(
     }
 }
 
-fn spill_footer_for_hint(hint: &JumpHint) -> String {
+fn spill_footer_for_hint(hint: &JumpHint, next_start: usize) -> String {
     match hint {
         JumpHint::SpillFile {
             path,
             is_batch: false,
+            handle: Some(id),
+            bytes,
+            lines,
+        } => format!(
+            "\n{}",
+            crate::ledger::format_spill_footer(*id, *bytes, *lines, next_start, path)
+        ),
+        JumpHint::SpillFile {
+            path,
+            is_batch: false,
+            handle: None,
+            ..
         } => format!("\n[full output saved to: {path}]"),
         _ => String::new(),
     }
@@ -3019,9 +3867,10 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
     }
 
-    let spill_footer = spill_footer_for_hint(hint);
+    let initial_spill_footer = spill_footer_for_hint(hint, 1);
     let cursor_cap = (budget / 4).clamp(96, 360);
-    let mut reserve = spill_footer.len() + cursor_cap.min(180) + 8;
+    let mut reserve = initial_spill_footer.len() + cursor_cap.min(180) + 8;
+    let mut fitting: Option<String> = None;
 
     for _ in 0..5 {
         let body_cap = budget.saturating_sub(reserve);
@@ -3079,19 +3928,26 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                 take_lossless_line_prefix(&lines_with_eol[..trimmed_kept], body_cap);
             body = rebuilt;
         }
+        let spill_footer = spill_footer_for_hint(hint, eff_kept.saturating_add(1));
         let candidate = join_body_and_footer(&body, &cursor, &spill_footer);
         let footer_len = candidate.len().saturating_sub(body.len());
         if candidate.len() <= budget {
             // If we left noticeable slack because initial reserve was conservative, tighten once.
             let slack = budget - candidate.len();
-            if slack > 128 && reserve > footer_len + 6 {
+            if slack > 48 && reserve > footer_len + 6 {
                 reserve = footer_len + 6;
+                fitting = Some(candidate);
                 continue;
             }
             return candidate;
         }
         reserve = footer_len + 12;
     }
+    if let Some(candidate) = fitting {
+        return candidate;
+    }
+
+    let spill_footer = initial_spill_footer;
 
     let footer = if spill_footer.is_empty() {
         "[slice output truncated]".to_string()
@@ -3244,8 +4100,8 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
     let file_prefixed = is_grep_file_prefixed(&lines);
-    let spill_footer = spill_footer_for_hint(hint);
-    let usable = budget.saturating_sub(spill_footer.len());
+    let est_spill_footer = spill_footer_for_hint(hint, total_lines.max(1));
+    let usable = budget.saturating_sub(est_spill_footer.len());
     if usable < 48 {
         return fit_head_utf8_fence_safe(text, budget);
     }
@@ -3294,6 +4150,7 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     } else {
         ""
     };
+    let spill_footer = spill_footer_for_hint(hint, kept.saturating_add(1));
     let out = join_body_and_footer(&body, active_summary, &spill_footer);
     if out.len() > budget {
         let without_spill = join_body_and_footer(&body, active_summary, "");
@@ -3320,20 +4177,20 @@ fn format_exact_read_overflow(
     let lines_with_eol = split_lines_with_eol(text);
     let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
-    let spill_footer = spill_footer_for_hint(hint);
+    let initial_spill_footer = spill_footer_for_hint(hint, total_lines.max(1));
 
     // Reserve `continue: slice` + spill path FIRST. Optional summary slack (`min(budget/5, 420)`)
     // is reserved only when the budget has comfortable room for real body content + base footer;
     // if the combined candidate overflows, the summary is ALWAYS dropped first.
     let summary_slack_cap = (budget / 5).min(420);
-    let base_reserve_est = spill_footer.len() + 96;
+    let base_reserve_est = initial_spill_footer.len() + 96;
     let mut want_summary = matches!(kind, ExactReadKind::Cat | ExactReadKind::Diff)
         && summary_slack_cap >= 64
         && budget >= base_reserve_est + summary_slack_cap + 64;
     let mut reserve = if want_summary {
         base_reserve_est + summary_slack_cap
     } else {
-        spill_footer.len() + 112
+        initial_spill_footer.len() + 112
     };
 
     for _ in 0..4 {
@@ -3341,12 +4198,13 @@ fn format_exact_read_overflow(
         if body_cap < 16 {
             if want_summary {
                 want_summary = false;
-                reserve = spill_footer.len() + 96;
+                reserve = initial_spill_footer.len() + 96;
                 continue;
             }
             break;
         }
         let (kept, body) = take_lossless_line_prefix(&lines_with_eol, body_cap);
+        let spill_footer = spill_footer_for_hint(hint, kept.saturating_add(1));
         let rem = total_lines.saturating_sub(kept);
         let base_marker = if rem == 0 {
             String::new()
@@ -3436,7 +4294,7 @@ fn format_exact_read_overflow(
     if let (ExactReadKind::Cat, Some(file)) = (kind, single_file) {
         let target = shell_quote_slice_target(file, 1, total_lines);
         let min_marker = format!("[truncated at L0/{total_lines} — continue: slice {target}]");
-        let min_with_spill = format!("{min_marker}{spill_footer}");
+        let min_with_spill = format!("{min_marker}{initial_spill_footer}");
         if min_with_spill.len() <= budget {
             return BudgetFrame {
                 header: "",
@@ -3453,7 +4311,7 @@ fn format_exact_read_overflow(
     BudgetFrame {
         header: "",
         body: text.trim_end_matches('\n'),
-        footer: &format!("\n[truncated]{spill_footer}"),
+        footer: &format!("\n[truncated]{initial_spill_footer}"),
     }
     .render(budget, CutMode::Head)
 }
@@ -3527,7 +4385,7 @@ fn digest_local_output_with_codec(
             } else {
                 fit_head_utf8_fence_safe(stderr_part, stderr_cap)
             };
-            let spill_footer = spill_footer_for_hint(hint);
+            let spill_footer = spill_footer_for_hint(hint, 1);
             let stdout_budget = budget.saturating_sub(
                 stderr_rendered.len() + marker.len() + spill_footer.len() + 2,
             );
@@ -3562,8 +4420,12 @@ fn digest_local_output_with_codec(
     }
 
     let is_build_log_cmd = matches!(codec, OutputCodec::BuildLog { .. });
-    let kind_hint = if exit_failed || is_build_log_cmd {
+    // "log" is only for known build and test tools. Any other failed command prints ordinary text
+    // whose start and end matter as much as its error lines.
+    let kind_hint = if is_build_log_cmd {
         Some("log")
+    } else if exit_failed {
+        Some("failed")
     } else {
         None
     };
@@ -3595,7 +4457,7 @@ fn digest_local_output_with_codec(
             let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
             let stdout_rendered = if stdout_part.len() <= stdout_budget {
                 stdout_part.trim_end_matches('\n').to_string()
-            } else if is_build_log_cmd || stdout_errs > 0 {
+            } else if is_build_log_cmd {
                 digest::digest_build_log_strict(
                     stdout_part,
                     stdout_budget,
@@ -3607,7 +4469,7 @@ fn digest_local_output_with_codec(
                 digest::smart_digest_with_policy(
                     stdout_part,
                     stdout_budget,
-                    kind_hint,
+                    kind_hint.or((stdout_errs > 0).then_some("failed")),
                     line_offset,
                     hint,
                     log_policy,
@@ -3655,7 +4517,7 @@ fn digest_local_output_with_codec(
             };
             let stderr_rendered = if stderr_part.len() <= stderr_budget && !fold_stderr_warns {
                 stderr_part.trim_end_matches('\n').to_string()
-            } else if is_build_log_cmd || exit_failed {
+            } else if is_build_log_cmd {
                 digest::digest_build_log_strict(
                     stderr_part,
                     stderr_budget,
@@ -3667,7 +4529,7 @@ fn digest_local_output_with_codec(
                 digest::smart_digest_with_policy(
                     stderr_part,
                     stderr_budget,
-                    Some("log"),
+                    Some("failed"),
                     stderr_line_offset,
                     stderr_hint,
                     stderr_policy,
@@ -3711,7 +4573,7 @@ fn digest_local_output_with_codec(
                     digest::smart_digest_with_policy(
                         stderr_part,
                         budget.saturating_sub(10),
-                        Some("log"),
+                        kind_hint.or(Some("failed")),
                         stderr_line_offset,
                         hint,
                         log_policy,
@@ -3755,10 +4617,11 @@ fn digest_local_output_with_codec(
     if let JumpHint::SpillFile {
         path,
         is_batch: false,
+        ..
     } = hint
     {
         if !rendered.contains(path.as_str()) {
-            let spill_line = format!("\n[full output saved to: {path}]");
+            let spill_line = spill_footer_for_hint(hint, 1);
             if rendered.len() + spill_line.len() <= budget {
                 rendered.push_str(&spill_line);
             } else if budget > spill_line.len() + 24 {
@@ -3793,13 +4656,16 @@ fn digest_for_run_with_codec(
         render_source_ref(src, &body, body_budget)
     } else {
         // Stream stdout/stderr straight into the spill file (no full-body render copy).
-        let hint = match save_overflow_file_with_writer(|w| {
+        let hint = match save_overflow_file_registered_with_writer(|w| {
             streams.write_combined_to(w)?;
             Ok(())
         }) {
-            Ok(p) => JumpHint::SpillFile {
+            Ok((p, id, bytes, lines)) => JumpHint::SpillFile {
                 path: p.display().to_string(),
                 is_batch: false,
+                handle: id,
+                bytes,
+                lines,
             },
             Err(_) => JumpHint::None,
         };
@@ -4126,17 +4992,46 @@ pub fn format_budgeted_batch_measured_opt(
     }
     let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
 
+    // Keep batch spill offsets and the saved file on the same original lines when an opt-in
+    // summary is active and the batch still overflows.
+    let compact_enabled = compact == Some(true);
+    let n_jobs = jobs.len().min(batch.results.len());
+    if compact_enabled && total_budget > 0 {
+        let overhead = headers.iter().take(n_jobs).map(String::len).sum::<usize>()
+            + footers.iter().take(n_jobs).map(String::len).sum::<usize>()
+            + n_jobs.saturating_sub(1) * 2
+            + batch_footer.len();
+        if overhead + streams_list.iter().take(n_jobs).map(StreamBody::combined_len).sum::<usize>()
+            > total_budget
+        {
+            for (i, job) in jobs.iter().take(n_jobs).enumerate() {
+                if let Some(Ok(run)) = batch.results.get(i) {
+                    if run.source_ref.is_none()
+                        && crate::output_summary::OptInSummary::classify(&job.cmd).is_some()
+                    {
+                        streams_list[i] = StreamBody::from_run_for_codec_full(
+                            run,
+                            Some(false),
+                            Some(job.cmd.as_str()),
+                            &codecs[i],
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
-    let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len()).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
+    let raw_len: usize = headers.iter().take(n_jobs).map(|h| h.len()).sum::<usize>()
+        + body_lens.iter().take(n_jobs).sum::<usize>()
+        + footers.iter().take(n_jobs).map(|f| f.len()).sum::<usize>()
+        + n_jobs.saturating_sub(1) * 2
         + batch_footer.len();
 
     // Intra-batch dedup (`[same as #k]`) for byte-identical successful jobs and identical
     // non-skipped validation errors: applied ONLY when `compact == Some(true)` or under batch
     // overflow, never altering fitting default (`compact != Some(true)`) output.
-    let compact_enabled = compact == Some(true);
     let mut dup_of: Vec<Option<usize>> = vec![None; streams_list.len()];
     let use_batch_dedup = compact_enabled || (total_budget > 0 && raw_len > total_budget);
     if use_batch_dedup {
@@ -4183,7 +5078,7 @@ pub fn format_budgeted_batch_measured_opt(
 
     let assemble_with = |hdrs: &[String], cur_bodies: &[String], extra_note: Option<&str>| -> String {
         let mut out = String::new();
-        for i in 0..jobs.len() {
+        for i in 0..n_jobs {
             if i > 0 {
                 out.push_str("\n\n");
             }
@@ -4208,17 +5103,18 @@ pub fn format_budgeted_batch_measured_opt(
     if total_budget == 0 || raw_len <= total_budget {
         // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
         // (combined bodies always end with `\n` when non-empty).
-        let full_uncollapsed_len = headers.iter().map(|h| h.len()).sum::<usize>()
-            + body_lens.iter().sum::<usize>()
-            + footers.iter().map(|f| f.len()).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
+        let full_uncollapsed_len = headers.iter().take(n_jobs).map(|h| h.len()).sum::<usize>()
+            + body_lens.iter().take(n_jobs).sum::<usize>()
+            + footers.iter().take(n_jobs).map(|f| f.len()).sum::<usize>()
+            + n_jobs.saturating_sub(1) * 2
             + batch_footer.len();
         let mut text = String::with_capacity(raw_len);
-        for i in 0..jobs.len() {
+        for i in 0..n_jobs {
             if i > 0 {
                 text.push_str("\n\n");
             }
             text.push_str(&headers[i]);
+            let body_start = text.len();
             if compact_enabled {
                 if let Some(k) = dup_of.get(i).copied().flatten() {
                     text.push_str(&format!("[same as #{}]\n", k + 1));
@@ -4228,16 +5124,28 @@ pub fn format_budgeted_batch_measured_opt(
             } else {
                 streams_list[i].push_combined_into(&mut text);
             }
+            // Close a fence the job left open so it cannot swallow its footer or later jobs.
+            let closed = match close_unclosed_fence_str(&text[body_start..]) {
+                Cow::Owned(closed) => Some(closed),
+                Cow::Borrowed(_) => None,
+            };
+            if let Some(closed) = closed {
+                text.truncate(body_start);
+                text.push_str(&closed);
+                text.push('\n');
+            }
             text.push_str(&footers[i]);
         }
         text.push_str(&batch_footer);
-        let len = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes: full_uncollapsed_len.max(len),
-            sent_bytes: len,
-            spilled: false,
-        };
+        if total_budget == 0 || text.len() <= total_budget {
+            let len = text.len();
+            return FormattedOutput {
+                text,
+                raw_bytes: full_uncollapsed_len.max(len),
+                sent_bytes: len,
+                spilled: false,
+            };
+        }
     }
 
     // Record exact 0-based line offset of each job body, then stream raw output straight
@@ -4253,9 +5161,9 @@ pub fn format_budgeted_batch_measured_opt(
             }
         })
         .collect();
-    let mut job_line_offsets = Vec::with_capacity(jobs.len());
+    let mut job_line_offsets = Vec::with_capacity(n_jobs);
     let mut cur_lines = 0usize;
-    for i in 0..jobs.len() {
+    for i in 0..n_jobs {
         if i > 0 {
             cur_lines += 2;
         }
@@ -4264,13 +5172,13 @@ pub fn format_budgeted_batch_measured_opt(
         cur_lines += streams_list[i].combined_line_count();
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
-    let raw_full_bytes = spill_headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len()).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
+    let raw_full_bytes = spill_headers.iter().take(n_jobs).map(|h| h.len()).sum::<usize>()
+        + body_lens.iter().take(n_jobs).sum::<usize>()
+        + footers.iter().take(n_jobs).map(|f| f.len()).sum::<usize>()
+        + n_jobs.saturating_sub(1) * 2
         + batch_footer.len();
-    let spill_path = save_overflow_file_with_writer(|w| {
-        for i in 0..jobs.len() {
+    let spill_res = save_overflow_file_registered_with_writer(|w| {
+        for i in 0..n_jobs {
             if i > 0 {
                 w.write_all(b"\n\n")?;
             }
@@ -4280,27 +5188,39 @@ pub fn format_budgeted_batch_measured_opt(
         }
         w.write_all(batch_footer.as_bytes())
     });
-    let (spill_path_str, spill_note) = match &spill_path {
-        Ok(p) => {
+    let (spill_meta, footer_hint) = match &spill_res {
+        Ok((p, Some(id), bytes, lines)) => {
             let s = p.display().to_string();
-            (Some(s.clone()), format!("full batch saved to: {s}"))
+            let footer =
+                crate::ledger::format_batch_spill_footer(total_budget, raw_len, *lines, *id, &s);
+            (Some((s, Some(*id), *bytes, *lines)), footer)
         }
-        Err(e) => (None, format!("failed to save batch: {e}")),
+        Ok((p, None, bytes, lines)) => {
+            let s = p.display().to_string();
+            let footer = format!(
+                "[batch output capped at {total_budget}B from {raw_len}B, {lines} lines · file: {s}]"
+            );
+            (Some((s, None, *bytes, *lines)), footer)
+        }
+        Err(e) => (
+            None,
+            format!(
+                "[batch output capped at {total_budget}B from {raw_len}B — failed to save batch: {e}]"
+            ),
+        ),
     };
-    let footer_hint =
-        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
 
     let calc_fixed_overhead = |hdrs: &[String]| -> usize {
-        hdrs.iter().map(|h| h.len()).sum::<usize>()
-            + footers.iter().map(|f| f.len() + 1).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
+        hdrs.iter().take(n_jobs).map(|h| h.len()).sum::<usize>()
+            + footers.iter().take(n_jobs).map(|f| f.len() + 1).sum::<usize>()
+            + n_jobs.saturating_sub(1) * 2
             + batch_footer.len()
             + footer_hint.len()
             + 8
     };
 
     let mut fixed_overhead = calc_fixed_overhead(&headers);
-    if fixed_overhead.saturating_mul(2) > total_budget && jobs.len() >= 8 {
+    if fixed_overhead.saturating_mul(2) > total_budget && n_jobs >= 8 {
         headers = build_headers(COMPACT_CMD_HEADER_CHARS);
         fixed_overhead = calc_fixed_overhead(&headers);
     }
@@ -4309,9 +5229,10 @@ pub fn format_budgeted_batch_measured_opt(
 
     let requests: Vec<usize> = jobs
         .iter()
+        .take(n_jobs)
         .map(|j| j.reserve_output_bytes.unwrap_or(0))
         .collect();
-    let effective_body_lens: Vec<usize> = (0..jobs.len())
+    let effective_body_lens: Vec<usize> = (0..n_jobs)
         .map(|i| match dup_of.get(i).copied().flatten() {
             Some(k) => format!("[same as #{}]\n", k + 1).len(),
             None => body_lens[i],
@@ -4321,17 +5242,20 @@ pub fn format_budgeted_batch_measured_opt(
         &effective_body_lens,
         &requests,
         body_budget,
-        &exit_failed_flags,
+        &exit_failed_flags[..n_jobs],
     );
     let has_reservations = plan.reserved.iter().any(|&r| r > 0);
-    let hint = match spill_path_str {
-        Some(path) => JumpHint::SpillFile {
-            path,
+    let hint = match &spill_meta {
+        Some((p, id, bytes, lines)) => JumpHint::SpillFile {
+            path: p.clone(),
             is_batch: true,
+            handle: *id,
+            bytes: *bytes,
+            lines: *lines,
         },
         None => JumpHint::None,
     };
-    let render_body = |i: usize, share: usize| {
+    let render_open_body = |i: usize, share: usize| {
         if let Some(k) = dup_of.get(i).copied().flatten() {
             let marker = format!("[same as #{}]", k + 1);
             if share >= marker.len() {
@@ -4377,12 +5301,14 @@ pub fn format_budgeted_batch_measured_opt(
         }
     };
 
+    let render_body = |i: usize, share: usize| close_unclosed_fence(render_open_body(i, share));
+
     // A tiny request can replace a larger default preview. Defer these bodies so
     // bytes left unused by line/UTF-8 truncation can top them up without taking
     // another job's grant or rendering a body twice.
     let mut deferred = Vec::new();
     let mut spare = 0;
-    let mut capped_bodies = Vec::with_capacity(jobs.len());
+    let mut capped_bodies = Vec::with_capacity(n_jobs);
     for (i, &share) in plan.alloc.iter().enumerate() {
         if requests[i] > 0
             && requests[i] <= share
@@ -4410,7 +5336,7 @@ pub fn format_budgeted_batch_measured_opt(
     }
 
     let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
-    if assembled.len() <= total_budget {
+    if assembled.len() <= total_budget && scan_unclosed_fence(&assembled).is_none() {
         let sent_bytes = assembled.len();
         return FormattedOutput {
             text: assembled,
@@ -4423,7 +5349,7 @@ pub fn format_budgeted_batch_measured_opt(
     // Tight budget fallback 1: if reservations are active, trim only non-reserved headroom first
     // so reserved jobs stay intact before falling back to uniform compaction.
     if has_reservations {
-        let mut excess = assembled.len() - total_budget;
+        let mut excess = assembled.len().saturating_sub(total_budget);
         let mut trimmed = capped_bodies.clone();
         let mut trim_order: Vec<usize> = (0..trimmed.len())
             .filter(|&i| trimmed[i].len() > plan.reserved[i])
@@ -4452,7 +5378,7 @@ pub fn format_budgeted_batch_measured_opt(
             excess = excess.saturating_sub(before_len.saturating_sub(trimmed[i].len()));
         }
         let retry_reserved = assemble_with(&headers, &trimmed, Some(&footer_hint));
-        if retry_reserved.len() <= total_budget {
+        if retry_reserved.len() <= total_budget && scan_unclosed_fence(&retry_reserved).is_none() {
             let sent_bytes = retry_reserved.len();
             return FormattedOutput {
                 text: retry_reserved,
@@ -4468,7 +5394,7 @@ pub fn format_budgeted_batch_measured_opt(
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            if (plan.reserved[i] > 0 && b.len() <= plan.reserved[i])
+            let shrunk = if (plan.reserved[i] > 0 && b.len() <= plan.reserved[i])
                 || (effective_body_lens[i] <= plan.alloc[i] && b.len() <= BATCH_MIN_VISIBLE_BYTES)
             {
                 b.clone()
@@ -4478,11 +5404,12 @@ pub fn format_budgeted_batch_measured_opt(
                 truncate_head_tail_strict(b, 128, "")
             } else {
                 b.clone()
-            }
+            };
+            close_unclosed_fence_str(&shrunk).into_owned()
         })
         .collect();
     let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
-    if retry.len() <= total_budget {
+    if retry.len() <= total_budget && scan_unclosed_fence(&retry).is_none() {
         let sent_bytes = retry.len();
         return FormattedOutput {
             text: retry,
@@ -4491,6 +5418,18 @@ pub fn format_budgeted_batch_measured_opt(
             spilled: true,
         };
     }
+    let spill_note = match &spill_meta {
+        Some((p, Some(id), bytes, lines)) => {
+            let end = 200usize.min((*lines).max(1));
+            format!(
+                "spilled {bytes}B, {lines} lines → @{id} · next: slice @{id}:1-{end} · grep: rg -n PAT @{id} · file: {p}"
+            )
+        }
+        Some((p, None, bytes, lines)) => {
+            format!("spilled {bytes}B, {lines} lines · file: {p}")
+        }
+        None => footer_hint.clone(),
+    };
     let text = truncate_head_tail_strict(&assembled, total_budget, &spill_note);
     let sent_bytes = text.len();
     FormattedOutput {
@@ -4589,11 +5528,12 @@ mod tests {
         assert!(out.len() <= 4096, "got {}", out.len());
         assert!(out.contains("EXACT_SHORT_1"));
         assert!(out.contains("EXACT_SHORT_2"));
-        assert!(out.contains("full batch saved to:"));
+        assert!(out.contains("file: "));
+        assert!(out.contains("→ @"));
 
         // Clean up spill file
-        if let Some(start) = out.find("full batch saved to: ") {
-            let rest = &out[start + "full batch saved to: ".len()..];
+        if let Some(start) = out.find("file: ") {
+            let rest = &out[start + "file: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
@@ -4801,8 +5741,8 @@ mod tests {
         assert!(rendered.contains("ReadDirectoryChangesW"));
 
         // Verify spill file L<s-e> offsets match exact lines in saved batch spill file
-        let marker = "full batch saved to: ";
-        let s_pos = rendered.find(marker).expect("missing batch spill marker") + marker.len();
+        let marker = "file: ";
+        let s_pos = rendered.rfind(marker).expect("missing batch spill marker") + marker.len();
         let e_pos = rendered[s_pos..].find(']').unwrap() + s_pos;
         let spill_path = PathBuf::from(rendered[s_pos..e_pos].trim());
         let spill_text = std::fs::read_to_string(&spill_path).unwrap();
@@ -5017,7 +5957,7 @@ mod tests {
         let formatted = format_capped_run(&run, 1800, false);
         assert!(formatted.len() <= 1800, "exceeded 1800B: {}", formatted.len());
         assert!(
-            formatted.contains("full output saved to:"),
+            formatted.contains("file: ") && formatted.contains("→ @"),
             "spill path dropped on short stdout + huge stderr:\n{formatted}"
         );
         assert!(
@@ -5025,9 +5965,9 @@ mod tests {
             "stderr error dropped:\n{formatted}"
         );
 
-        if let Some(start) = formatted.find("full output saved to: ") {
-            let rest = &formatted[start + "full output saved to: ".len()..];
-            let end = rest.find([' ', ']', '\n']).unwrap_or(rest.len());
+        if let Some(start) = formatted.rfind("file: ") {
+            let rest = &formatted[start + "file: ".len()..];
+            let end = rest.find([']', '\n']).unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
     }
@@ -5312,7 +6252,7 @@ mod tests {
     }
 
     fn cleanup_test_spill(text: &str) {
-        for marker in ["full output saved to: ", "full batch saved to: "] {
+        for marker in ["file: ", "full output saved to: ", "full batch saved to: "] {
             let mut search = text;
             while let Some(pos) = search.find(marker) {
                 let rest = &search[pos + marker.len()..];
@@ -5464,7 +6404,10 @@ mod tests {
             assert!(!out.contains("[build/test log"), "misclassified slice:\n{out}");
             assert!(out.contains("==> src/matcher.rs:1-400 (of 500) <=="));
             assert!(out.contains("1:     let line_001 ="));
-            assert!(out.contains("full output saved to:"), "missing spill path:\n{out}");
+            assert!(
+                out.contains("file: ") && out.contains("→ @"),
+                "missing spill path:\n{out}"
+            );
 
             // Verify contiguous lines 1..=last with zero gaps and exact cursor `next = last + 1`
             let mut last_seen = 0usize;
@@ -5521,10 +6464,10 @@ mod tests {
             boundary.push_str(&format!("{i}: let b = \"{}\";\n", "y".repeat(48)));
         }
         let b_run = mk_run(&boundary);
-        // Tight budget big enough for all of first.rs (~750B) + header of second.rs, not body of second.rs
-        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_000, false);
+        // Tight budget big enough for all of first.rs (~750B) + cursors + spill handle footer, not body of second.rs
+        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_080, false);
         cleanup_test_spill(&b_out);
-        assert!(b_out.len() <= 1_000, "got {}", b_out.len());
+        assert!(b_out.len() <= 1_080, "got {}", b_out.len());
         assert!(
             b_out.contains("12: let a ="),
             "first target lost:\n{b_out}"
@@ -6160,9 +7103,12 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             !default_out.contains("12: line011"),
             "default equal split should spill the tail of slice 1:\n{default_out}"
         );
-        // Strip spill filename before comparing structural equality with Some(0).
+        // Strip the spill handle and filename before comparing structural equality with Some(0).
         let strip_spill_path = |s: &str| {
-            s.split("full batch saved to:").next().unwrap_or(s).to_string()
+            s.split("[batch output capped at")
+                .next()
+                .unwrap_or(s)
+                .to_string()
         };
         assert_eq!(strip_spill_path(&default_out), strip_spill_path(&zero_out));
 
@@ -6201,7 +7147,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             "job 2 lost its preview:\n{job2_section}"
         );
         assert!(
-            reserved_out.contains("full batch saved to:"),
+            reserved_out.contains("[batch output capped at"),
             "missing batch spill footer:\n{reserved_out}"
         );
     }
@@ -6696,6 +7642,9 @@ error[E0425]: cannot find value `x`
         let spill_hint = JumpHint::SpillFile {
             path: r"C:\Temp\wyldsh-out-1-2-3.txt".into(),
             is_batch: false,
+            handle: None,
+            bytes: 0,
+            lines: 0,
         };
 
         let with_outline = format_exact_read_overflow(
@@ -6785,13 +7734,7 @@ error[E0425]: cannot find value `x`
             mk_job("cargo check"),
         ];
         let overflow_out = format_budgeted_batch(&overflow_batch, &overflow_jobs, 2_200, false);
-        if let Some(path_str) = overflow_out
-            .split("full batch saved to: ")
-            .nth(1)
-            .and_then(|after| after.split(']').next())
-        {
-            let _ = std::fs::remove_file(path_str.trim());
-        }
+        cleanup_test_spill(&overflow_out);
         assert!(overflow_out.len() <= 2_200);
         assert!(overflow_out.contains("CRITICAL_ROOT_CAUSE_TOKEN"));
         assert_eq!(overflow_out.matches("[same as #1]").count(), 2);
@@ -6820,5 +7763,230 @@ error[E0425]: cannot find value `x`
         assert!(kept.text.contains("fn main()"), "{}", kept.text);
         assert!(!kept.text.contains("--- map"), "{}", kept.text);
         assert!(!kept.spilled);
+    }
+
+    #[test]
+    fn short_and_unlimited_outputs_close_open_markdown_fences_before_footer() {
+        let open_run = mk_run("```rust\n");
+        for cap in [0usize, 128, 32, 16] {
+            let out = format_capped_run(&open_run, cap, false);
+            if cap > 0 {
+                assert!(out.len() <= cap, "run cap {cap} exceeded: {}B", out.len());
+            }
+            assert!(
+                scan_unclosed_fence(&out).is_none(),
+                "unclosed fence in run cap={cap}:\n{out}"
+            );
+        }
+        let balanced = mk_run("```rust\nlet x = 1;\n```\n");
+        let bal_out = format_capped_run(&balanced, 128, false);
+        assert_eq!(
+            bal_out.lines().filter(|l| l.trim().starts_with("```")).count(),
+            2
+        );
+
+        let jobs = vec![BatchJob {
+            id: None,
+            cmd: "echo fence".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(open_run)],
+            total_elapsed_ms: 1,
+        };
+        for cap in [0usize, 512, 64, 16] {
+            let out = format_budgeted_batch(&batch, &jobs, cap, false);
+            if cap > 0 {
+                assert!(out.len() <= cap, "batch cap {cap} exceeded: {}B", out.len());
+            }
+            assert!(
+                scan_unclosed_fence(&out).is_none(),
+                "unclosed fence in batch cap={cap}:\n{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn overflowing_filtered_fetch_names_lines_of_the_document() {
+        let cache_file =
+            std::env::temp_dir().join(format!("wyldsh-render-off-{}.txt", std::process::id()));
+        let mut doc = String::from("# Guide\n\n");
+        for i in 0..400 {
+            doc.push_str(&format!(
+                "## Topic {i}\n\nText about subject number {i}, long enough to fill it.\n\n"
+            ));
+        }
+        std::fs::write(&cache_file, &doc).unwrap();
+        let lines: Vec<&str> = doc.lines().collect();
+        let src = SourceRef {
+            url: "https://docs.example.test/offset".into(),
+            cache_path: Some(cache_file.clone()),
+            kind: "md".into(),
+            query: None,
+            keep_links: false,
+            filtered: true,
+        };
+        for first in [1, 803] {
+            let body = format!(
+                "{}\n\n[showing lines {first}-1202 of {} — omit --lines for all]",
+                lines[first - 1..1202].join("\n"),
+                lines.len()
+            );
+            assert_eq!(filtered_line_offset(&src, &body), first - 1);
+            let out = render_source_ref(&src, &body, 1_800);
+            let mut seen = 0;
+            for row in out.lines().filter(|row| row.contains("Topic ")) {
+                let number_after = |mark: &str| -> Option<usize> {
+                    let rest = &row[row.find(mark)? + mark.len()..];
+                    let end = rest
+                        .find(|ch: char| !ch.is_ascii_digit())
+                        .unwrap_or(rest.len());
+                    rest[..end].parse().ok()
+                };
+                if let (Some(line), Some(topic)) = (number_after("L"), number_after("Topic ")) {
+                    assert_eq!(lines[line - 1], format!("## Topic {topic}"), "{out}");
+                    seen += 1;
+                }
+            }
+            assert!(seen > 0, "no line labels:\n{out}");
+        }
+        assert_eq!(filtered_line_offset(&src, "not in the document"), 0);
+        let _ = std::fs::remove_file(&cache_file);
+    }
+
+    #[test]
+    fn fold_compact_compacts_powershell_format_table_clixml_and_error_stacks() {
+        let table = "\n\nName                           Status     DisplayName                                       \n\
+                     ----                           ------     -----------                                       \n\
+                     wuauserv                       Running    Windows Update                                    \n\
+                     BITS                           Stopped    Background Intelligent Transfer Service           \n\n\n";
+        let folded_table = fold_compact(table);
+        assert!(!folded_table.contains("----"), "separator not removed:\n{folded_table}");
+        assert!(!folded_table.contains("   "), "excess spaces left:\n{folded_table}");
+        assert!(folded_table.contains("Name  Status  DisplayName"), "{folded_table}");
+        assert!(folded_table.contains("wuauserv  Running  Windows Update"), "{folded_table}");
+        assert!(
+            folded_table.contains("BITS  Stopped  Background Intelligent Transfer Service"),
+            "{folded_table}"
+        );
+        assert!(!folded_table.starts_with('\n'), "leading blanks left:\n{folded_table:?}");
+
+        let clixml_progress = "#< CLIXML\n\
+            <Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+            <Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN>\
+            <MS><PR N=\"Record\"><AV>Preparing modules for first use.</AV><T>Completed</T></PR></MS></Obj></Objs>\n";
+        assert_eq!(fold_compact(clixml_progress), "");
+
+        let clixml_mixed = "#< CLIXML\n\
+            <Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+            <Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Loading</AV></PR></MS></Obj>\
+            <S S=\"Error\">Get-Item : Cannot find path 'C:\\nope.txt'_x000D__x000A_</S>\
+            <S S=\"Error\">At line:1 char:1_x000D__x000A_</S>\
+            <S S=\"Error\">+ Get-Item C:\\nope.txt_x000D__x000A_</S>\
+            <S S=\"Error\">+ ~~~~~~~~~~~~~~~~~~~~_x000D__x000A_</S>\
+            <S S=\"Error\">    + CategoryInfo          : ObjectNotFound: (C:\\nope.txt:String) [Get-Item], ItemNotFoundException_x000D__x000A_</S>\
+            <S S=\"Error\">    + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand_x000D__x000A_</S>\
+            </Objs>\n";
+        let folded_mixed = fold_compact(clixml_mixed);
+        assert!(!folded_mixed.contains("#< CLIXML"), "{folded_mixed}");
+        assert!(!folded_mixed.contains("S=\"progress\""), "{folded_mixed}");
+        assert!(folded_mixed.contains("Cannot find path 'C:\\nope.txt'"), "{folded_mixed}");
+        assert!(folded_mixed.contains("PathNotFound"), "{folded_mixed}");
+        assert!(!folded_mixed.contains("CategoryInfo"), "{folded_mixed}");
+        assert!(!folded_mixed.contains("~~~~"), "{folded_mixed}");
+
+        let ps_err = concat!(
+            "Invoke-RestMethod : The remote name could not be resolved: 'bad.example'\n",
+            "At C:\\scripts\\deploy.ps1:42 char:5\n",
+            "+     Invoke-RestMethod -Uri https://bad.example\n",
+            "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n",
+            "    + CategoryInfo          : InvalidOperation: (System.Net.HttpWebRequest:HttpWebRequest) [Invoke-RestMethod], WebException\n",
+            "    + FullyQualifiedErrorId : WebCmdletWebResponseException,\n",
+            "    Microsoft.PowerShell.Commands.InvokeRestMethodCommand\n",
+            "ScriptStackTrace:\n",
+            "at Call-Api, C:\\scripts\\deploy.ps1: line 42\n",
+            "at Main, C:\\scripts\\deploy.ps1: line 10\n",
+        );
+        let folded_err = fold_compact(ps_err);
+        assert!(folded_err.contains("Invoke-RestMethod : The remote name could not be resolved"));
+        assert!(folded_err.contains("WebCmdletWebResponseException"));
+        assert!(folded_err.contains("2 stack frame(s) folded"));
+        assert!(!folded_err.contains("CategoryInfo"));
+        assert!(!folded_err.contains("~~~~"));
+        assert_eq!(folded_err.lines().count(), 2, "{folded_err}");
+    }
+
+    #[test]
+    fn powershell_auto_compacts_in_auto_mode_for_warm_pool_and_honors_compact_false() {
+        let mut run = mk_run(
+            "\nName                 Status\n----                 ------\nwuauserv             Running\n\n",
+        );
+        run.stderr = "#< CLIXML\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Preparing</AV></PR></MS></Obj></Objs>\n".into();
+        run.used_builtin = false;
+        run.used_external = true;
+
+        // Auto mode (`compact = None`) compacts both explicit powershell/pwsh AND warm ps_worker calls.
+        for cmd in [
+            "powershell -NoProfile -Command 'Get-Service wuauserv'",
+            "ps: Get-Service wuauserv",
+            "Get-Service wuauserv",
+        ] {
+            let formatted = format_capped_run_measured_for_cmd_opt(
+                &run,
+                Some(cmd),
+                DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+                None,
+            )
+            .text;
+            assert!(!formatted.contains("#< CLIXML"), "{cmd}:\n{formatted}");
+            assert!(!formatted.contains("[stderr]"), "{cmd}:\n{formatted}");
+            assert!(!formatted.contains("----"), "{cmd}:\n{formatted}");
+            assert!(formatted.contains("Name  Status"), "{cmd}:\n{formatted}");
+            assert!(formatted.contains("wuauserv  Running"), "{cmd}:\n{formatted}");
+        }
+
+        // Explicit `compact = Some(false)` MUST opt out and preserve raw output verbatim.
+        let raw_opt_out = format_capped_run_measured_for_cmd_opt(
+            &run,
+            Some("ps: Get-Service wuauserv"),
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            Some(false),
+        )
+        .text;
+        assert!(raw_opt_out.contains("----"), "compact:false must not compact:\n{raw_opt_out}");
+        assert!(raw_opt_out.contains("#< CLIXML"), "compact:false must not strip CLIXML:\n{raw_opt_out}");
+    }
+
+    #[test]
+    fn opt_in_command_summaries_keep_exit_status_and_source_locations() {
+        let msg = "error TS2322: Type 'number' is not assignable to type 'string'.";
+        let mut run = mk_run(&format!("a.ts(2,3): {msg}\n中文.ts(7,8): {msg}\n"));
+        run.exit_code = 2;
+        run.stderr = "additional details".into();
+        let plain = format_capped_run_for_cmd(&run, "tsc", 8800, false);
+        assert_eq!(plain.matches("TS2322").count(), 2);
+        let short = format_capped_run_for_cmd(&run, "tsc", 8800, true);
+        assert!(short.contains("a.ts(2,3), 中文.ts(7,8): error TS2322"));
+        assert!(short.contains("additional details") && short.contains("exit 2"));
+        let jobs = [BatchJob {
+            id: None,
+            cmd: "npx tsc".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(run)],
+            total_elapsed_ms: 10,
+        };
+        let result = format_budgeted_batch(&batch, &jobs, 8800, true);
+        assert_eq!(result.matches("TS2322").count(), 1);
+        assert!(result.contains("1 failed"));
     }
 }

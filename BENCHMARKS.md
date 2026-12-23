@@ -2,8 +2,8 @@
 
 Reproducible Windows 11 benchmarks comparing stock AI agent tooling against `wyldsh` (and its upstream [`fastsh`](https://github.com/QwinkleTee/fastsh) engine), plus `smart_digest` web distillation, warm PowerShell 5.1 pool latency, and local microbenchmarks.
 
-- **Attribution:** Sections 1, 2, and the POSIX/cache baselines in Section 3 are inherited from the upstream [`fastsh`](https://github.com/QwinkleTee/fastsh) Windows 11 (`x86_64`, Ryzen 9 9950X3D, `+crt-static`) benchmark suite (`v1.1.0` end-to-end runs and `v1.4.0+` 16-way sharded CLOCK cache measurements). Run `wyldsh doctor` locally to benchmark your own machine.
-- **Defaults:** `run` cap `8,800 B` (Antigravity/unknown) or `16,384 B` (Claude/Codex/Cursor), `run_batch` cap `8,800 B`.
+- **Attribution:** Sections 1, 2, and the POSIX/cache baselines in Section 3 are inherited from the upstream [`fastsh`](https://github.com/QwinkleTee/fastsh) Windows 11 (`x86_64`, Ryzen 9 9950X3D, `+crt-static`) benchmark suite (`v1.1.0` end-to-end runs, `v1.4.0+` 16-way sharded CLOCK cache measurements, and `v2.0.0` headless comparisons). Run `wyldsh doctor` (or `wyldsh doctor --json`) locally to benchmark your own machine.
+- **Defaults:** `run` cap `7,500 B` (Antigravity, `<= 9,200 B` wire cap), `8,800 B` (unknown), or `16,384 B` (Claude/Codex/Cursor; `32,768 B` for exact reads); `run_batch` cap `7,200 B` (Antigravity) / `8,800 B` (unknown) / `16,384 B` (large hosts).
 
 ---
 
@@ -25,6 +25,10 @@ Each run executes the same read-only 14-item prompt inside an isolated workspace
 | **Claude Desktop** | **MCP engine** | **18.93 s (`1.67x`)** | **0.72 s (`17.5x`)** | **3 / 2** | **22/22**\* | `1` batch of `17` cmds |
 
 *\*See [Caveats & Reproduction Notes](#caveats--reproduction-notes). \*\*Antigravity logs tool durations at 1-second resolution.*
+
+### Follow-Up Headless Runs (Upstream `fastsh v2.0.0`)
+
+In paired headless evaluations on the multi-track workload (repo counts + 60,000 log lines + orphaned-pipe script + 8 web pages, 32 pairs / 64 runs, 100% pass rate), the MCP engine finished **31% faster overall** (`694 s` vs `1,007 s`, faster in 25 of 32 pairs), including eliminating 2-minute Git Bash stdin-wait stalls (`0.1–0.3 s` vs `120 s`). On small single-step tasks (read a file, run one test, fix one bug), wall time was roughly parity with native shells while fixed MCP tool-definition tokens add modest overhead (trimmed in `wyldsh` via condensed flat schemas and omitted `isError: false`).
 
 ---
 
@@ -68,5 +72,5 @@ wyldsh run "fetch --fresh https://doc.rust-lang.org/std/string/struct.String.htm
 
 1. **Upstream `struct.AtomicUsize.html` HTTP 404 (Track 3):** Upstream docs moved `AtomicUsize` to `type.AtomicUsize.html`; the runner reported HTTP 404 instead of guessing while the substring grader still matched `"AtomicUsize"`.
 2. **`xargs wc -l` batch `total` lines:** Like GNU/BSD `xargs`, `wyldsh` chunks long arg lists (`16 KB` / `4,096` args). Always filter with `grep -v ' total$'` before sorting.
-3. **Warm vs. cold cache:** Long-lived `wyldsh mcp`, `wyldsh batch`, and compound CLI scripts (`a ; b`) share a 64 MB RAM cache (`ReadDirectoryChangesW`-invalidated) + 1-hour disk web cache; standalone one-shot CLI `wyldsh run "<single_cmd>"` skips watcher/cache setup so cold single commands avoid startup overhead.
+3. **Warm vs. cold cache:** Long-lived `wyldsh mcp`, `wyldsh batch`, and compound CLI scripts (`a ; b`) share a 64 MB RAM cache (`ReadDirectoryChangesExW`-invalidated without holding handles on changed files, plus persistent trigram index) + 1-hour disk web cache; standalone one-shot CLI `wyldsh run "<single_cmd>"` skips watcher/cache setup so cold single commands avoid startup overhead.
 4. **Volume filesystem:** Built-ins avoid per-spawn Windows Defender overhead on `NTFS`; `wyldsh doctor` reports your active volume (`NTFS` / `ReFS`).

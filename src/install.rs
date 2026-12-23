@@ -15,7 +15,30 @@ pub(crate) fn env_flag_str_enabled(v: &str) -> bool {
     !t.is_empty() && !matches!(t.as_str(), "0" | "false" | "no" | "off")
 }
 
+thread_local! {
+    static PREVIEW_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the last config write under [`preview`] would have saved.
+    static PREVIEWED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs a config update with every config write and backup turned off, so `--dry-run` and
+/// `--print-config` report the exact errors and text a real update would produce.
+fn preview<T>(update: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREVIEW_ONLY.set(self.0);
+        }
+    }
+    let _restore = Restore(PREVIEW_ONLY.replace(true));
+    update()
+}
+
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    if PREVIEW_ONLY.get() {
+        PREVIEWED.set(content.to_string());
+        return Ok(());
+    }
     crate::atomic_fs::write_atomic_durable(path, content.as_bytes(), None, false)
         .map(|_| ())
         .map_err(|e| format!("write error: {e}"))
@@ -201,6 +224,7 @@ fn resolve_omp_agent_home(
                 && *s != ".."
                 && !s.contains('/')
                 && !s.contains('\\')
+                && !s.contains(':')
         })
         .unwrap_or(".omp");
 
@@ -634,6 +658,13 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
     targets
 }
 
+const WYLDSH_CLI_FALLBACK: &str = "run `wyldsh run \"CMD\"` or `wyldsh batch --cwd DIR \"C1\" \"C2\"` (`--stdin`; off PATH: use `& \"$env:LOCALAPPDATA\\wyldsh\\wyldsh.exe\"`)";
+
+const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_wyldsh_run`/`mcp_wyldsh_run_batch`/`mcp_wyldsh_session` if listed, else `call_mcp_tool` (`ServerName: \"wyldsh\"`, `ToolName: \"run\" | \"run_batch\" | \"session\"`)";
+
+/// What agents may type. Shared by every rule and skill so the texts cannot drift apart.
+const SHELL_SUPPORT: &str = "Write normal Bash (multi-line, loops, functions, `[[ ]]`, heredocs) or PowerShell (`Get-ChildItem`, `$env:`, `ps:`) via warm PS pool. Unsupported scripts go whole to Git Bash, PowerShell or cmd, or fail with `shell parse error`. For `unsupported flag` use `WYLDSH_NO_BUILTIN=<tool>`. Built-in `ls` omits `total` header lines";
+
 fn render_antigravity_always_on_rule(
     always_on_frontmatter: bool,
     include_allow_shell: bool,
@@ -645,26 +676,27 @@ fn render_antigravity_always_on_rule(
         );
     }
     out.push_str("# wyldsh Usage (Windows)\n");
-    out.push_str(
-        "- Use `wyldsh` MCP (`run`, `run_batch`, `session` via `call_mcp_tool` with `ServerName: \"wyldsh\"`, or direct `mcp_wyldsh_*` when eager) instead of `run_command` for local searches, file/log inspection, git/build/test runs, warm PowerShell cmdlets (`Get-ChildItem`, `$env:`, `ps:`), and web doc fetches.\n",
-    );
+    out.push_str(&format!(
+        "- Use `wyldsh` MCP ({ANTIGRAVITY_TOOL_ROUTE}) instead of `run_command` for local searches, file/log inspection, git/build/test runs, warm PowerShell cmdlets (`Get-ChildItem`, `$env:`, `ps:`), and web doc fetches.\n"
+    ));
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true`, `max_output_bytes`, or `outline`/`slice`/`rg --counts` to stay within context budgets.\n",
     );
     out.push_str(
         "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
-    out.push_str(
-        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"wyldsh\"`); without MCP tools, run `wyldsh run \"<cmd>\"` or `wyldsh batch --stdin` via CLI.\n",
-    );
-    let allow_shell_note = if include_allow_shell {
-        " with `# allow-shell` (also for TTYs, >30s tasks, or host-only env)"
-    } else {
-        ""
-    };
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops; built-in `ls` omits `total` header lines): on `shell parse error` or `unsupported flag`, fall back to `run_command`{allow_shell_note} or `WYLDSH_NO_BUILTIN=<tool>`.\n"
+        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"wyldsh\"`); without MCP tools, {WYLDSH_CLI_FALLBACK}.\n"
     ));
+    out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
+    out.push_str(
+        "- Antigravity drops calls after 180s (wyldsh hands over at 175s to a live session). For >2 min work, `session` `start` then `read` with `wait_for: \"@exit\"`.\n",
+    );
+    if include_allow_shell {
+        out.push_str(
+            "- For `run_command` itself (interactive TTYs, host-only shell env), add `# allow-shell`.\n",
+        );
+    }
     out.push_str(
         "- Activate `/wyldsh` skill (`skills/wyldsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
     );
@@ -672,82 +704,67 @@ fn render_antigravity_always_on_rule(
 }
 
 fn render_antigravity_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String {
-    let (run_tool, batch_tool, session_tool) = match naming {
-        RuleNaming::Antigravity => (
-            "run` (`call_mcp_tool` `ServerName: \"wyldsh\"` / `mcp_wyldsh_run`)",
-            "run_batch",
-            "session",
-        ),
+    let antigravity = naming == RuleNaming::Antigravity;
+    let (run_label, batch_label, session_label, indent) = match naming {
+        RuleNaming::Antigravity => ("run", "run_batch", "session", "  "),
         RuleNaming::DoubleUnderscore => (
             "mcp__wyldsh__run",
             "mcp__wyldsh__run_batch",
             "mcp__wyldsh__session",
+            "",
         ),
         RuleNaming::Omp => (
             "mcp__wyldsh_run",
             "mcp__wyldsh_run_batch",
             "mcp__wyldsh_session",
+            "",
         ),
-        RuleNaming::Plain => ("run", "run_batch", "session"),
+        RuleNaming::Plain => ("run", "run_batch", "session", ""),
     };
 
     let mut out = String::new();
     out.push_str(
-        "---\nname: wyldsh\ndescription: Windows command execution, warm PowerShell pool, built-in code/data/archive/SQLite/network tools, DAG batching, 2-step web doc cache queries, and background sessions via wyldsh MCP. Use for `/wyldsh` or multi-step shell, search, and doc tasks.\n---\n\n",
+        "---\nname: wyldsh\ndescription: Use /wyldsh for Windows shell, warm PowerShell pool, built-ins, DAG jobs, cached web docs and sessions via MCP.\n---\n\n",
     );
-    out.push_str("# wyldsh Skill (Windows)\n\n");
-    out.push_str("## MCP Tools\n");
-    if naming == RuleNaming::Antigravity {
-        out.push_str(
-            "- Invoke via `call_mcp_tool` (`ServerName: \"wyldsh\"`, `ToolName: \"run\"|\"run_batch\"|\"session\"`) in default lazy mode, or directly as `mcp_wyldsh_run` / `mcp_wyldsh_run_batch` / `mcp_wyldsh_session` when eager.\n",
-        );
-        out.push_str(
-            "- `run`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n",
-        );
-    } else {
-        out.push_str(&format!(
-            "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
-        ));
+    out.push_str("# wyldsh (Windows)\n");
+    if antigravity {
+        out.push_str(&format!("- Tools: {ANTIGRAVITY_TOOL_ROUTE}; same args:\n"));
     }
     out.push_str(&format!(
-        "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`, optional `reserve_output_bytes`).\n"
+        "{indent}- `{run_label}`: `cmd` (+ optional `cwd timeout_ms compact max_output_bytes`). `compact` auto-folds build/test/PS noise; `false`=raw, `true`=summaries.\n"
     ));
     out.push_str(&format!(
-        "- `{session_tool}`: background servers/REPLs — `action: \"start\"` with `wait_for: \"READY\"` or `\"port:3000\"`, then `read` (`peek`, `tail_lines`, `match`, `exclude`), `write`, `restart`, `kill`.\n\n"
+        "{indent}- `{batch_label}`: parallel `cwd`+`cmds:[...]` or DAG `jobs:[{{id:\"a\",cmd:\"...\"}},{{id:\"b\",cmd:\"...\",after:[\"a\"]}}]` (`$OUT_a`/`\"$FILE_a\"`, `reserve_output_bytes`).\n"
     ));
-    out.push_str("## Built-ins (0ms spawn, 64 MB cached)\n");
-    out.push_str(
-        "- Code & files: `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline <file> --match <sym>`, `slice a:1-80 b:20-90`, `diff`.\n",
-    );
-    out.push_str(
-        "- Structured data, docs & SQLite: `jq` (`--jsonc`, `--schema`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc ls|cat`, `doc2md` (`.xlsx`/`.docx`/`.pdf`), read-only `sqlite` (with `-wal`).\n",
-    );
-    out.push_str(
-        "- Network, OS & workflow: `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, warm PowerShell (`Get-*`, `$env:`, `ps:`), `awk`, `cut`, `tr`, `wc`, `sort`, `head`, `tail`.\n\n",
-    );
-    out.push_str("## 2-Step Web Docs (`fetch`)\n");
-    out.push_str("- Step 1: `fetch <url>` (supports `--llms`, GitHub blob->raw, and compact Issue/PR API) caches clean markdown/text for 1 hour.\n");
-    out.push_str(
-        "- Step 2: drill into cached pages without re-fetching via `--query`, `--find`, `--section`, or `--lines A-B`.\n\n",
-    );
-    out.push_str("## Output Budgets\n");
-    out.push_str(
-        "- Pass `compact: true` for builds, tests, logs, and diffs; set `max_output_bytes` (e.g. `4000`–`8000`) on large reads.\n",
-    );
-    out.push_str(
-        "- Narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts` before reading full files.\n\n",
-    );
-    out.push_str("## Subagents, Parser Limits & Fallback\n");
-    out.push_str(
-        "- Subagents & `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"wyldsh\"`). Without MCP tools, run `wyldsh run \"<cmd>\"` or `wyldsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or `& \"$env:LOCALAPPDATA\\wyldsh\\wyldsh.exe\"`).\n",
-    );
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops or shell functions; built-in `ls` omits `total` header lines): use `{batch_tool}` (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, fall back to `run_command` or bypass a shadowed built-in with `WYLDSH_NO_BUILTIN=<tool>`.\n"
+        "{indent}- `{session_label}`: background servers/REPLs (`action:\"start\", wait_for:\"READY\"|\"port:3000\"`, then `read` with `peek`/`tail_lines`/`match`/`exclude`, `write`, `restart`, `kill`).\n"
+    ));
+    out.push_str(
+        "- Built-ins (64MB cache): `rg --counts -F -e p1 -e p2`, `fd -e py .`, `outline FILE --match SYM`, `slice a:1-80 b:20-90`, `diff`; pipes `awk cut tr wc sort head tail`; data `jq` (`--jsonc`/`--schema`) `yq tomlq jsoncq csv jsonl arc doc2md sqlite`; sys/net `http tls dns ports ps clip paste winlog imginfo mem memo with-lock`; warm PS (`Get-*`, `$env:`, `ps:`).\n",
+    );
+    out.push_str(
+        "- Web (1h cache): `fetch <url>` (`--llms`, GitHub blob/Issue/PR), then `--query|--find|--section|--lines A-B`.\n",
+    );
+    out.push_str(
+        "- Budgets & spills: `compact: true` for logs/diffs, `max_output_bytes: 4000-8000` on large reads; spills mint `@1`..`@64` handles (`slice @1:1-200`, `rg -n PAT @1`).\n",
+    );
+    if antigravity {
+        out.push_str(
+            "- Pairing: pair `wyldsh` with `agy-fast` (`batch_search`, `quick_outline`) for batched search/outlines and native `read_file`/`edit_file` for file edits.\n",
+        );
+        out.push_str(&format!(
+            "- Subagents, /swarm: MCP via `define_subagent(..., EnableMCPTools: true)` / `TypeName: \"self\"` + `call_mcp_tool`; without MCP, {WYLDSH_CLI_FALLBACK}.\n"
+        ));
+    }
+    let native = if antigravity { "`run_command`" } else { "the native shell" };
+    out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
+    out.push_str(&format!(
+        "- Over 2 min (175s auto-handover on Antigravity): `{session_label}` start, then read with `wait_for: \"@exit\"`, `timeout_ms` up to 170000.\n"
     ));
     if include_allow_shell {
-        out.push_str(
-            "- Include `# allow-shell` when shell loops, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate fallback after `shell parse error` are needed while enforcement hooks are active.\n",
-        );
+        out.push_str(&format!(
+            "- Add `# allow-shell` to use {native} itself (interactive TTYs or host-only env).\n"
+        ));
     }
     out
 }
@@ -797,6 +814,9 @@ fn render_rule_content(
         "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`.\n",
     );
     out.push_str(
+        "- PowerShell habits: `Get-Content` -> `cat`/`slice`, `Get-ChildItem` -> `fd`/`ls`, `Select-String` -> `rg`. Whole PowerShell scripts (`Get-CimInstance`, `Get-Service`, registry) run via warm PS pool; do not mix them with Bash.\n",
+    );
+    out.push_str(
         "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
     );
     out.push_str(
@@ -806,14 +826,15 @@ fn render_rule_content(
         "- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.\n",
     );
     out.push_str(&format!(
-        "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
+        "- Background servers/REPLs: {session_name}, then `read`, `write`, `restart`, `kill`.\n"
     ));
-    out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `wyldsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `WYLDSH_NO_BUILTIN=<tool>`.\n"
-    ));
+    out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
+    out.push_str(
+        "- Work that may pass 2 minutes: start it in a session, then `read` with `wait_for: \"@exit\"` and `timeout_ms` up to 170000.\n",
+    );
     if include_allow_shell {
         out.push_str(
-            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate native-shell fallback after `shell parse error` are required while enforcement hooks are active.\n",
+            "- Add `# allow-shell` to use the native shell itself, for interactive TTYs or host-only shell environment variables.\n",
         );
     }
     out
@@ -849,6 +870,7 @@ export function apply(ctx) {
     if (!cmd) return undefined;
     const low = cmd.toLowerCase();
     if (
+      /#[ \t]*allow[-_ ]shell/.test(low) ||
       low.includes('# allow-shell') ||
       low.includes('wyldsh_allow_shell') ||
       low.includes('wyldsh.exe') ||
@@ -858,7 +880,8 @@ export function apply(ctx) {
     ) {
       return undefined;
     }
-    return 'Blocked by wyldsh guard: use wyldsh MCP (`mcp__wyldsh__run`, `mcp__wyldsh__run_batch`, or `mcp__wyldsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.';
+    const call = cmd.length > 600 ? '{"cmd": <the same command text>}' : JSON.stringify({ cmd });
+    return `Blocked by wyldsh guard. Call \`mcp__wyldsh__run\` with ${call}.\nIf that tool is missing, or wyldsh reports \`shell parse error\`, or the command needs a live terminal, send it again here with \`# allow-shell\` on its own last line.`;
   });
 }
 "#;
@@ -921,11 +944,12 @@ export default function wyldshGuard(pi: PiApi) {
     const cmd = String(input.command ?? input.cmd ?? "").trim();
     if (!cmd) return;
     const low = cmd.toLowerCase();
-    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    if (/#[ \t]*allow[-_ ]shell/.test(low) || ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    const call = cmd.length > 600 ? '{"cmd": <the same command text>}' : JSON.stringify({ cmd });
     return {
       block: true,
       reason:
-        "Blocked by wyldsh guard: use wyldsh MCP (`mcp__wyldsh__run`, `mcp__wyldsh__run_batch`, or `mcp__wyldsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.",
+        `Blocked by wyldsh guard. Call \`mcp__wyldsh__run\` with ${call}.\nIf that tool is missing, or wyldsh reports \`shell parse error\`, or the command needs a live terminal, send it again here with \`# allow-shell\` on its own last line.`,
     };
   });
 }
@@ -1010,11 +1034,12 @@ export default function wyldshGuard(omp: OmpApi) {
     const cmd = String(input.command ?? input.cmd ?? "").trim();
     if (!cmd) return;
     const low = cmd.toLowerCase();
-    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    if (/#[ \t]*allow[-_ ]shell/.test(low) || ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    const call = cmd.length > 600 ? '{"cmd": <the same command text>}' : JSON.stringify({ cmd });
     return {
       block: true,
       reason:
-        "Blocked by wyldsh guard: use wyldsh MCP (`mcp__wyldsh_run`, `mcp__wyldsh_run_batch`, or `mcp__wyldsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths wyldsh cannot handle.",
+        `Blocked by wyldsh guard. Call \`mcp__wyldsh_run\` with ${call}.\nIf that tool is missing, or wyldsh reports \`shell parse error\`, or the command needs a live terminal, send it again here with \`# allow-shell\` on its own last line.`,
     };
   });
 }
@@ -1056,30 +1081,308 @@ fn allow_json(host: HookHost) -> String {
     }
 }
 
-fn deny_json(host: HookHost) -> String {
-    match host {
-        HookHost::Antigravity => serde_json::to_string(&json!({
-            "decision": "deny",
-            "reason": "Blocked by wyldsh hook: use `mcp_wyldsh_run`, `mcp_wyldsh_run_batch`, or `mcp_wyldsh_session` (or `call_mcp_tool` with ServerName \"wyldsh\" in subagents with `EnableMCPTools: true`) instead of built-in `run_command`. In subagents or /swarm workers without MCP tools, run `wyldsh run \"<cmd>\"` or `wyldsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\wyldsh\\wyldsh.exe\"`). Include `# allow-shell` for shell loops, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
-        }))
-        .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use wyldsh MCP instead of run_command."}"#.to_string()),
-        HookHost::ClaudeCode => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by wyldsh hook: use wyldsh MCP (`mcp__wyldsh__run`, `mcp__wyldsh__run_batch`, or `mcp__wyldsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
-            }
-        }))
-        .unwrap_or_else(|_| "{}".to_string()),
-        HookHost::Zcode => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by wyldsh hook: use wyldsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
-            }
-        }))
-        .unwrap_or_else(|_| "{}".to_string()),
+/// Allows the call and, where the host shows a reason, says why wyldsh is not being enforced.
+fn allow_json_with_note(host: HookHost, note: Option<&str>) -> String {
+    match (host, note) {
+        (HookHost::Antigravity, Some(note)) => {
+            json!({ "decision": "ask", "reason": format!("wyldsh is not enforced: {note}.") })
+                .to_string()
+        }
+        _ => allow_json(host),
     }
+}
+
+/// A shell call the hook stopped.
+struct BlockedCall<'a> {
+    cmd: &'a str,
+    /// Directory the native shell would have used.
+    cwd: Option<&'a str>,
+    /// The host runs this tool in PowerShell rather than Bash.
+    powershell: bool,
+}
+
+/// Longest command repeated back to the agent inside the suggested call.
+const MAX_ECHOED_CMD: usize = 600;
+
+fn deny_json(host: HookHost, call: &BlockedCall) -> String {
+    let reason = deny_reason(host, call);
+    match host {
+        HookHost::Antigravity => json!({ "decision": "deny", "reason": reason }),
+        HookHost::ClaudeCode | HookHost::Zcode => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason
+            }
+        }),
+    }
+    .to_string()
+}
+
+/// Concise denial: the exact `wyldsh` MCP call to make next, plus CLI/escape fallback.
+fn deny_reason(host: HookHost, call: &BlockedCall) -> String {
+    let Some(next) = equivalent_run_call(call) else {
+        return "Blocked by wyldsh hook. This script needs the native shell: send it again unchanged with `# allow-shell` on its own last line.".to_string();
+    };
+    let route = match host {
+        HookHost::Antigravity => format!(
+            "`call_mcp_tool` with ServerName \"wyldsh\", ToolName \"run\", Arguments {next} (or `mcp_wyldsh_run`/`mcp_wyldsh_run_batch` if listed; without MCP, {WYLDSH_CLI_FALLBACK})"
+        ),
+        HookHost::ClaudeCode => format!("`mcp__wyldsh__run` with {next}"),
+        HookHost::Zcode => format!("the wyldsh `run` tool with {next}"),
+    };
+    format!(
+        "Blocked by wyldsh hook. Call {route}.\nIf that tool is missing, or wyldsh reports `shell parse error`, or the command needs a live terminal or desktop window, send it again here with `# allow-shell` on its own last line."
+    )
+}
+
+/// JSON arguments of the `run` call that does the same work, or `None` when only the native
+/// shell can run it (an oversized multi-line PowerShell script).
+fn equivalent_run_call(call: &BlockedCall) -> Option<String> {
+    let whole = call.cmd.trim();
+    let mut cwd = call.cwd.map(str::to_string);
+    let mut cmd = whole;
+    let mut moved_cd = false;
+    if let Some((dir, rest)) = split_leading_cd(whole, call.powershell) {
+        let absolute = dir.starts_with('/') || Path::new(dir).is_absolute();
+        let base = cwd.as_deref().filter(|_| !absolute);
+        if absolute || base.is_some() {
+            cwd = Some(base.map_or_else(
+                || dir.to_string(),
+                |base| Path::new(base).join(dir).to_string_lossy().into_owned(),
+            ));
+            cmd = rest;
+            moved_cd = true;
+        }
+    }
+    let translated = if call.powershell {
+        let direct = cmd
+            .strip_prefix('&')
+            .map(str::trim_start)
+            .filter(|rest| rest.starts_with(['"', '\'']))
+            .unwrap_or(cmd);
+        if let Some(simple) = simple_cmdlet_equivalent(direct) {
+            simple
+        } else if !needs_powershell(direct) {
+            direct.to_string()
+        } else if cmd.contains(['\n', '\r']) && cmd.len() > MAX_ECHOED_CMD {
+            return None;
+        } else {
+            // wyldsh executes PowerShell natively via its warm PowerShell pool.
+            cmd.to_string()
+        }
+    } else {
+        cmd.to_string()
+    };
+    let shown = if translated.len() <= MAX_ECHOED_CMD {
+        Value::String(translated).to_string()
+    } else if moved_cd {
+        "<the same command text without the leading cd>".to_string()
+    } else {
+        "<the same command text>".to_string()
+    };
+    Some(match cwd.filter(|dir| !dir.trim().is_empty()) {
+        Some(dir) => format!("{{\"cmd\": {shown}, \"cwd\": {}}}", Value::String(dir)),
+        None => format!("{{\"cmd\": {shown}}}"),
+    })
+}
+
+fn posix_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+/// Splits `cd DIR && rest` / `cd DIR; rest` / `Set-Location 'DIR'; rest` into `(DIR, rest)`.
+/// Returns `None` unless DIR is a plain literal path.
+fn split_leading_cd(cmd: &str, powershell: bool) -> Option<(&str, &str)> {
+    let (verb, after) = cmd.split_once([' ', '\t'])?;
+    let is_cd = verb == "cd"
+        || (powershell
+            && ["cd", "sl", "chdir", "set-location"]
+                .iter()
+                .any(|v| verb.eq_ignore_ascii_case(v)));
+    if !is_cd {
+        return None;
+    }
+    let mut after = after.trim_start();
+    if powershell {
+        for flag in ["-LiteralPath ", "-Path "] {
+            if after
+                .get(..flag.len())
+                .is_some_and(|f| f.eq_ignore_ascii_case(flag))
+            {
+                after = after[flag.len()..].trim_start();
+            }
+        }
+    }
+    let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
+    let (dir, rest) = match quote {
+        Some(q) => after[1..].split_once(q)?,
+        None => after.split_at(after.find([' ', '\t', ';', '&', '|', '\r', '\n'])?),
+    };
+    let expands = quote != Some('\'') && dir.contains(['$', '`', '*', '?', '(', ')']);
+    if dir.is_empty()
+        || expands
+        || dir.starts_with(['-', '~'])
+        || (quote.is_none() && !powershell && dir.contains('\\'))
+    {
+        return None;
+    }
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix(';'))
+        .or_else(|| rest.strip_prefix("\r\n"))
+        .or_else(|| rest.strip_prefix('\n'))?
+        .trim();
+    (!rest.is_empty()).then_some((dir, rest))
+}
+
+/// Whether `cmd` uses syntax or cmdlets that only PowerShell understands.
+fn needs_powershell(cmd: &str) -> bool {
+    const VERBS: &[&str] = &[
+        "add", "clear", "compare", "compress", "convert", "convertfrom", "convertto", "copy",
+        "disable", "enable", "expand", "export", "find", "foreach", "format", "get", "group",
+        "import", "install", "invoke", "join", "measure", "move", "new", "out", "read", "register",
+        "remove", "rename", "resolve", "restart", "select", "set", "sort", "split", "start",
+        "stop", "tee", "test", "uninstall", "update", "wait", "where", "write",
+    ];
+    const ALIASES: &[&str] = &["foreach", "gc", "gci", "iex", "irm", "iwr", "select", "sls", "where"];
+    if cmd.contains(['$', '`'])
+        || ["@'", "@\"", "@(", "@{", "::"]
+            .iter()
+            .any(|t| cmd.contains(t))
+    {
+        return true;
+    }
+    if cmd.starts_with(['&', '(', '[', '{', '.'])
+        && !cmd.starts_with(r".\")
+        && !cmd.starts_with("./")
+    {
+        return true;
+    }
+    cmd.split([' ', '\t', '\r', '\n', ';', '|', '(', '{', '='])
+        .any(|word| {
+            let low = word.to_ascii_lowercase();
+            low.split_once('-').is_some_and(|(verb, noun)| {
+                VERBS.contains(&verb) && noun.starts_with(|c: char| c.is_ascii_alphabetic())
+            }) || ALIASES.contains(&low.as_str())
+        })
+}
+
+/// Built-in command for one plain `Get-Content`, `Get-ChildItem` or `Select-String` call.
+/// Any parameter not listed here means "no exact equivalent".
+fn simple_cmdlet_equivalent(cmd: &str) -> Option<String> {
+    if cmd.contains(['|', ';', '&', '$', '(', ')', '{', '}', '@', '`', '<', '>', ',', '\n', '\r']) {
+        return None;
+    }
+    let mut words: Vec<String> = Vec::new();
+    let mut rest = cmd.trim();
+    while let Some(first) = rest.chars().next() {
+        let (word, tail) = if matches!(first, '"' | '\'') {
+            let (word, tail) = rest[1..].split_once(first)?;
+            if !tail.is_empty() && !tail.starts_with([' ', '\t']) {
+                return None;
+            }
+            (word, tail)
+        } else {
+            let (word, tail) = rest.split_at(rest.find([' ', '\t']).unwrap_or(rest.len()));
+            if word.contains(['"', '\'']) {
+                return None;
+            }
+            (word, tail)
+        };
+        words.push(word.to_string());
+        rest = tail.trim_start();
+    }
+    let verb = words.first()?.to_ascii_lowercase();
+    let kind = match verb.as_str() {
+        "get-content" | "gc" | "type" => 'c',
+        "get-childitem" | "gci" | "dir" => 'l',
+        "select-string" | "sls" => 's',
+        _ => return None,
+    };
+    let (mut plain, mut flags) = (Vec::new(), std::collections::BTreeMap::new());
+    let mut it = words.into_iter().skip(1);
+    while let Some(word) = it.next() {
+        let Some(name) = word.strip_prefix('-').map(str::to_ascii_lowercase) else {
+            plain.push(word);
+            continue;
+        };
+        let takes_value = match (kind, name.as_str()) {
+            ('c', "raw") | ('l', "recurse" | "force" | "file" | "name") => false,
+            ('s', "simplematch" | "casesensitive") => false,
+            (_, "path" | "literalpath")
+            | ('c', "tail" | "totalcount")
+            | ('l', "filter")
+            | ('s', "pattern") => true,
+            _ => return None,
+        };
+        let value = if takes_value { it.next()? } else { String::new() };
+        let key = if name == "literalpath" {
+            "path".to_string()
+        } else {
+            name
+        };
+        if flags.insert(key, value).is_some() {
+            return None;
+        }
+    }
+    let mut plain = plain.into_iter();
+    let has = |f: &std::collections::BTreeMap<String, String>, k: &str| f.contains_key(k);
+    let out = match kind {
+        'c' => {
+            let path = posix_quote(&flags.remove("path").or_else(|| plain.next())?);
+            let count = |n: String| n.parse::<u32>().ok();
+            match (flags.remove("tail"), flags.remove("totalcount")) {
+                (None, None) => format!("cat {path}"),
+                (Some(n), None) => format!("tail -n {} {path}", count(n)?),
+                (None, Some(n)) => format!("head -n {} {path}", count(n)?),
+                _ => return None,
+            }
+        }
+        'l' => {
+            let path = flags.remove("path").or_else(|| plain.next());
+            let filter = flags.remove("filter");
+            let quoted = path.as_deref().map(posix_quote);
+            if path.as_deref().is_some_and(|p| p.contains(['*', '?'])) {
+                return None;
+            }
+            let force = has(&flags, "force");
+            if has(&flags, "recurse") || filter.is_some() || has(&flags, "file") {
+                let hidden = if force { " -H" } else { "" };
+                let depth = if has(&flags, "recurse") {
+                    ""
+                } else {
+                    " --max-depth 1"
+                };
+                let files = if has(&flags, "file") { " -t f" } else { "" };
+                let pattern = filter.map_or(" .".to_string(), |f| format!(" -g {}", posix_quote(&f)));
+                let dir = quoted.map_or(String::new(), |q| format!(" {q}"));
+                format!("fd{hidden} --no-ignore{depth}{files}{pattern}{dir}")
+            } else {
+                let all = if force { " -a" } else { "" };
+                format!(
+                    "ls{all}{}",
+                    quoted.map_or(String::new(), |q| format!(" {q}"))
+                )
+            }
+        }
+        _ => {
+            let pattern = flags.remove("pattern").or_else(|| plain.next())?;
+            let path = flags.remove("path").or_else(|| plain.next())?;
+            if path.contains(['*', '?']) {
+                return None;
+            }
+            let case = if has(&flags, "casesensitive") { "" } else { " -i" };
+            let fixed = if has(&flags, "simplematch") { " -F" } else { "" };
+            format!(
+                "rg -n{case}{fixed} -e {} {}",
+                posix_quote(&pattern),
+                posix_quote(&path)
+            )
+        }
+    };
+    plain.next().is_none().then_some(out)
 }
 
 #[cfg(test)]
@@ -1091,15 +1394,146 @@ fn is_hook_disabled() -> bool {
     crate::env_flag_compat("WYLDSH_DISABLE_HOOK", "FASTSH_DISABLE_HOOK")
 }
 
-fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
+/// The MCP tools wyldsh serves.
+const WYLDSH_TOOLS: [&str; 3] = ["run", "run_batch", "session"];
+
+/// Whether the agent can reach wyldsh right now.
+#[derive(Debug, PartialEq, Eq)]
+enum Reach {
+    Yes,
+    /// Not registered or switched off. The text, if any, tells the user how to fix it.
+    No(Option<String>),
+}
+
+/// A hook may block the native shell only when wyldsh is reachable. Anything doubtful counts as
+/// unreachable: a missed redirect costs a little time, a wrong one leaves the agent without a shell.
+fn hook_host_reach(host: HookHost, homes: &HomePaths, cwd: Option<&str>) -> Reach {
     let target_id = match host {
         HookHost::Antigravity => "antigravity",
         HookHost::ClaudeCode => "claude-code",
         HookHost::Zcode => "zcode",
     };
-    detect_targets(homes)
+    let targets: Vec<AgentTarget> = detect_targets(homes)
         .into_iter()
-        .any(|t| t.id == target_id && t.detected && is_target_configured(&t))
+        .filter(|t| t.id == target_id)
+        .collect();
+    if !targets
+        .first()
+        .is_some_and(|t| t.detected && is_target_configured(t) && server_command_exists(t))
+    {
+        return Reach::No(None);
+    }
+    if let Some((t, why)) = targets
+        .iter()
+        .find_map(|t| antigravity_hidden_reason(t).map(|why| (t, why)))
+    {
+        return Reach::No(Some(if antigravity_has_eager_flags(t) {
+            format!("{why}; run `wyldsh install` to repair it")
+        } else {
+            why
+        }));
+    }
+    if host == HookHost::ClaudeCode && claude_code_blocks_wyldsh(homes, cwd) {
+        return Reach::No(None);
+    }
+    Reach::Yes
+}
+
+fn json_server_entry(t: &AgentTarget) -> Option<Value> {
+    let ConfigKindSpec::JsonServers { path, .. } = t.kind else {
+        return None;
+    };
+    let root = read_json_object_or_empty(&t.config_path).ok()?;
+    json_get_path(&root, path)?.get("wyldsh").cloned()
+}
+
+/// False when the registered executable is an absolute path that no longer exists.
+fn server_command_exists(t: &AgentTarget) -> bool {
+    json_server_entry(t)
+        .as_ref()
+        .and_then(|e| e.get("command"))
+        .and_then(Value::as_str)
+        .is_none_or(|cmd| !Path::new(cmd).is_absolute() || Path::new(cmd).is_file())
+}
+
+/// Why Antigravity may be hiding wyldsh tools although the server is registered.
+fn antigravity_hidden_reason(t: &AgentTarget) -> Option<String> {
+    if t.id != "antigravity" {
+        return None;
+    }
+    let entry = json_server_entry(t)?;
+    let lists_run = |key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_array)
+            .filter(|list| !list.is_empty())
+            .map(|list| list.iter().any(|v| v.as_str() == Some("run")))
+    };
+    let what = if lists_run("disabledTools") == Some(true) {
+        "`disabledTools` turns off `run`"
+    } else if lists_run("enabledTools") == Some(false) {
+        "`enabledTools` leaves out `run`"
+    } else if entry
+        .get("tools")
+        .is_some_and(|tools| tools.as_object().is_none_or(|map| !map.is_empty()))
+    {
+        "the `tools` block can hide every wyldsh tool (seen in Antigravity 2.40+)"
+    } else {
+        return None;
+    };
+    Some(format!("{what} in {}", t.config_path.display()))
+}
+
+/// The entry carries the `eager` flags wyldsh v1.1.0 wrote.
+fn antigravity_has_eager_flags(t: &AgentTarget) -> bool {
+    t.id == "antigravity"
+        && json_server_entry(t).is_some_and(|entry| {
+            WYLDSH_TOOLS.iter().any(|name| {
+                json_get_path(&entry, &["tools", name, "eager"]) == Some(&Value::Bool(true))
+            })
+        })
+}
+
+/// Claude Code can switch a user-level server off for one project (`/mcp`) or deny its tools.
+fn claude_code_blocks_wyldsh(homes: &HomePaths, cwd: Option<&str>) -> bool {
+    let norm = |p: &str| {
+        p.replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    };
+    let read = |path: PathBuf| read_json_object_or_empty(&path).unwrap_or(Value::Null);
+    let state = read(homes.claude_json_dir.join(".claude.json"));
+    if let (Some(cwd), Some(projects)) = (
+        cwd.map(norm),
+        state.get("projects").and_then(Value::as_object),
+    ) {
+        let disabled = projects.iter().any(|(dir, project)| {
+            let dir = norm(dir);
+            (cwd == dir || cwd.strip_prefix(&dir).is_some_and(|rest| rest.starts_with('/')))
+                && project
+                    .get("disabledMcpServers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|list| list.iter().any(|v| v.as_str() == Some("wyldsh")))
+        });
+        if disabled {
+            return true;
+        }
+    }
+    let mut settings = vec![homes.claude_config_dir.join("settings.json")];
+    for dir in cwd.map(Path::new).into_iter().flat_map(Path::ancestors) {
+        for name in ["settings.json", "settings.local.json"] {
+            settings.push(dir.join(".claude").join(name));
+        }
+    }
+    settings.into_iter().any(|path| {
+        json_get_path(&read(path), &["permissions", "deny"])
+            .and_then(Value::as_array)
+            .is_some_and(|rules| {
+                rules.iter().filter_map(Value::as_str).any(|rule| {
+                    matches!(rule, "mcp__wyldsh" | "mcp__wyldsh__*" | "mcp__wyldsh__run")
+                })
+            })
+    })
 }
 
 /// PowerShell 5.1 treats Unicode curly quotes (`\u{2018}..=\u{201F}`) as string delimiters
@@ -1325,6 +1759,18 @@ fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool
         || (host == HookHost::Antigravity
             && (is_literal_pipe_to_wyldsh_cli(&low) || low.contains("antigravity_")))
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
+        || has_allow_shell_marker(&low)
+}
+
+/// `# allow-shell` as agents really type it: any spacing after `#`, and `-`, `_` or a space
+/// inside. The marker always wins, whatever the command is.
+fn has_allow_shell_marker(low: &str) -> bool {
+    low.split('#').skip(1).any(|rest| {
+        rest.trim_start_matches([' ', '\t'])
+            .strip_prefix("allow")
+            .and_then(|r| r.strip_prefix(['-', '_', ' ']))
+            .is_some_and(|r| r.starts_with("shell"))
+    })
 }
 
 fn evaluate_pre_tool_use_hook_with_homes(
@@ -1335,10 +1781,10 @@ fn evaluate_pre_tool_use_hook_with_homes(
     if is_hook_disabled() {
         return allow_json(host);
     }
-    if !homes.is_some_and(|h| is_hook_host_configured(host, h)) {
+    let Some(homes) = homes else {
         return allow_json(host);
-    }
-    let trimmed = stdin_json.trim();
+    };
+    let trimmed = strip_bom(stdin_json).trim();
     if trimmed.is_empty() {
         return allow_json(host);
     }
@@ -1405,7 +1851,28 @@ fn evaluate_pre_tool_use_hook_with_homes(
     if should_allow_native_shell_for_host(host, cmd, is_daemon) {
         return allow_json(host);
     }
-    deny_json(host)
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+    let session_cwd = text(val.get("cwd"));
+    // Only blocked calls get this far, so allowed ones never pay for reading the configs.
+    if let Reach::No(note) = hook_host_reach(host, homes, session_cwd.as_deref()) {
+        return allow_json_with_note(host, note.as_deref());
+    }
+    let own_cwd = match host {
+        HookHost::Antigravity => {
+            text(json_get_path(&val, &["toolCall", "args"]).and_then(|a| a.get("Cwd")))
+        }
+        _ => None,
+    };
+    let call = BlockedCall {
+        cmd,
+        cwd: own_cwd
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+            .or(session_cwd.as_deref()),
+        powershell: cfg!(windows) && host == HookHost::Antigravity
+            || tool_name == Some("PowerShell"),
+    };
+    deny_json(host, &call)
 }
 
 pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
@@ -1682,6 +2149,7 @@ pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> 
     run_install_opts(dry_run, root, false, false, None, None)
 }
 
+#[allow(dead_code)]
 pub fn run_install_opts(
     dry_run: bool,
     root: Option<&str>,
@@ -1689,6 +2157,23 @@ pub fn run_install_opts(
     no_hooks: bool,
     only: Option<&[String]>,
     profile: Option<&str>,
+) -> Result<String, String> {
+    run_install_opts_no_mcp(
+        dry_run, root, with_rules, no_hooks, only, profile, false, false,
+    )
+}
+
+/// CLI entry point for `wyldsh install`. `no_mcp`, `print_config`: see [`InstallRequest`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_install_opts_no_mcp(
+    dry_run: bool,
+    root: Option<&str>,
+    with_rules: bool,
+    no_hooks: bool,
+    only: Option<&[String]>,
+    profile: Option<&str>,
+    no_mcp: bool,
+    print_config: bool,
 ) -> Result<String, String> {
     let mut homes = HomePaths::from_env()?;
     if let Some(raw_profile) = profile {
@@ -1706,15 +2191,16 @@ pub fn run_install_opts(
         ),
         None => None,
     };
-    run_install_filtered(
-        &homes,
-        &current_exe,
+    let request = InstallRequest {
         dry_run,
-        resolved_root.as_deref(),
+        root: resolved_root.as_deref(),
         with_rules,
         no_hooks,
         only,
-    )
+        no_mcp,
+        print_config,
+    };
+    run_install_request(&homes, &current_exe, &request)
 }
 
 pub fn run_uninstall(dry_run: bool) -> Result<String, String> {
@@ -1749,6 +2235,21 @@ pub fn agent_ids() -> Vec<&'static str> {
     AGENTS.iter().map(|a| a.id).collect()
 }
 
+/// Everything `wyldsh install` can be asked to do.
+#[derive(Default)]
+pub struct InstallRequest<'a> {
+    pub dry_run: bool,
+    pub root: Option<&'a str>,
+    pub with_rules: bool,
+    pub no_hooks: bool,
+    pub only: Option<&'a [String]>,
+    /// Leave every MCP config alone and write only the binary, rules and hooks: for people who
+    /// serve wyldsh to their agents through an MCP hub. Implies `with_rules`.
+    pub no_mcp: bool,
+    /// Return the MCP entries (and rules) as text to paste, and write nothing.
+    pub print_config: bool,
+}
+
 /// [`run_install_with_opts`] limited to the agent ids in `only` (all agents when `None`):
 /// MCP configs, usage rules, and enforcement hooks of other agents are left untouched.
 pub fn run_install_filtered(
@@ -1760,6 +2261,34 @@ pub fn run_install_filtered(
     no_hooks: bool,
     only: Option<&[String]>,
 ) -> Result<String, String> {
+    let request = InstallRequest {
+        dry_run,
+        root,
+        with_rules,
+        no_hooks,
+        only,
+        no_mcp: false,
+        print_config: false,
+    };
+    run_install_request(homes, source_exe, &request)
+}
+
+pub fn run_install_request(
+    homes: &HomePaths,
+    source_exe: &Path,
+    request: &InstallRequest,
+) -> Result<String, String> {
+    let &InstallRequest {
+        dry_run,
+        root,
+        with_rules,
+        no_hooks,
+        only,
+        no_mcp,
+        print_config,
+    } = request;
+    let dry_run = dry_run || print_config;
+    let with_rules = with_rules || no_mcp;
     if let Some(ids) = only {
         if let Some(bad) = ids.iter().find(|id| crate::agents::find_agent(id).is_none()) {
             return Err(format!(
@@ -1797,8 +2326,11 @@ pub fn run_install_filtered(
             target_exe.display()
         ));
     } else {
-        install_binary(source_exe, &target_exe)?;
+        let old_exe = install_binary(source_exe, &target_exe)?;
         out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
+        if old_exe.is_some() {
+            out.push_str("  Note: running wyldsh MCP sessions keep the old copy until restarted.\n");
+        }
     }
 
     // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
@@ -1812,22 +2344,26 @@ pub fn run_install_filtered(
         ));
     }
 
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if dry_run {
-        out.push_str(&format!(
-            "Start Menu: would create {}\n\n",
-            shortcut_path.display()
-        ));
+    if no_mcp {
+        out.push_str("Start Menu: skipped (--no-mcp)\n\n");
     } else {
-        match create_start_menu_shortcut(&shortcut_path, &config_exe) {
-            Ok(()) => out.push_str(&format!(
-                "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if dry_run {
+            out.push_str(&format!(
+                "Start Menu: would create {}\n\n",
                 shortcut_path.display()
-            )),
-            Err(e) => out.push_str(&format!(
-                "Start Menu: warning ({}): {e}\n\n",
-                shortcut_path.display()
-            )),
+            ));
+        } else {
+            match create_start_menu_shortcut(&shortcut_path, &config_exe) {
+                Ok(()) => out.push_str(&format!(
+                    "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+                    shortcut_path.display()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Start Menu: warning ({}): {e}\n\n",
+                    shortcut_path.display()
+                )),
+            }
         }
     }
 
@@ -1836,14 +2372,17 @@ pub fn run_install_filtered(
         args.push("--root".to_string());
         args.push(r.to_string());
     }
+    if print_config {
+        return config_snippets(homes, request, &config_exe, &args);
+    }
 
-    let targets = detect_targets(homes);
+    let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
-    for t in &targets {
+    for t in &mut targets {
         if !allowed(t.id) {
             out.push_str(&format!("  - {:<15} skipped (not in --only)\n", t.name));
             continue;
@@ -1853,7 +2392,44 @@ pub fn run_install_filtered(
             continue;
         }
         detected_count += 1;
+        if no_mcp {
+            out.push_str(&format!("  - {:<15} MCP config left alone (--no-mcp)\n", t.name));
+            continue;
+        }
+        let existing_args = match registered_args(t) {
+            Ok(existing) => existing.unwrap_or_default(),
+            Err(e) => {
+                if dry_run {
+                    t.detected = false;
+                }
+                failed_count += 1;
+                out.push_str(&format!(
+                    "  ✗ {:<15} {} {}: {e}\n",
+                    t.name,
+                    if dry_run { "would fail" } else { "failed" },
+                    t.config_path.display()
+                ));
+                continue;
+            }
+        };
+        let kept_args = user_args_to_keep(&existing_args, &args);
+        let replaced_args = root.is_none()
+            && kept_args.is_none()
+            && !existing_args.is_empty()
+            && existing_args != args;
+        let eff_args = kept_args.as_deref().unwrap_or(&args);
         if dry_run {
+            if let Err(e) = preview(|| register_target(t, &config_exe, eff_args)) {
+                t.detected = false;
+                failed_count += 1;
+                out.push_str(&format!(
+                    "  ✗ {:<15} would fail {}: {e}\n",
+                    t.name,
+                    t.config_path.display()
+                ));
+                continue;
+            }
+            succeeded_count += 1;
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
                 t.name,
@@ -1862,25 +2438,8 @@ pub fn run_install_filtered(
             continue;
         }
 
-        let res = match t.kind {
-            ConfigKindSpec::JsonServers {
-                path,
-                shape,
-                ensure_schema_version,
-            } => upsert_json_servers(
-                &t.config_path,
-                path,
-                shape,
-                ensure_schema_version,
-                &config_exe,
-                &args,
-            ),
-            ConfigKindSpec::TomlServers => upsert_codex_toml_config(&t.config_path, &config_exe, &args),
-            ConfigKindSpec::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &config_exe, &args),
-            ConfigKindSpec::YamlMapServers { section } => {
-                upsert_yaml_map_entry(&t.config_path, section, "wyldsh", &config_exe, &args)
-            }
-        };
+        let had_eager_flags = antigravity_has_eager_flags(t);
+        let res = register_target(t, &config_exe, eff_args);
         match res {
             Ok(backed_up) => {
                 succeeded_count += 1;
@@ -1891,6 +2450,28 @@ pub fn run_install_filtered(
                     t.config_path.display(),
                     bak_note
                 ));
+                if kept_args.is_some() {
+                    out.push_str(&format!(
+                        "    Kept your MCP arguments `{}` (to drop them, run `wyldsh uninstall` first).\n",
+                        eff_args.join(" ")
+                    ));
+                }
+                if replaced_args {
+                    out.push_str(&format!(
+                        "    Replaced the arguments `{}`, which did not start with `mcp`.\n",
+                        existing_args.join(" ")
+                    ));
+                }
+                if had_eager_flags && !antigravity_has_eager_flags(t) {
+                    out.push_str(
+                        "    Repaired: removed the `eager` tool flags that can hide every wyldsh tool in Antigravity.\n",
+                    );
+                }
+                if let Some(why) = antigravity_hidden_reason(t) {
+                    out.push_str(&format!(
+                        "    Note: {why}. The wyldsh hook will not block `run_command` until that changes.\n"
+                    ));
+                }
             }
             Err(e) => {
                 failed_count += 1;
@@ -1906,7 +2487,7 @@ pub fn run_install_filtered(
 
     if detected_count == 0 {
         out.push_str("\nNo supported AI agent config directories detected.\n");
-    } else if dry_run || succeeded_count > 0 {
+    } else if !no_mcp && (dry_run || succeeded_count > 0) {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `wyldsh`.\n");
         if !with_rules {
             out.push_str(
@@ -1915,7 +2496,7 @@ pub fn run_install_filtered(
         }
     }
     if with_rules {
-        let mut rules = detect_rule_targets(homes, &targets, dry_run, no_hooks);
+        let mut rules = detect_rule_targets(homes, &targets, dry_run || no_mcp, no_hooks);
         rules.retain(|r| allowed(r.agent()));
         if rules.iter().any(|r| match r {
             RuleTarget::Standalone { detected, .. } | RuleTarget::MarkedBlock { detected, .. } => {
@@ -1985,7 +2566,9 @@ pub fn run_install_filtered(
             }
         }
 
-        let mut hook_targets = detect_hook_targets(homes, &targets, dry_run);
+        // A hook may only block the shell where it can see that wyldsh is registered, so with
+        // `--no-mcp` agents that reach wyldsh through a hub get rules but no hook.
+        let mut hook_targets = detect_hook_targets(homes, &targets, dry_run && !no_mcp);
         hook_targets.retain(|h| allowed(h.agent()));
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
@@ -1999,6 +2582,10 @@ pub fn run_install_filtered(
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
                         if dry_run {
+                            if let Err(e) = preview(|| upsert_json_hook(path, *kind, &config_exe)) {
+                                out.push_str(&format!("  - would skip {}: {e}\n", path.display()));
+                                continue;
+                            }
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
                             match upsert_json_hook(path, *kind, &config_exe) {
@@ -2068,12 +2655,224 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
-    if !dry_run && detected_count > 0 && succeeded_count == 0 {
+    if !dry_run && !no_mcp && detected_count > 0 && succeeded_count == 0 {
         return Err(format!(
             "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"
         ));
     }
     Ok(out)
+}
+
+/// The text of `--print-config`: for each agent what the installer would write into an empty file,
+/// so nothing else from the user's own files is shown.
+fn config_snippets(
+    homes: &HomePaths,
+    request: &InstallRequest,
+    exe: &Path,
+    args: &[String],
+) -> Result<String, String> {
+    let mut targets = detect_targets(homes);
+    match request.only {
+        None => targets.retain(|t| t.detected),
+        Some(ids) => {
+            // An agent that is not on this computer is shown with its first location.
+            let found: Vec<_> = targets.iter().filter(|t| t.detected).map(|t| t.id).collect();
+            targets.retain(|t| ids.iter().any(|id| id == t.id) && (t.detected || !found.contains(&t.id)));
+            targets.dedup_by(|a, b| a.id == b.id && !a.detected);
+            targets.iter_mut().for_each(|t| t.detected = true);
+        }
+    }
+    if targets.is_empty() {
+        return Err("no supported AI agent detected; name one with --only <id>".to_string());
+    }
+    let written = |update: &dyn Fn() -> Result<bool, String>| {
+        preview(update)?;
+        Ok::<_, String>(PREVIEWED.take())
+    };
+    // Below a file, so it never exists.
+    let empty = |path: &Path| path.join("empty");
+    let mut parts = Vec::new();
+    for t in targets.iter().filter(|_| !request.no_mcp) {
+        let existing = registered_args(t)
+            .map_err(|e| format!("{}: {e}", t.name))?
+            .unwrap_or_default();
+        let kept = user_args_to_keep(&existing, args);
+        let fresh = AgentTarget {
+            config_path: empty(&t.config_path),
+            ..t.clone()
+        };
+        let text = written(&|| register_target(&fresh, exe, kept.as_deref().unwrap_or(args)))?;
+        let comment = match t.kind {
+            ConfigKindSpec::JsonServers { .. } => "//",
+            _ => "#",
+        };
+        parts.push(format!("{comment} {}: {}\n{text}", t.name, t.config_path.display()));
+    }
+    if request.with_rules || request.no_mcp {
+        for r in detect_rule_targets(homes, &targets, true, request.no_hooks) {
+            let agent = r.agent();
+            let (path, text) = match r {
+                RuleTarget::Standalone {
+                    path,
+                    content,
+                    detected: true,
+                    ..
+                } => (path, content),
+                RuleTarget::MarkedBlock {
+                    path,
+                    content,
+                    detected: true,
+                    ..
+                } => {
+                    let (from, to) = (RULE_BLOCK_START, RULE_BLOCK_END);
+                    let policy = EmptyFilePolicy::DeleteFile;
+                    let file = empty(&path);
+                    (
+                        path,
+                        written(&|| upsert_marked_block(&file, from, to, &content, policy))?,
+                    )
+                }
+                _ => continue,
+            };
+            parts.push(format!("<!-- {agent} rules: {} -->\n{text}", path.display()));
+        }
+    }
+    if !exe.is_file() {
+        eprintln!(
+            "note: {} does not exist yet; run `wyldsh install` to copy the binary first",
+            exe.display()
+        );
+    }
+    Ok(parts
+        .iter()
+        .map(|p| p.trim_end())
+        .collect::<Vec<_>>()
+        .join("\n\n"))
+}
+
+/// The arguments already registered, when a plain `wyldsh install` would otherwise drop the ones
+/// the user added (such as a `--root` fence).
+fn user_args_to_keep(existing: &[String], requested: &[String]) -> Option<Vec<String>> {
+    (requested == ["mcp"] && existing.len() > 1 && existing[0] == "mcp").then(|| existing.to_vec())
+}
+
+fn unreadable_entry(what: &str) -> String {
+    format!(
+        "wyldsh cannot safely rewrite its existing entry ({what}); the file was left untouched. Write the entry as a plain `command` and an `args` list of text, or remove it, then install again"
+    )
+}
+
+/// The arguments the config passes to wyldsh today; `None` without an entry. An error means they
+/// could not be read completely, so rewriting the entry could lose one.
+fn registered_args(t: &AgentTarget) -> Result<Option<Vec<String>>, String> {
+    let strings = |v: Option<&Value>| match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_array()
+            .and_then(|a| a.iter().map(|a| a.as_str().map(str::to_owned)).collect())
+            .map(Some)
+            .ok_or_else(|| unreadable_entry("its arguments are not a list of text")),
+    };
+    let Ok(raw) = fs::read_to_string(&t.config_path) else {
+        return Ok(None);
+    };
+    match t.kind {
+        ConfigKindSpec::JsonServers { .. } => {
+            let Some(entry) = json_server_entry(t) else {
+                return Ok(None);
+            };
+            match entry.get("command") {
+                Some(argv @ Value::Array(_)) => {
+                    Ok(strings(Some(argv))?.map(|argv| argv.into_iter().skip(1).collect()))
+                }
+                _ => strings(entry.get("args")),
+            }
+        }
+        ConfigKindSpec::TomlServers => Ok(read_toml_entry(strip_bom(&raw))?.args),
+        ConfigKindSpec::DshCordisYaml => {
+            let lines: Vec<String> = strip_bom(&raw).lines().map(str::to_string).collect();
+            let Some(body) = dsh_config_body(&lines)? else {
+                return Ok(None);
+            };
+            Ok(read_yaml_entry(&lines, body)?
+                .and_then(|e| e.args)
+                .map(|(_, args)| args))
+        }
+        ConfigKindSpec::YamlMapServers { section } => {
+            let lines: Vec<String> = strip_bom(&raw).lines().map(str::to_string).collect();
+            let Some(span) =
+                inspect_yaml_map_section(&lines, section, "wyldsh").and_then(|s| s.entry_span)
+            else {
+                return Ok(None);
+            };
+            check_yaml_entry_header(&lines[span.start])?;
+            Ok(read_yaml_entry(&lines, span.start + 1..span.end)?
+                .and_then(|e| e.args)
+                .map(|(_, args)| args))
+        }
+    }
+}
+
+/// Undoes what earlier wyldsh versions wrote and later clients choke on, touching nothing else.
+/// For `wyldsh update`, which replaces the program without running `install`.
+pub fn repair_known_bad_configs() -> Vec<String> {
+    HomePaths::from_env().map_or_else(|_| Vec::new(), |homes| repair_known_bad_configs_in(&homes))
+}
+
+fn repair_known_bad_configs_in(homes: &HomePaths) -> Vec<String> {
+    let mut report = Vec::new();
+    for t in detect_targets(homes) {
+        if !antigravity_has_eager_flags(&t) {
+            continue;
+        }
+        let entry = json_server_entry(&t);
+        let command = entry
+            .as_ref()
+            .and_then(|e| e.get("command"))
+            .and_then(Value::as_str);
+        let Some(command) = command else {
+            continue;
+        };
+        let updated = registered_args(&t).and_then(|args| {
+            register_target(
+                &t,
+                Path::new(command),
+                &args.unwrap_or_else(|| vec!["mcp".into()]),
+            )
+        });
+        report.push(match updated {
+            Ok(_) => format!(
+                "repaired {} (reload MCP servers in {})",
+                t.config_path.display(),
+                t.name
+            ),
+            Err(e) => format!("could not repair {}: {e}", t.config_path.display()),
+        });
+    }
+    report
+}
+
+/// Writes the wyldsh MCP entry into one agent config. Returns whether a backup was created.
+fn register_target(t: &AgentTarget, exe: &Path, args: &[String]) -> Result<bool, String> {
+    match t.kind {
+        ConfigKindSpec::JsonServers {
+            path,
+            shape,
+            ensure_schema_version,
+        } => upsert_json_servers(&t.config_path, path, shape, ensure_schema_version, exe, args),
+        ConfigKindSpec::TomlServers => {
+            let defaults = if t.id == "codex" {
+                CODEX_ENTRY_DEFAULTS
+            } else {
+                &[]
+            };
+            upsert_codex_toml_config(&t.config_path, exe, args, defaults)
+        }
+        ConfigKindSpec::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, exe, args),
+        ConfigKindSpec::YamlMapServers { section } => {
+            upsert_yaml_map_entry(&t.config_path, section, "wyldsh", exe, args)
+        }
+    }
 }
 
 /// Identity of the file `path` opens to: (volume serial, file index) on Windows, (dev, ino) elsewhere.
@@ -2164,7 +2963,11 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                 }
             } else {
                 let has_entry = is_target_configured(t);
-                if has_entry {
+                if let Some(e) = unreadable_json_mentioning_wyldsh(&t.config_path) {
+                    let warn = format!("{}: {e}", t.config_path.display());
+                    out.push_str(&format!("  ⚠ {:<15} {warn}\n", t.name));
+                    warnings.push(warn);
+                } else if has_entry {
                     out.push_str(&format!(
                         "  ✔ {:<15} would remove wyldsh from {}\n",
                         t.name,
@@ -2307,7 +3110,15 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_hooks: Vec<HookTarget> = detect_hook_targets(homes, &targets, true)
+    let all_hooks = detect_hook_targets(homes, &targets, true);
+    for h in &all_hooks {
+        if let HookTarget::Json { path, .. } = h {
+            if let Some(e) = unreadable_json_mentioning_wyldsh(path) {
+                warnings.push(format!("{}: {e}", path.display()));
+            }
+        }
+    }
+    let active_hooks: Vec<HookTarget> = all_hooks
         .into_iter()
         .filter(|h| match h {
             HookTarget::Json { path, kind, .. } => json_hook_has_wyldsh(path, *kind),
@@ -2427,41 +3238,112 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     Ok(out)
 }
 
-fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = target_exe.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
-    let pid = std::process::id();
-    let tmp_exe = target_exe.with_extension(format!("exe.tmp.{pid}"));
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
-    let _ = fs::remove_file(&tmp_exe);
-    let _ = fs::remove_file(&old_exe);
-
-    fs::copy(source_exe, &tmp_exe)
-        .map_err(|e| format!("failed to copy to {}: {e}", tmp_exe.display()))?;
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            let _ = fs::remove_file(&tmp_exe);
-            return Err(format!("failed to rotate existing binary {}: {e}", target_exe.display()));
-        }
-        true
-    } else {
-        false
-    };
-
-    if let Err(e) = fs::rename(&tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
-        }
+    let _lock = lock_binary_dir(target_exe)?;
+    let tmp_exe = unused_exe_sibling(target_exe, "tmp");
+    if let Err(e) = fs::copy(source_exe, &tmp_exe) {
         let _ = fs::remove_file(&tmp_exe);
-        return Err(format!("failed to install {}: {e}", target_exe.display()));
+        return Err(format!("failed to copy to {}: {e}", tmp_exe.display()));
     }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
-    }
+    let old_exe = swap_binary(&tmp_exe, target_exe)?;
     crate::update::cleanup_stale_exe_artifacts(target_exe);
+    Ok(old_exe.filter(|old| old.exists()))
+}
+
+/// Moves `target_exe` aside and `tmp_exe` into its place. Windows lets a running executable be
+/// renamed but not overwritten, so sessions started from the old file keep running. On failure
+/// the old file goes back and `tmp_exe` is deleted. Returns where the old file was moved.
+pub(crate) fn swap_binary(tmp_exe: &Path, target_exe: &Path) -> Result<Option<PathBuf>, String> {
+    let moved_old = target_exe
+        .exists()
+        .then(|| unused_exe_sibling(target_exe, "old"));
+    if let Some(old_exe) = &moved_old {
+        if let Err(e) = rename_with_retry(target_exe, old_exe) {
+            let _ = fs::remove_file(tmp_exe);
+            return Err(format!(
+                "failed to move the existing {} aside: {e} (nothing was changed)",
+                target_exe.display()
+            ));
+        }
+    }
+    let Err(e) = rename_with_retry(tmp_exe, target_exe) else {
+        return Ok(moved_old);
+    };
+    let outcome = match &moved_old {
+        None => "nothing was installed".to_string(),
+        Some(old_exe) => match rename_with_retry(old_exe, target_exe)
+            .or_else(|_| fs::copy(old_exe, target_exe).map(|_| ()))
+        {
+            Ok(()) => "the previous version was put back".to_string(),
+            Err(undo) => format!(
+                "the previous version could not be put back ({undo}); rename {} to {}",
+                old_exe.display(),
+                target_exe.display()
+            ),
+        },
+    };
+    let _ = fs::remove_file(tmp_exe);
+    Err(format!("failed to install {}: {e}; {outcome}", target_exe.display()))
+}
+
+/// `wyldsh.exe.<kind>.<digits>` next to `target_exe`, not in use yet. Only all-digit suffixes are
+/// swept by [`crate::update::cleanup_stale_exe_artifacts`].
+fn unused_exe_sibling(target_exe: &Path, kind: &str) -> PathBuf {
+    let pid = u64::from(std::process::id());
+    (0u64..)
+        .map(|n| target_exe.with_extension(format!("exe.{kind}.{}", pid + (n << 32))))
+        .find(|path| !path.exists() || fs::remove_file(path).is_ok())
+        .expect("an unused file name exists")
+}
+
+/// Virus scanners briefly hold a new executable open, so one refused rename is not a failure yet.
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut result = fs::rename(from, to);
+    for wait_ms in [20, 50, 100, 200, 400] {
+        if result.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait_ms));
+        result = fs::rename(from, to);
+    }
+    result
+}
+
+/// Lets one installer at a time replace the binary: two at once could sweep each other's files.
+/// Windows drops the lock file when its handle closes, even if the installer is killed.
+#[cfg(windows)]
+pub(crate) fn lock_binary_dir(target_exe: &Path) -> Result<fs::File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+    let lock_path = target_exe.with_extension("exe.lock");
+    let start = Instant::now();
+    loop {
+        let opened = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&lock_path);
+        match opened {
+            Ok(file) => return Ok(file),
+            Err(e) if start.elapsed().as_secs() >= 10 => {
+                return Err(format!(
+                    "cannot lock {}: {e} (is another wyldsh install running?)",
+                    lock_path.display()
+                ));
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn lock_binary_dir(_target_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
@@ -2733,7 +3615,7 @@ fn remove_start_menu_shortcut(_shortcut_path: &Path) -> Result<bool, String> {
 }
 
 fn ensure_backup(path: &Path) -> Result<bool, String> {
-    if !path.is_file() {
+    if PREVIEW_ONLY.get() || !path.is_file() {
         return Ok(false);
     }
     let mut bak = path.as_os_str().to_os_string();
@@ -2820,14 +3702,19 @@ fn strip_jsonc(raw: &str) -> String {
                 i += 1;
             }
         } else if bytes[i..].starts_with(b"/*") {
-            i += 2;
-            while i < bytes.len() {
-                if bytes[i..].starts_with(b"*/") {
-                    i += 2;
-                    break;
+            // Blank the comment out byte by byte so parse errors keep their line and column.
+            let end = bytes[i + 2..]
+                .windows(2)
+                .position(|w| w == b"*/")
+                .map_or(bytes.len(), |at| i + 2 + at + 2);
+            no_comments.extend(bytes[i..end].iter().map(|&b| {
+                if matches!(b, b'\n' | b'\r') {
+                    b
+                } else {
+                    b' '
                 }
-                i += 1;
-            }
+            }));
+            i = end;
         } else {
             no_comments.push(b);
             i += 1;
@@ -2857,9 +3744,8 @@ fn strip_jsonc(raw: &str) -> String {
             while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
                 k += 1;
             }
-            if !matches!(no_comments.get(k), Some(&b'}') | Some(&b']')) {
-                clean.push(b);
-            }
+            let trailing = matches!(no_comments.get(k), Some(&b'}') | Some(&b']'));
+            clean.push(if trailing { b' ' } else { b });
         } else {
             clean.push(b);
         }
@@ -3373,14 +4259,6 @@ fn patch_jsonc_remove(raw: &str, json_path: &[&str]) -> Option<String> {
     Some(cur)
 }
 
-fn should_preserve_jsonc(file_path: &Path, raw_no_bom: &str) -> bool {
-    has_jsonc_comments(raw_no_bom)
-        || file_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("jsonc"))
-}
-
 fn prune_empty_nested_json_path(root: &mut Value, json_path: &[&str]) {
     if json_path.len() <= 1 {
         return;
@@ -3404,7 +4282,36 @@ fn prune_empty_nested_json_path(root: &mut Value, json_path: &[&str]) {
 
 fn parse_json_str(raw: &str) -> Result<Value, String> {
     let clean = strip_jsonc(strip_bom(raw));
-    serde_json::from_str::<Value>(&clean).map_err(|e| format!("invalid JSON: {e}"))
+    serde_json::from_str::<Value>(&clean).map_err(|e| {
+        let fix = match missing_json_closers(&clean) {
+            Some(closers) if e.is_eof() => format!("it ends early, so add `{closers}` at the end"),
+            _ => format!("correct it near line {}", e.line().max(1)),
+        };
+        format!("invalid JSON: {e}. The file was not changed; {fix}, then run the command again")
+    })
+}
+
+/// The brackets that would complete a JSON text cut off after a finished value.
+fn missing_json_closers(clean: &str) -> Option<String> {
+    let mut open = Vec::new();
+    let (mut in_str, mut esc) = (false, false);
+    for c in clean.chars() {
+        match c {
+            _ if esc => esc = false,
+            '\\' if in_str => esc = true,
+            '"' => in_str = !in_str,
+            _ if in_str => {}
+            '{' => open.push('}'),
+            '[' => open.push(']'),
+            '}' | ']' if open.pop() != Some(c) => return None,
+            _ => {}
+        }
+    }
+    let closers: String = open.iter().rev().collect();
+    (!in_str
+        && !closers.is_empty()
+        && serde_json::from_str::<Value>(&format!("{clean}{closers}")).is_ok())
+    .then_some(closers)
 }
 
 fn json_servers_has_wyldsh(raw: &str, path: &[&str], shape: JsonServerShape) -> bool {
@@ -3439,7 +4346,7 @@ fn upsert_json_servers(
         None
     };
     let mut root_val = match existing_raw.as_deref() {
-        Some(raw) if !strip_bom(raw).trim().is_empty() => parse_json_str(strip_bom(raw).trim())?,
+        Some(raw) if !strip_bom(raw).trim().is_empty() => parse_json_str(raw)?,
         _ => Value::Object(Map::new()),
     };
     let root_obj = root_val
@@ -3564,7 +4471,7 @@ fn upsert_json_servers(
 
     if let Some(raw) = existing_raw.as_deref() {
         let body = strip_bom(raw);
-        if !body.trim().is_empty() && should_preserve_jsonc(file_path, body) {
+        if !body.trim().is_empty() {
             if let Some(patched) =
                 patch_jsonc_upsert(body, json_path, &wyldsh_val, ensure_schema_version)
             {
@@ -3583,11 +4490,10 @@ fn upsert_json_servers(
 fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, String> {
     let raw = fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?;
     let body = strip_bom(&raw);
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
+    if body.trim().is_empty() {
         return Ok(false);
     }
-    let mut root_val = parse_json_str(trimmed)?;
+    let mut root_val = parse_json_str(body)?;
     let Some(servers_obj) = json_get_obj_path_mut(&mut root_val, json_path) else {
         return Ok(false);
     };
@@ -3596,19 +4502,17 @@ fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, Str
     }
     prune_empty_nested_json_path(&mut root_val, json_path);
 
-    if should_preserve_jsonc(file_path, body) {
-        if let Some(patched) = patch_jsonc_remove(body, json_path) {
-            if let Ok(parsed) = parse_json_str(&patched) {
-                if !json_servers_has_wyldsh(&patched, json_path, JsonServerShape::Standard)
-                    && (parsed == root_val
-                        || json_get_path(&parsed, json_path)
-                            .and_then(|v| v.as_object())
-                            .is_some_and(|o| o.is_empty()))
-                {
-                    let _ = ensure_backup(file_path)?;
-                    atomic_write_text(file_path, &patched)?;
-                    return Ok(true);
-                }
+    if let Some(patched) = patch_jsonc_remove(body, json_path) {
+        if let Ok(parsed) = parse_json_str(&patched) {
+            if !json_servers_has_wyldsh(&patched, json_path, JsonServerShape::Standard)
+                && (parsed == root_val
+                    || json_get_path(&parsed, json_path)
+                        .and_then(|v| v.as_object())
+                        .is_some_and(|o| o.is_empty()))
+            {
+                let _ = ensure_backup(file_path)?;
+                atomic_write_text(file_path, &patched)?;
+                return Ok(true);
             }
         }
     }
@@ -3617,16 +4521,75 @@ fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, Str
     Ok(true)
 }
 
+/// The parse error of a broken JSON file that still names wyldsh.
+fn unreadable_json_mentioning_wyldsh(path: &Path) -> Option<String> {
+    if !path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonc"))
+    {
+        return None;
+    }
+    let raw = fs::read_to_string(path).ok()?;
+    if !raw.contains("wyldsh") || strip_bom(&raw).trim().is_empty() {
+        return None;
+    }
+    parse_json_str(&raw).err()
+}
+
 fn read_json_object_or_empty(path: &Path) -> Result<Value, String> {
     if !path.is_file() {
         return Ok(Value::Object(Map::new()));
     }
     let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
-    let trimmed = strip_bom(&raw).trim();
-    if trimmed.is_empty() {
+    if strip_bom(&raw).trim().is_empty() {
         return Ok(Value::Object(Map::new()));
     }
-    parse_json_str(trimmed)
+    parse_json_str(&raw)
+}
+
+/// Writes `root`, which differs from the file on disk only in its top-level member `key`.
+/// Every other byte of the user's file (order, formatting, comments) stays as it was.
+fn write_json_member(path: &Path, key: &str, root: &Value) -> Result<bool, String> {
+    if let Ok(raw) = fs::read_to_string(path) {
+        let body = strip_bom(&raw);
+        if parse_json_str(body).ok().as_ref() == Some(root) {
+            return Ok(false);
+        }
+        if let Some(patched) = patch_top_level_member(body, key, root.get(key)) {
+            if parse_json_str(&patched).ok().as_ref() == Some(root) {
+                let backed_up = ensure_backup(path)?;
+                atomic_write_text(path, &patched)?;
+                return Ok(backed_up);
+            }
+        }
+    }
+    write_json_pretty(path, root)
+}
+
+fn patch_top_level_member(raw: &str, key: &str, val: Option<&Value>) -> Option<String> {
+    let JsoncKind::Object {
+        open_brace,
+        close_brace,
+        members,
+    } = parse_jsonc_root(raw)?.kind
+    else {
+        return None;
+    };
+    match (members.iter().position(|m| m.key == key), val) {
+        (Some(idx), Some(val)) => {
+            let nl = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+            let node = &members[idx];
+            let text = format_json_indented(val, jsonc_indent_of(raw, node.key_start), nl)?;
+            Some(format!(
+                "{}{text}{}",
+                &raw[..node.value.start],
+                &raw[node.value.end..]
+            ))
+        }
+        (Some(idx), None) => Some(remove_jsonc_member(raw, &members, idx)),
+        (None, Some(val)) => insert_jsonc_member(raw, open_brace, close_brace, &members, key, val),
+        (None, None) => Some(raw.to_string()),
+    }
 }
 
 fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
@@ -3638,12 +4601,25 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
 }
 
 fn antigravity_hook_command(target_exe: &Path) -> String {
-    let exe = target_exe.to_string_lossy();
+    // `cmd.exe` expands `%VAR%` even inside double quotes; escape `%` and strip `"`.
+    let exe = target_exe
+        .to_string_lossy()
+        .replace('%', "%%")
+        .replace('"', "");
     format!("\"{exe}\" hook antigravity")
 }
 
 fn claude_code_hook_command(target_exe: &Path) -> String {
-    let fwd = target_exe.to_string_lossy().replace('\\', "/");
+    // Claude Code passes the command through a shell. Double quotes still expand
+    // dollar expressions, backticks, `!`, `"`, and `%` on Windows cmd.exe.
+    let fwd = target_exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+        .replace('!', "\\!")
+        .replace('%', "%%");
     format!("\"{fwd}\" hook claude-code")
 }
 
@@ -3711,7 +4687,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                 }]
             }),
         );
-        return write_json_pretty(path, &root_val);
+        return write_json_member(path, "wyldsh-enforce", &root_val);
     }
 
     let (parent_path, hook_item) = match kind {
@@ -3788,7 +4764,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
             "hooks": [hook_item]
         }));
     }
-    write_json_pretty(path, &root_val)
+    write_json_member(path, "hooks", &root_val)
 }
 
 fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
@@ -3803,7 +4779,7 @@ fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
         if root_obj.remove("wyldsh-enforce").is_none() {
             return Ok(false);
         }
-        let _ = write_json_pretty(path, &root_val)?;
+        let _ = write_json_member(path, "wyldsh-enforce", &root_val)?;
         return Ok(true);
     }
 
@@ -3849,12 +4825,32 @@ fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
             }
         }
     }
-    let _ = write_json_pretty(path, &root_val)?;
+    let _ = write_json_member(path, "hooks", &root_val)?;
     Ok(true)
 }
 
 fn yaml_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    if s.chars().any(|c| c < ' ' || c == '\x7f') {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\u{:04X}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
 }
 
 fn strip_marked_lines(
@@ -4025,7 +5021,56 @@ fn dsh_guard_path(cordis_patch_path: &Path) -> PathBuf {
         .join("wyldsh-guard.mjs")
 }
 
+/// Lines under `config:` in the block that wyldsh manages.
+fn dsh_config_body(lines: &[String]) -> Result<Option<std::ops::Range<usize>>, String> {
+    let Some(start) = lines.iter().position(|l| l.trim() == DSH_MCP_START) else {
+        return Ok(None);
+    };
+    let Some(len) = lines[start..].iter().position(|l| l.trim() == DSH_MCP_END) else {
+        return Ok(None); // the update reports the missing end marker
+    };
+    let block = start + 1..start + len;
+    let key_of = |i: usize| {
+        let text = lines[i].trim_start();
+        split_yaml_key_val(text.strip_prefix("- ").unwrap_or(text).trim())
+    };
+    let Some(config) = block
+        .clone()
+        .find(|&i| key_of(i).is_some_and(|(k, _)| k == "config"))
+    else {
+        return if lines[block]
+            .iter()
+            .any(|l| is_yaml_content_line(l) && l.contains("args"))
+        {
+            Err(unreadable_entry("no `config:` block in the wyldsh section"))
+        } else {
+            Ok(None)
+        };
+    };
+    if key_of(config).is_some_and(|(_, v)| !v.is_empty() && !v.starts_with('#')) {
+        return Err(unreadable_entry("`config:` is not a block of its own"));
+    }
+    let indent = yaml_indent(&lines[config]);
+    let end = (config + 1..block.end)
+        .find(|&i| is_yaml_content_line(&lines[i]) && yaml_indent(&lines[i]) <= indent)
+        .unwrap_or(block.end);
+    Ok(Some(config + 1..end))
+}
+
 fn upsert_dsh_cordis_yaml(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let mut lines: Vec<String> = strip_bom(&existing).lines().map(str::to_string).collect();
+    if let Some(body) = dsh_config_body(&lines)? {
+        let has = |key: &str| {
+            lines[body.clone()]
+                .iter()
+                .any(|l| split_yaml_key_val(l.trim()).is_some_and(|(k, _)| k == key))
+        };
+        if has("serverName") && has("transport") {
+            set_yaml_command_and_args(&mut lines, body, command, args)?;
+            return write_yaml_lines(path, &existing, &lines);
+        }
+    }
     let mut inner = format!(
         "- insert:\n    - id: mcp-wyldsh\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: wyldsh\n        transport: stdio\n        command: {}\n        args:\n",
         yaml_single_quote(&command.to_string_lossy())
@@ -4381,12 +5426,399 @@ fn format_yaml_block(child_indent: usize, entry: &str, command: &Path, args: &[S
     ]
 }
 
-fn write_yaml_lines(path: &Path, lines: &[String]) -> Result<(), String> {
-    let mut final_txt = lines.join("\n");
-    if !final_txt.is_empty() {
-        final_txt.push('\n');
+/// Where `command` and `args` stand in one block mapping.
+struct YamlEntry {
+    key_indent: usize,
+    command: Option<usize>,
+    args: Option<(std::ops::Range<usize>, Vec<String>)>,
+}
+
+/// Reads the mapping in `lines[body]`. Fails on anything that changes `command` or `args` in a way
+/// this reader does not follow (anchors, merge keys, folded text, nested lists).
+fn read_yaml_entry(
+    lines: &[String],
+    body: std::ops::Range<usize>,
+) -> Result<Option<YamlEntry>, String> {
+    let Some(first) = body.clone().find(|&i| is_yaml_content_line(&lines[i])) else {
+        return Ok(None);
+    };
+    let mut entry = YamlEntry {
+        key_indent: yaml_indent(&lines[first]),
+        command: None,
+        args: None,
+    };
+    let mut row = first;
+    while row < body.end {
+        let line = &lines[row];
+        if !is_yaml_content_line(line) {
+            row += 1;
+            continue;
+        }
+        let at_line = |what: &str| unreadable_entry(&format!("line {}: {what}", row + 1));
+        let indent = yaml_indent(line);
+        if line[..indent].contains('\t') {
+            return Err(at_line("a tab is used for indentation"));
+        }
+        let text = line.trim();
+        let continues = text == "-" || text.starts_with("- ") || text.starts_with("-\t");
+        if indent > entry.key_indent || (continues && row > first) {
+            row += 1; // belongs to the key above
+            continue;
+        }
+        let Some((key, value)) = split_yaml_key_val(text).filter(|_| indent == entry.key_indent)
+        else {
+            return Err(at_line("not a `key: value` line"));
+        };
+        let next = match key {
+            "<<" => return Err(at_line("a merge key `<<`")),
+            "command" if entry.command.is_none() => {
+                if !value.is_empty() && !value.starts_with('#') {
+                    yaml_scalar(value, false)
+                        .and_then(|(_, rest)| yaml_only_comment(rest))
+                        .map_err(|e| at_line(&e))?;
+                }
+                entry.command = Some(row);
+                let follow = (row + 1..body.end).find(|&i| is_yaml_content_line(&lines[i]));
+                if follow.is_some_and(|i| yaml_indent(&lines[i]) > entry.key_indent) {
+                    return Err(at_line("`command` continues on the next line"));
+                }
+                row + 1
+            }
+            "args" if entry.args.is_none() => {
+                let (end, items) = read_yaml_list(lines, row, value, entry.key_indent, body.end)?;
+                entry.args = Some((row..end, items));
+                end
+            }
+            "command" | "args" => return Err(at_line("the key appears twice")),
+            _ if value.starts_with(['[', '{']) => {
+                let col = line.len() - line.trim_end().len();
+                let col = line.len() - col - value.len();
+                yaml_flow_end(&lines[..body.end], row, col)
+                    .ok_or_else(|| at_line("a bracket is not closed"))?
+                    .0
+                    + 1
+            }
+            _ => row + 1,
+        };
+        row = next;
     }
-    atomic_write_text(path, &final_txt)
+    Ok(Some(entry))
+}
+
+/// Items of the list that follows `args:` in line `row`, and the line after its last item.
+fn read_yaml_list(
+    lines: &[String],
+    row: usize,
+    value: &str,
+    key_indent: usize,
+    end: usize,
+) -> Result<(usize, Vec<String>), String> {
+    let fail = |row: usize, what: &str| unreadable_entry(&format!("line {}: {what}", row + 1));
+    let mut items = Vec::new();
+    if value.starts_with('[') {
+        let start = lines[row].trim_end().len() - value.len();
+        let (last, close) = yaml_flow_end(&lines[..end], row, start)
+            .ok_or_else(|| fail(row, "the list is not closed"))?;
+        yaml_only_comment(&lines[last][close + 1..]).map_err(|e| fail(last, &e))?;
+        let mut wants_item = true;
+        for (i, line) in lines.iter().enumerate().take(last + 1).skip(row) {
+            let from = if i == row { start + 1 } else { 0 };
+            let to = if i == last { close } else { line.len() };
+            let mut rest = &line[from..to];
+            loop {
+                let text = rest.trim_start();
+                if text.is_empty()
+                    || (text.starts_with('#') && (text.len() < rest.len() || from == 0))
+                {
+                    break;
+                }
+                if wants_item {
+                    let (item, after) = yaml_scalar(text, true).map_err(|e| fail(i, &e))?;
+                    items.push(item);
+                    rest = after;
+                } else {
+                    rest = text
+                        .strip_prefix(',')
+                        .ok_or_else(|| fail(i, "text that spans lines, or a missing comma"))?;
+                }
+                wants_item = !wants_item;
+            }
+        }
+        return Ok((last + 1, items));
+    }
+    let (word, after) = value.split_at(value.find(char::is_whitespace).unwrap_or(value.len()));
+    let is_null = matches!(word, "~" | "null") && yaml_only_comment(after).is_ok();
+    if !value.is_empty() && !value.starts_with('#') && !is_null {
+        return Err(fail(row, "`args` is not a list"));
+    }
+    let mut next = row + 1;
+    let mut item_indent = None;
+    for (i, line) in lines.iter().enumerate().take(end).skip(row + 1) {
+        if !is_yaml_content_line(line) {
+            continue;
+        }
+        let indent = yaml_indent(line);
+        let text = line.trim();
+        let dash = text
+            .strip_prefix('-')
+            .filter(|r| r.is_empty() || r.starts_with([' ', '\t']));
+        if indent < key_indent || (indent == key_indent && dash.is_none()) {
+            break;
+        }
+        if line[..indent].contains('\t') {
+            return Err(fail(i, "a tab is used for indentation"));
+        }
+        let item = dash
+            .filter(|_| *item_indent.get_or_insert(indent) == indent && !is_null)
+            .ok_or_else(|| fail(i, "text that spans lines, or uneven indentation"))?;
+        let (item, rest) = yaml_scalar(item.trim_start(), false).map_err(|e| fail(i, &e))?;
+        yaml_only_comment(rest).map_err(|e| fail(i, &e))?;
+        items.push(item);
+        next = i + 1;
+    }
+    Ok((next, items))
+}
+
+fn yaml_only_comment(rest: &str) -> Result<(), String> {
+    let text = rest.trim_start();
+    if text.is_empty() || (text.starts_with('#') && text.len() < rest.len()) {
+        Ok(())
+    } else {
+        Err(format!("unexpected text `{text}`"))
+    }
+}
+
+/// Line and column of the bracket that closes the `[` or `{` at `(row, col)`.
+fn yaml_flow_end(lines: &[String], row: usize, col: usize) -> Option<(usize, usize)> {
+    let mut depth = 0usize;
+    for (i, line) in lines.iter().enumerate().skip(row) {
+        let bytes = line.as_bytes();
+        let mut at = if i == row { col } else { 0 };
+        let mut word = false;
+        while let Some(&b) = bytes.get(at) {
+            match b {
+                b'\'' | b'"' if !word => {
+                    at += yaml_scalar(&line[at..], true)
+                        .ok()
+                        .map(|(_, rest)| line.len() - at - rest.len())?
+                        - 1
+                }
+                b'#' if at == 0 || bytes[at - 1].is_ascii_whitespace() => break,
+                b'[' | b'{' => {
+                    depth += 1;
+                    word = false;
+                }
+                b']' | b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((i, at));
+                    }
+                }
+                b',' => word = false,
+                b':' if bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace) => word = false,
+                b' ' | b'\t' => {}
+                _ => word = true,
+            }
+            at += 1;
+        }
+    }
+    None
+}
+
+/// One single-line YAML scalar at the start of `text`, decoded, and what follows it. `flow` applies
+/// the rules inside `[...]`, where a comma ends plain text.
+fn yaml_scalar(text: &str, flow: bool) -> Result<(String, &str), String> {
+    if let Some(body) = text.strip_prefix('\'') {
+        let mut out = String::new();
+        let mut rest = body;
+        loop {
+            let at = rest
+                .find('\'')
+                .ok_or("a quoted text that is not closed on its line")?;
+            out.push_str(&rest[..at]);
+            rest = &rest[at + 1..];
+            let Some(more) = rest.strip_prefix('\'') else {
+                return Ok((out, rest));
+            };
+            out.push('\'');
+            rest = more;
+        }
+    }
+    if let Some(body) = text.strip_prefix('"') {
+        return read_double_quoted(body, |c| {
+            Some(match c {
+                '0' => '\0',
+                'a' => '\u{7}',
+                'b' => '\u{8}',
+                't' | '\t' => '\t',
+                'n' => '\n',
+                'v' => '\u{b}',
+                'f' => '\u{c}',
+                'r' => '\r',
+                'e' => '\u{1b}',
+                ' ' | '"' | '/' | '\\' => c,
+                'N' => '\u{85}',
+                '_' => '\u{a0}',
+                'L' => '\u{2028}',
+                'P' => '\u{2029}',
+                _ => return None,
+            })
+        });
+    }
+    let bytes = text.as_bytes();
+    let mut end = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        let next = bytes.get(i + 1);
+        match b {
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => end = i,
+            b',' if flow => end = i,
+            b'[' | b']' | b'{' | b'}' if flow => {
+                return Err("a list or mapping inside the list".into())
+            }
+            b':' if next.is_none_or(|n| n.is_ascii_whitespace() || (flow && *n == b',')) => {
+                return Err("a `key: value` pair where text is expected".into());
+            }
+            _ => continue,
+        }
+        break;
+    }
+    let plain = text[..end].trim_end();
+    let first = plain.chars().next().ok_or("an empty item")?;
+    if "&*!|>%@`[]{},".contains(first)
+        || (matches!(first, '-' | '?')
+            && plain[1..].chars().next().is_none_or(char::is_whitespace))
+    {
+        return Err(format!("`{plain}` is not plain text"));
+    }
+    Ok((plain.to_string(), &text[plain.len()..]))
+}
+
+/// The rest of a one-line `"..."` text after its opening quote. `simple` maps one-letter escapes;
+/// `\x`, `\u` and `\U` are common to YAML and TOML.
+fn read_double_quoted(
+    body: &str,
+    simple: impl Fn(char) -> Option<char>,
+) -> Result<(String, &str), String> {
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Ok((out, &body[at + 1..])),
+            '\n' => break,
+            '\\' => {
+                let Some((_, escape)) = chars.next() else {
+                    break;
+                };
+                let digits = match escape {
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    _ => {
+                        out.push(
+                            simple(escape).ok_or_else(|| format!("unknown escape `\\{escape}`"))?,
+                        );
+                        continue;
+                    }
+                };
+                let hex: String = chars.by_ref().take(digits).map(|(_, c)| c).collect();
+                let decoded = (hex.len() == digits && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .then(|| u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32))
+                    .flatten();
+                out.push(decoded.ok_or_else(|| format!("invalid escape `\\{escape}{hex}`"))?);
+            }
+            c => out.push(c),
+        }
+    }
+    Err("a quoted text that is not closed on its line".into())
+}
+
+/// Sets `command` and `args` in the mapping `lines[body]` and leaves every other line alone, also
+/// the `args` lines when they already say the same.
+fn set_yaml_command_and_args(
+    lines: &mut Vec<String>,
+    body: std::ops::Range<usize>,
+    command: &Path,
+    args: &[String],
+) -> Result<(), String> {
+    let entry = read_yaml_entry(lines, body.clone())?;
+    let indent = entry.as_ref().map_or_else(
+        || body.start.checked_sub(1).map_or(0, |h| yaml_indent(&lines[h])) + 2,
+        |e| e.key_indent,
+    );
+    let pad = " ".repeat(indent);
+    let command_line = format!(
+        "{pad}command: {}",
+        yaml_single_quote(&command.to_string_lossy())
+    );
+    let quoted: Vec<String> = args.iter().map(|a| yaml_single_quote(a)).collect();
+    let args_line = format!("{pad}args: [{}]", quoted.join(", "));
+    let (command_at, args_at) = entry.map_or((None, None), |e| (e.command, e.args));
+
+    let mut missing = Vec::new();
+    let args_edit = match args_at {
+        Some((_, current)) if current == args => None,
+        Some((span, _)) => Some((span, args_line)),
+        None => {
+            missing.push(args_line);
+            None
+        }
+    };
+    let command_edit = match command_at {
+        Some(row) => {
+            let value = split_yaml_key_val(lines[row].trim()).map_or("", |(_, v)| v);
+            let comment = match yaml_scalar(value, false) {
+                Ok((_, rest)) => rest.trim_start().to_string(),
+                Err(_) => value.to_string(),
+            };
+            let gap = if comment.is_empty() { "" } else { " " };
+            Some((row..row + 1, format!("{command_line}{gap}{comment}")))
+        }
+        None => {
+            missing.insert(0, command_line);
+            None
+        }
+    };
+    let mut edits: Vec<_> = args_edit.into_iter().chain(command_edit).collect();
+    edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+    for (span, line) in edits {
+        lines.splice(span, [line]);
+    }
+    lines.splice(body.start..body.start, missing);
+    Ok(())
+}
+
+/// Accepts `wyldsh:` with its settings on the lines below, or without any.
+fn check_yaml_entry_header(line: &str) -> Result<bool, String> {
+    let value = split_yaml_key_val(line.trim()).map_or("", |(_, v)| v);
+    let (value, _) = split_yaml_unquoted_comment(value);
+    let empty = matches!(value, "null" | "~" | "{}");
+    let anchor = value.starts_with('&') && !value.contains(char::is_whitespace);
+    if value.is_empty() || empty || anchor {
+        Ok(empty)
+    } else {
+        Err(unreadable_entry("its settings are written on the same line"))
+    }
+}
+
+/// Text to write back, with the line endings of `existing`.
+fn join_lines_like(existing: &str, lines: &[String]) -> String {
+    let eol = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut text = lines.join(eol);
+    if !text.is_empty() {
+        text.push_str(eol);
+    }
+    text
+}
+
+/// Returns whether a backup was made; writes nothing when nothing changed.
+fn write_yaml_lines(path: &Path, existing: &str, lines: &[String]) -> Result<bool, String> {
+    let text = join_lines_like(existing, lines);
+    if text == existing {
+        return Ok(false);
+    }
+    let backed_up = ensure_backup(path)?;
+    atomic_write_text(path, &text)?;
+    Ok(backed_up)
 }
 
 fn upsert_yaml_map_entry(
@@ -4410,7 +5842,6 @@ fn upsert_yaml_map_entry(
                 "unsupported non-empty inline YAML mapping under `{section}:` (expand to block YAML first)"
             ));
         }
-        let block = format_yaml_block(sec.child_indent, entry, command, args);
         let comment_suffix = sec
             .header_comment
             .as_deref()
@@ -4418,8 +5849,12 @@ fn upsert_yaml_map_entry(
             .unwrap_or_default();
         lines[sec.header_idx] = format!("{section}:{comment_suffix}");
         if let Some(span) = sec.entry_span {
-            lines.splice(span, block);
+            if check_yaml_entry_header(&lines[span.start])? {
+                lines[span.start] = format!("{}{entry}:", " ".repeat(sec.child_indent));
+            }
+            set_yaml_command_and_args(&mut lines, span.start + 1..span.end, command, args)?;
         } else {
+            let block = format_yaml_block(sec.child_indent, entry, command, args);
             lines.splice(sec.insert_at..sec.insert_at, block);
         }
     } else {
@@ -4433,9 +5868,7 @@ fn upsert_yaml_map_entry(
         lines.extend(format_yaml_block(2, entry, command, args));
     }
 
-    let backed_up = ensure_backup(path)?;
-    write_yaml_lines(path, &lines)?;
-    Ok(backed_up)
+    write_yaml_lines(path, &existing, &lines)
 }
 
 fn remove_yaml_map_entry(path: &Path, section: &str, entry: &str) -> Result<bool, String> {
@@ -4459,8 +5892,7 @@ fn remove_yaml_map_entry(path: &Path, section: &str, entry: &str) -> Result<bool
             .unwrap_or_default();
         lines[sec.header_idx] = format!("{section}: {{}}{comment_suffix}");
     }
-    let _ = ensure_backup(path)?;
-    write_yaml_lines(path, &lines)?;
+    write_yaml_lines(path, &raw, &lines)?;
     Ok(true)
 }
 
@@ -4504,6 +5936,8 @@ fn update_toml_scan_state(line: &str, state: &mut TomlScanState) {
                 if bytes[i..].starts_with(b"\"\"\"") {
                     state.multiline = MultilineDelim::None;
                     i += 3;
+                    // Up to two quotes before the closing three belong to the text.
+                    i += bytes[i..].iter().take(2).take_while(|b| **b == b'"').count();
                     continue;
                 }
                 i += 1;
@@ -4513,6 +5947,8 @@ fn update_toml_scan_state(line: &str, state: &mut TomlScanState) {
                 if bytes[i..].starts_with(b"'''") {
                     state.multiline = MultilineDelim::None;
                     i += 3;
+                    // Up to two quotes before the closing three belong to the text.
+                    i += bytes[i..].iter().take(2).take_while(|b| **b == b'\'').count();
                     continue;
                 }
                 i += 1;
@@ -4893,7 +6329,7 @@ fn strip_codex_wyldsh_section(toml: &str) -> (String, bool) {
 }
 
 fn toml_string(s: &str) -> String {
-    if !s.contains('\'') && !s.chars().any(|c| c < ' ') {
+    if !s.contains('\'') && !s.chars().any(|c| c < ' ' || c == '\x7f') {
         format!("'{s}'")
     } else {
         let mut out = String::with_capacity(s.len() + 4);
@@ -4905,7 +6341,9 @@ fn toml_string(s: &str) -> String {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\u{:04X}", c as u32));
+                }
                 c => out.push(c),
             }
         }
@@ -4914,7 +6352,258 @@ fn toml_string(s: &str) -> String {
     }
 }
 
-fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+/// What the config already says about wyldsh.
+#[derive(Default)]
+struct TomlEntry {
+    args: Option<Vec<String>>,
+    /// `[mcp_servers.wyldsh]` itself holds these keys.
+    main_has_command: bool,
+    main_has_args: bool,
+    /// Other settings written as `wyldsh.key = ...` or `wyldsh = { key = ... }`, as lines for
+    /// `[mcp_servers.wyldsh]`.
+    moved: Vec<String>,
+}
+
+fn read_toml_entry(toml: &str) -> Result<TomlEntry, String> {
+    let lines: Vec<&str> = toml.lines().collect();
+    let mut entry = TomlEntry::default();
+    let mut section = CodexSection::Root;
+    let mut row = 0;
+    while row < lines.len() {
+        let line = lines[row];
+        let mut scan = TomlScanState::default();
+        update_toml_scan_state(line, &mut scan);
+        let mut end = row + 1;
+        if let Some(next) = parse_toml_section_header(line) {
+            section = next;
+            row = end;
+            continue;
+        }
+        while end < lines.len() && (scan.multiline != MultilineDelim::None || scan.bracket_depth > 0)
+        {
+            update_toml_scan_state(lines[end], &mut scan);
+            end += 1;
+        }
+        if let Some((segs, rhs)) = split_toml_key_val_rhs(line) {
+            let main = section == CodexSection::WyldshMain;
+            let prefix = match section {
+                _ if main => Some(0),
+                CodexSection::McpServers if is_codex_wyldsh_key(section, &segs) => Some(1),
+                CodexSection::Root if is_codex_wyldsh_key(section, &segs) => Some(2),
+                _ => None,
+            };
+            if let Some(prefix) = prefix {
+                let mut value = rhs.to_string();
+                for more in &lines[row + 1..end] {
+                    value.push('\n');
+                    value.push_str(more);
+                }
+                read_toml_setting(&mut entry, main, &segs[prefix..], &value)
+                    .map_err(|e| unreadable_entry(&format!("line {}: {e}", row + 1)))?;
+            }
+        }
+        row = end;
+    }
+    Ok(entry)
+}
+
+fn read_toml_setting(
+    entry: &mut TomlEntry,
+    main: bool,
+    key: &[String],
+    value: &str,
+) -> Result<(), String> {
+    match key {
+        [] => {
+            let mut rest = value.strip_prefix('{').ok_or("`wyldsh` is not a table")?;
+            loop {
+                rest = skip_toml_space(rest).trim_start_matches(',');
+                rest = skip_toml_space(rest);
+                if let Some(after) = rest.strip_prefix('}') {
+                    return toml_nothing_follows(after);
+                }
+                let (key, after) = split_toml_key_val_rhs(rest).ok_or("the table is not closed")?;
+                let len = toml_value_len(after)?;
+                read_toml_setting(entry, false, &key, &after[..len])?;
+                rest = &after[len..];
+            }
+        }
+        [k] if k == "command" => entry.main_has_command |= main,
+        [k] if k == "args" => {
+            if entry.args.is_some() {
+                return Err("`args` appears twice".into());
+            }
+            entry.args = Some(read_toml_string_list(value)?);
+            entry.main_has_args |= main;
+        }
+        _ if main => {}
+        _ => {
+            let bare = |s: &String| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            };
+            let key: Vec<String> = key
+                .iter()
+                .map(|s| if bare(s) { s.clone() } else { toml_string(s) })
+                .collect();
+            entry
+                .moved
+                .push(format!("{} = {}", key.join("."), value.trim_end()));
+        }
+    }
+    Ok(())
+}
+
+/// Skips blanks, line ends and comments.
+fn skip_toml_space(mut text: &str) -> &str {
+    loop {
+        text = text.trim_start();
+        if !text.starts_with('#') {
+            return text;
+        }
+        text = text.find('\n').map_or("", |at| &text[at..]);
+    }
+}
+
+fn toml_nothing_follows(rest: &str) -> Result<(), String> {
+    match skip_toml_space(rest) {
+        "" => Ok(()),
+        text => Err(format!(
+            "unexpected text `{}`",
+            text.lines().next().unwrap_or("")
+        )),
+    }
+}
+
+fn read_toml_string_list(text: &str) -> Result<Vec<String>, String> {
+    let mut rest = text.strip_prefix('[').ok_or("`args` is not a list")?;
+    let mut items = Vec::new();
+    loop {
+        rest = skip_toml_space(rest);
+        if let Some(after) = rest.strip_prefix(']') {
+            toml_nothing_follows(after)?;
+            return Ok(items);
+        }
+        if !rest.starts_with(['"', '\'']) {
+            return Err("`args` holds something other than text, or is not closed".into());
+        }
+        let (item, after) = read_toml_string(rest)?;
+        items.push(item);
+        rest = skip_toml_space(after);
+        match rest.strip_prefix(',') {
+            Some(after) => rest = after,
+            None if rest.starts_with(']') => {}
+            None => return Err("a comma is missing in `args`".into()),
+        }
+    }
+}
+
+/// The TOML string at the start of `text`, decoded, and what follows it.
+fn read_toml_string(text: &str) -> Result<(String, &str), String> {
+    let simple = |c: char| {
+        Some(match c {
+            'b' => '\u{8}',
+            't' => '\t',
+            'n' => '\n',
+            'f' => '\u{c}',
+            'r' => '\r',
+            'e' => '\u{1b}',
+            '"' | '\\' => c,
+            _ => return None,
+        })
+    };
+    let quote = &text[..1];
+    let Some(body) = text.strip_prefix(quote.repeat(3).as_str()) else {
+        if quote == "\"" {
+            return read_double_quoted(&text[1..], simple);
+        }
+        let end = text[1..]
+            .find(['\'', '\n'])
+            .filter(|at| text[1 + at..].starts_with('\''));
+        let end = end.ok_or("a quoted text that is not closed on its line")?;
+        return Ok((text[1..1 + end].to_string(), &text[end + 2..]));
+    };
+    let body = body.strip_prefix('\n').unwrap_or(body);
+    let bytes = body.as_bytes();
+    let q = quote.as_bytes()[0];
+    let mut at = 0;
+    while !bytes[at..].starts_with(&[q; 3]) {
+        if at >= bytes.len() {
+            return Err("a multi-line text that is not closed".into());
+        }
+        at += if q == b'"' && bytes[at] == b'\\' { 2 } else { 1 };
+        at = at.min(bytes.len());
+    }
+    at += bytes[at + 3..]
+        .iter()
+        .take(2)
+        .take_while(|b| **b == q)
+        .count();
+    let (raw, rest) = (&body[..at], &body[at + 3..]);
+    if q == b'\'' {
+        return Ok((raw.to_string(), rest));
+    }
+    let mut out = String::new();
+    let mut left = raw;
+    while let Some(slash) = left.find('\\') {
+        out.push_str(&left[..slash]);
+        let escaped = &left[slash + 1..];
+        if escaped.trim_start_matches([' ', '\t']).starts_with('\n') {
+            left = escaped.trim_start();
+            continue;
+        }
+        let len = match escaped.as_bytes().first() {
+            Some(b'x') => 3,
+            Some(b'u') => 5,
+            Some(b'U') => 9,
+            _ => escaped.chars().next().map_or(0, char::len_utf8),
+        };
+        let one = escaped.get(..len).ok_or("an escape that is cut short")?;
+        out.push_str(&read_double_quoted(&format!("\\{one}\""), simple)?.0);
+        left = &escaped[len..];
+    }
+    out.push_str(left);
+    Ok((out, rest))
+}
+
+/// Length of the value at the start of `text`, up to a top-level `,` or `}`, a comment or line end.
+fn toml_value_len(text: &str) -> Result<usize, String> {
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' | b'\'' => {
+                let (_, rest) = read_toml_string(&text[at..])?;
+                at = text.len() - rest.len();
+                continue;
+            }
+            b',' | b'}' | b']' | b'\n' | b'#' if depth == 0 => break,
+            b'#' => at += text[at..].find('\n').unwrap_or(text.len() - at) - 1,
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        at += 1;
+    }
+    if depth == 0 {
+        Ok(text[..at].trim_end().len())
+    } else {
+        Err("a bracket is not closed".into())
+    }
+}
+
+/// Added only to a new Codex entry. Codex gives up on a tool call after 60 s by default, which cuts
+/// off an ordinary build and loses its output.
+const CODEX_ENTRY_DEFAULTS: &[(&str, &str)] = &[("tool_timeout_sec", "600")];
+
+fn upsert_codex_toml_config(
+    path: &Path,
+    command: &Path,
+    args: &[String],
+    defaults: &[(&str, &str)],
+) -> Result<bool, String> {
     let existing = if path.is_file() {
         fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
     } else {
@@ -4930,13 +6619,13 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
         .join(", ");
     let cmd_line = format!("command = {cmd_str}");
     let args_line = format!("args = [{args_str}]");
+    let entry = read_toml_entry(clean)?;
 
     let mut out_lines: Vec<String> = Vec::new();
     let mut section = CodexSection::Root;
     let mut scan = TomlScanState::default();
     let mut skipping_stmt = false;
     let mut found_main = false;
-    let mut emitted_main_keys = false;
 
     for line in clean.lines() {
         if skipping_stmt {
@@ -4952,9 +6641,13 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
                 out_lines.push(line.to_string());
                 if sec == CodexSection::WyldshMain {
                     found_main = true;
-                    emitted_main_keys = true;
-                    out_lines.push(cmd_line.clone());
-                    out_lines.push(args_line.clone());
+                    if !entry.main_has_command {
+                        out_lines.push(cmd_line.clone());
+                    }
+                    if !entry.main_has_args {
+                        out_lines.push(args_line.clone());
+                    }
+                    out_lines.extend(entry.moved.iter().cloned());
                 }
                 update_toml_scan_state(line, &mut scan);
                 continue;
@@ -4984,8 +6677,17 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
                 }
                 if section == CodexSection::WyldshMain
                     && segs.len() == 1
-                    && matches!(segs[0].as_str(), "command" | "args")
+                    && (segs[0] == "command"
+                        || (segs[0] == "args" && entry.args.as_deref() != Some(args)))
                 {
+                    if segs[0] == "args" {
+                        out_lines.push(args_line.clone());
+                    } else {
+                        let comment = toml_value_len(rhs).map_or("", |len| rhs[len..].trim());
+                        let gap = if comment.starts_with('#') { " " } else { "" };
+                        let comment = if gap.is_empty() { "" } else { comment };
+                        out_lines.push(format!("{cmd_line}{gap}{comment}"));
+                    }
                     update_toml_scan_state(line, &mut scan);
                     if scan.multiline != MultilineDelim::None || scan.bracket_depth > 0 {
                         skipping_stmt = true;
@@ -4998,7 +6700,7 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
         update_toml_scan_state(line, &mut scan);
     }
 
-    if !found_main || !emitted_main_keys {
+    if !found_main {
         while out_lines.last().is_some_and(|l| l.trim().is_empty()) {
             out_lines.pop();
         }
@@ -5008,11 +6710,21 @@ fn upsert_codex_toml_config(path: &Path, command: &Path, args: &[String]) -> Res
         out_lines.push("[mcp_servers.wyldsh]".to_string());
         out_lines.push(cmd_line);
         out_lines.push(args_line);
+        for (key, value) in defaults {
+            let set = |l: &String| {
+                split_toml_key_val_rhs(l)
+                    .is_some_and(|(segs, _)| segs.len() == 1 && segs[0] == *key)
+            };
+            if !entry.moved.iter().any(set) {
+                out_lines.push(format!("{key} = {value}"));
+            }
+        }
+        out_lines.extend(entry.moved);
     }
 
-    let mut final_txt = out_lines.join("\n");
-    if !final_txt.is_empty() {
-        final_txt.push('\n');
+    let final_txt = join_lines_like(&existing, &out_lines);
+    if final_txt == existing {
+        return Ok(false);
     }
 
     let backed_up = ensure_backup(path)?;
@@ -6152,7 +7864,7 @@ model:
         // 1. Empty `mcp_servers = {} # keep` -> expands cleanly without duplicate key
         let empty_toml = homes.user_profile.join("empty.toml");
         fs::write(&empty_toml, "model = 'gpt-5'\nmcp_servers = {} # keep note\n").unwrap();
-        upsert_codex_toml_config(&empty_toml, &exe, &["mcp".into()]).unwrap();
+        upsert_codex_toml_config(&empty_toml, &exe, &["mcp".into()], &[]).unwrap();
         let after = fs::read_to_string(&empty_toml).unwrap();
         assert!(!after.contains("mcp_servers = {}"), "{after}");
         assert!(after.contains("# keep note"), "{after}");
@@ -6162,7 +7874,7 @@ model:
         let non_empty = homes.user_profile.join("non_empty.toml");
         let orig = "mcp_servers = { other = { command = 'o.exe' } }\n";
         fs::write(&non_empty, orig).unwrap();
-        let err = upsert_codex_toml_config(&non_empty, &exe, &["mcp".into()])
+        let err = upsert_codex_toml_config(&non_empty, &exe, &["mcp".into()], &[])
             .expect_err("non-empty inline TOML table must be rejected");
         assert!(err.contains("non-empty inline TOML table"), "{err}");
         assert_eq!(fs::read_to_string(&non_empty).unwrap(), orig);
@@ -6301,7 +8013,7 @@ model:
             assert!(!rule.to_ascii_lowercase().contains("always route"), "{rule}");
             assert!(!rule.contains("# allow-shell"), "{rule}");
             assert!(rule.contains("shell parse error"), "{rule}");
-            assert!(rule.contains("Subset POSIX parser"), "{rule}");
+            assert!(rule.contains("Write normal Bash"), "{rule}");
             assert!(rule.contains("Get-ChildItem"), "{rule}");
             assert!(rule.contains("omits `total` header lines"), "{rule}");
             assert!(rule.contains("unsupported flag"), "{rule}");
@@ -6984,7 +8696,14 @@ model:
         assert!(agy_skill.contains("--query"), "{agy_skill}");
         assert!(agy_skill.contains("compact: true"), "{agy_skill}");
         assert!(agy_skill.contains("max_output_bytes"), "{agy_skill}");
+        assert!(agy_skill.contains("agy-fast"), "{agy_skill}");
+        assert!(agy_skill.contains("@exit"), "{agy_skill}");
         assert!(agy_skill.contains("# allow-shell"), "{agy_skill}");
+        assert!(
+            agy_skill.len() < 2100,
+            "skill with hooks must stay lean (len={})",
+            agy_skill.len()
+        );
         let agy_skill_no_hooks =
             render_antigravity_skill_content(RuleNaming::Antigravity, false);
         assert!(!agy_skill_no_hooks.contains("# allow-shell"), "{agy_skill_no_hooks}");
@@ -7000,7 +8719,14 @@ model:
         assert!(!omp_rule.contains("mcp__wyldsh__"), "{omp_rule}");
         assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
-        let deny = deny_json(HookHost::Antigravity);
+        let deny = deny_json(
+            HookHost::Antigravity,
+            &BlockedCall {
+                cmd: "rg foo src",
+                cwd: None,
+                powershell: true,
+            },
+        );
         assert!(deny.contains("mcp_wyldsh_run"), "{deny}");
         assert!(deny.contains("mcp_wyldsh_run_batch"), "{deny}");
         assert!(deny.contains("wyldsh run"), "{deny}");
@@ -8027,5 +9753,155 @@ console.log("GUARD_TRUTH_TABLE_OK");
                 "missing curl carve-out in {naming:?}:\n{rule}"
             );
         }
+    }
+
+    #[test]
+    fn print_config_shows_what_install_writes_and_writes_nothing_issue262() {
+        fn files(dir: &Path) -> Vec<(PathBuf, String)> {
+            let mut all = Vec::new();
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                if e.path().is_dir() {
+                    all.push((e.path(), String::new()));
+                    all.extend(files(&e.path()));
+                } else {
+                    all.push((e.path(), fs::read_to_string(e.path()).unwrap()));
+                }
+            }
+            all.sort();
+            all
+        }
+        let (base, homes) = temp_homes("print_config");
+        let exe = std::env::current_exe().unwrap();
+        let print = |only: Option<&[String]>, with_rules, no_mcp| {
+            let before = files(&base);
+            let request = InstallRequest {
+                only,
+                with_rules,
+                no_mcp,
+                print_config: true,
+                ..Default::default()
+            };
+            let out = run_install_request(&homes, &exe, &request);
+            assert_eq!(files(&base), before);
+            out
+        };
+        assert!(print(None, false, false).unwrap_err().contains("--only"));
+
+        let installed = homes.local_appdata.join("wyldsh").join("wyldsh.exe");
+        for id in agent_ids() {
+            let shown = print(Some(&[id.to_string()]), false, false).unwrap();
+            let t = detect_targets(&homes)
+                .into_iter()
+                .find(|t| t.id == id)
+                .unwrap();
+            fs::create_dir_all(t.config_path.parent().unwrap()).unwrap();
+            register_target(&t, &installed, &["mcp".to_string()]).unwrap();
+            let (header, text) = shown.split_once('\n').unwrap();
+            assert!(
+                header.ends_with(&t.config_path.display().to_string()),
+                "{header}"
+            );
+            assert_eq!(
+                text,
+                fs::read_to_string(&t.config_path).unwrap().trim_end(),
+                "{id}"
+            );
+        }
+
+        // Only the entry of wyldsh is shown, with the arguments that the user added to it.
+        let cursor = detect_targets(&homes)
+            .into_iter()
+            .find(|t| t.id == "cursor")
+            .unwrap();
+        fs::write(
+            &cursor.config_path,
+            r#"{"mcpServers":{"other":{"env":{"KEY":"secret"}},"wyldsh":{"command":"old","args":["mcp","--root","C:/x"]}}}"#,
+        )
+        .unwrap();
+        let all = print(None, false, false).unwrap();
+        assert!(all.contains("\"C:/x\"") && !all.contains("secret"), "{all}");
+        assert!(all.contains("// Cursor: ") && all.contains("# Codex CLI: "), "{all}");
+
+        let claude = ["claude-code".to_string(), "codex".to_string()];
+        let both = print(Some(&claude), true, false).unwrap();
+        let rules = print(Some(&claude), false, true).unwrap();
+        assert!(both.contains("mcpServers") && both.ends_with(&rules), "{both}");
+        assert!(
+            rules.starts_with("<!-- claude-code rules: ") && rules.contains(RULE_BLOCK_END),
+            "{rules}"
+        );
+        assert!(!rules.contains("mcpServers"), "{rules}");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_no_mcp_broken_json_disabled_tools_and_security_escaping() {
+        // 1. PR #213 escaping in hook commands, yaml_single_quote, toml_string, and PI_CONFIG_DIR `:`
+        assert_eq!(
+            antigravity_hook_command(Path::new(r#"C:\tmp\%PATH%\"bad"\wyldsh.exe"#)),
+            r#""C:\tmp\%%PATH%%\bad\wyldsh.exe" hook antigravity"#
+        );
+        assert_eq!(
+            claude_code_hook_command(Path::new(r#"C:\a\$x\`y\!z\%p%\wyldsh.exe"#)),
+            r#""C:/a/\$x/\`y/\!z/%%p%%/wyldsh.exe" hook claude-code"#
+        );
+        assert_eq!(yaml_single_quote("abc\x7fdef"), r#""abc\u007Fdef""#);
+        assert_eq!(toml_string("abc\x7fdef"), r#""abc\u007Fdef""#);
+        assert_eq!(
+            resolve_omp_agent_home(Path::new(r"C:\Users\alice"), Some("C:evil"), None),
+            PathBuf::from(r"C:\Users\alice\.omp\agent")
+        );
+
+        // 2. Broken JSON config reports helpful fix without overwriting
+        let err = parse_json_str("{\"mcpServers\": {}").unwrap_err();
+        assert!(err.contains("add `}`"), "{err}");
+
+        // 3. Antigravity disabledTools hides `run` -> hook fails open with note
+        let (base, homes) = temp_homes("disabled_tools");
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        let exe = std::env::current_exe().unwrap();
+        fs::write(
+            agy_cfg_dir.join("mcp_config.json"),
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "wyldsh": {
+                        "command": exe.to_string_lossy(),
+                        "args": ["mcp"],
+                        "disabledTools": ["run"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let resp = evaluate_pre_tool_use_hook_with_homes(
+            HookHost::Antigravity,
+            r#"{"toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}"#,
+            Some(&homes),
+        );
+        let resp_v: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(resp_v["decision"], "ask");
+        assert!(
+            resp_v["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("disabledTools")),
+            "{resp}"
+        );
+
+        // 4. --no-mcp leaves MCP config untouched while writing rules
+        let orig_cfg = fs::read_to_string(agy_cfg_dir.join("mcp_config.json")).unwrap();
+        let req = InstallRequest {
+            no_mcp: true,
+            ..Default::default()
+        };
+        let out = run_install_request(&homes, &exe, &req).unwrap();
+        assert!(out.contains("MCP config left alone (--no-mcp)"), "{out}");
+        assert_eq!(
+            fs::read_to_string(agy_cfg_dir.join("mcp_config.json")).unwrap(),
+            orig_cfg
+        );
+        assert!(agy_cfg_dir.join("rules").join("wyldsh.md").is_file());
+        let _ = fs::remove_dir_all(&base);
     }
 }

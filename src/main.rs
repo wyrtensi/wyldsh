@@ -8,13 +8,18 @@ mod diff;
 mod digest;
 mod doc_ops;
 mod encoding;
+mod handover;
 mod hash_ops;
 mod install;
+mod jq;
+mod ledger;
+mod memory;
 mod metrics;
 mod net_ops;
 mod ops_extra;
 mod output;
 mod output_summary;
+mod printf;
 mod ps_worker;
 mod runner_win;
 mod seq_tracker;
@@ -23,6 +28,7 @@ mod shell;
 mod slice_symbol;
 mod sqlite_ops;
 mod sys_ops;
+mod trigram_index;
 mod ui;
 mod update;
 mod web;
@@ -31,7 +37,7 @@ mod workspace_cache;
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -40,6 +46,7 @@ use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig
 use rmcp::{schemars, tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler, ServiceExt};
 use serde::Deserialize;
 
+use handover::HostDeadline;
 use session::SessionManager;
 use shell::BatchJob;
 
@@ -69,6 +76,9 @@ enum Commands {
         /// Suppress the timing footnote (also honors WYLDSH_QUIET=1)
         #[arg(short = 'q', long)]
         quiet: bool,
+        /// Print one JSON object with stdout, stderr and exit_code instead of the plain output
+        #[arg(long)]
+        json: bool,
         /// Force forwarding stdin into the command even when stdin is not a file/pipe
         #[arg(long, conflicts_with = "no_stdin")]
         stdin: bool,
@@ -92,9 +102,16 @@ enum Commands {
         /// Read JSON array of strings or {cmd, cwd?, timeout_ms?} objects from stdin
         #[arg(long)]
         stdin: bool,
+        /// Print one JSON object with the result of every command
+        #[arg(long)]
+        json: bool,
     },
     /// Run 1-second latency profiler and Windows 11 Dev Drive check
-    Doctor,
+    Doctor {
+        /// Output structured JSON instead of human-readable text (omits personal paths)
+        #[arg(long)]
+        json: bool,
+    },
     /// Auto-configure wyldsh for installed AI coding agents
     Install {
         /// Preview detected agents and target config paths without modifying files
@@ -115,6 +132,12 @@ enum Commands {
         /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
         #[arg(long)]
         profile: Option<String>,
+        /// Write only the binary, rules and hooks; leave every MCP config alone (for MCP hubs)
+        #[arg(long)]
+        no_mcp: bool,
+        /// Print the MCP entry of each agent (and its rules with --with-rules) to paste by hand, and write nothing
+        #[arg(long, conflicts_with = "dry_run")]
+        print_config: bool,
     },
     /// Remove wyldsh from detected AI coding agent configs
     Uninstall {
@@ -144,6 +167,15 @@ enum Commands {
         /// Filter events up to this local date (YYYY-MM-DD, inclusive)
         #[arg(long, value_name = "YYYY-MM-DD")]
         to: Option<String>,
+        /// Also list the N commands with the most time and the most calls (10 without N)
+        #[arg(
+            long,
+            value_name = "N",
+            num_args = 0..=1,
+            default_missing_value = "10",
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        top: Option<u16>,
         /// Output machine-readable JSON snapshot
         #[arg(long)]
         json: bool,
@@ -187,56 +219,53 @@ enum StdinBatchItem {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
-    /// POSIX/bash command string (supports &&, ||, |, redirects, globs, /dev/null, /f/... or F:\... paths)
+    /// Bash command/multi-line script or PowerShell (`Get-*`, `ps:`); /f/... and F:\... work
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Working dir (/f/..., F:/..., F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for the command itself (defaults to 175000ms on Antigravity to return partial output before its 3m MCP deadline; set WYLDSH_DEFAULT_TIMEOUT_MS=0 to disable, pass explicit timeout_ms, or use `session` for long-running tasks)
+    /// Command timeout (ms); on Antigravity >175s hands over to a session (use session for >2 min)
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
+    /// Fold logs/PS noise (auto: build-log/PS; true=summaries; false=raw)
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Byte cap before %TEMP% spill (host default: 7500 Antigravity, 8800 unknown, 16384 Claude/Codex/Cursor; 0=off)
     max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Job ID for DAG refs (`$OUT_<id>`, `$FILE_<id>`)
     id: Option<String>,
-    /// POSIX/bash command string to execute
+    /// Bash command/multi-line script or PowerShell
     cmd: String,
-    /// Optional working directory for this job (defaults to top-level `cwd`)
+    /// Job working dir (default: batch `cwd`)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
+    /// Job timeout in ms (default: batch `timeout_ms`)
     timeout_ms: Option<u64>,
-    /// Wait for these job IDs to succeed (`exit 0`) before starting
+    /// Start after these job IDs exit 0
     after: Option<Vec<String>>,
-    /// Wait for these job IDs to finish (any exit status) before starting
+    /// Start after these job IDs finish (any exit)
     after_any: Option<Vec<String>>,
-    /// Best-effort body bytes after batch overhead. Zero or omitted uses the shared preview
-    /// (up to 256 B per job). Previews can reduce reservations even when requests alone fit.
-    /// Smaller needs go first, equal needs share evenly, and unused bytes are redistributed.
-    /// A small positive request can show less than the default preview under pressure.
+    /// Best-effort body bytes after overhead. Shared previews (0/omitted, <=256 B) can reduce grants. Smallest first, ties split evenly, unused bytes redistributed.
     reserve_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
-    /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
+    /// Shorthand commands sharing `cwd` (or use `jobs`)
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd`, `reserve_output_bytes`, and DAG `id`/`after` dependencies
+    /// DAG jobs instead of cmds
     jobs: Option<Vec<BatchJobArg>>,
-    /// Default working directory for all jobs in this batch
+    /// Default working dir for jobs
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds (when omitted on Antigravity, jobs without explicit timeout_ms share a 175000ms batch guard; set WYLDSH_DEFAULT_TIMEOUT_MS=0 to disable)
+    /// Default per-job timeout (ms)
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    /// Max parallel jobs (default CPU, cap 32)
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
+    /// Total byte cap (host default; 0=off)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
+    /// Fold logs/PS noise (auto: build-log/PS; true=summaries; false=raw)
     compact: Option<bool>,
-    /// Skip unstarted non-`after_any` jobs on first failure; already-running jobs and `after_any` cleanup jobs continue (default false)
+    /// Skip pending jobs on failure except after_any (default false)
     fail_fast: Option<bool>,
 }
 
@@ -244,45 +273,106 @@ fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sche
     schemars::json_schema!({
         "type": "string",
         "enum": ["start", "read", "write", "kill", "list", "restart"],
-        "description": "Session action: start, read, write, kill, list, or restart"
+        "description": "Session action"
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", "list", or "restart"
+    /// Session action
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill, restart)
+    /// Session ID from start or handover (req: read/write/kill/restart)
     id: Option<String>,
-    /// Command to launch (required for "start")
+    /// Command to run (req: start)
     cmd: Option<String>,
-    /// Optional working directory for "start"
+    /// Working dir for start
     cwd: Option<String>,
-    /// Text to send to stdin (required for "write")
+    /// Stdin text (req: write)
     input: Option<String>,
-    /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 10000)
+    /// Empty-buffer wait (ms) for read/write, max 170000
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write, restart)
+    /// Start/read/write/restart: regex, TCP port:<N> or @exit (process and helpers done)
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
+    /// wait_for timeout (ms, default 10000, max 170000)
     timeout_ms: Option<u64>,
-    /// Non-destructive read from the 64 KB recent-history ring buffer (usable on "read"; default false)
+    /// Non-destructive read from 64 KB history ring (read; default false)
     peek: Option<bool>,
-    /// Return only the last N lines of cleaned output (usable on "read")
+    /// Return only last N cleaned lines (read)
     tail_lines: Option<usize>,
-    /// Optional response byte cap override (defaults to client cap; 0 disables truncation while still stripping ANSI/CR)
+    /// Byte cap (host default; 0=off)
     max_output_bytes: Option<usize>,
-    /// Optional regex: keep only matching lines on "read" (applied before tail_lines)
+    /// Keep only lines matching regex on read (before tail_lines)
     #[serde(rename = "match")]
     match_pattern: Option<String>,
-    /// Optional regex: drop matching lines on "read" (applied before tail_lines)
+    /// Drop lines matching regex on read (before tail_lines)
     exclude: Option<String>,
+}
+
+/// Rewrites a generated input schema into the plain subset that strict function-calling
+/// validators accept (#209): no `$schema`, `$defs`/`$ref`, nullable type arrays or Rust integer
+/// formats/redundant `minimum: 0`. Optional fields stay optional, and explicit `null` is accepted.
+fn plain_input_schema(schema: &rmcp::model::JsonObject) -> rmcp::model::JsonObject {
+    use serde_json::Value;
+    fn simplify(node: &mut Value, defs: &rmcp::model::JsonObject) {
+        let Some(obj) = node.as_object_mut() else {
+            return;
+        };
+        let target = obj.get("$ref").and_then(Value::as_str);
+        let target = target
+            .and_then(|r| defs.get(r.strip_prefix("#/$defs/")?))
+            .cloned();
+        if let Some(Value::Object(target)) = target {
+            obj.remove("$ref");
+            for (key, value) in target {
+                obj.entry(key).or_insert(value);
+            }
+        }
+        if let Some(Value::Array(types)) = obj.get_mut("type") {
+            types.retain(|t| t != "null");
+            if types.len() == 1 {
+                let only = types.remove(0);
+                obj.insert("type".into(), only);
+            }
+        }
+        if obj
+            .get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|f| f.starts_with("uint"))
+        {
+            obj.remove("format");
+            // Unsigned parameters are still validated by serde.
+            if obj.get("minimum").and_then(Value::as_f64) == Some(0.0) {
+                obj.remove("minimum");
+            }
+        }
+        if let Some(Value::Object(properties)) = obj.get_mut("properties") {
+            properties.values_mut().for_each(|p| simplify(p, defs));
+        }
+        if let Some(items) = obj.get_mut("items") {
+            simplify(items, defs);
+        }
+    }
+    let mut plain = schema.clone();
+    for key in ["$schema", "title"] {
+        plain.remove(key);
+    }
+    let defs = match plain.remove("$defs") {
+        Some(Value::Object(defs)) => defs,
+        _ => Default::default(),
+    };
+    let mut node = Value::Object(plain);
+    simplify(&mut node, &defs);
+    match node {
+        Value::Object(plain) => plain,
+        _ => unreachable!("simplify keeps objects"),
+    }
 }
 
 /// Default MCP timeout guard for Antigravity (`175s`), leaving 5s of headroom below
 /// Antigravity's hard 3m0s (`180s`) MCP tool deadline so `wyldsh` can tear down the Job Object
 /// and return partial stdout/stderr cleanly instead of losing output to `context deadline exceeded`.
+#[cfg(test)]
 const ANTIGRAVITY_DEFAULT_TIMEOUT_MS: u64 = 175_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,6 +395,7 @@ fn env_default_timeout_ms() -> DefaultTimeoutEnv {
     parse_default_timeout_env(raw.as_deref())
 }
 
+#[cfg(test)]
 fn host_default_timeout_ms(client: &str) -> Option<u64> {
     match client {
         "antigravity" => Some(ANTIGRAVITY_DEFAULT_TIMEOUT_MS),
@@ -342,6 +433,8 @@ struct WyldshMcp {
     env_max_output_bytes: Option<usize>,
     env_default_timeout_ms: DefaultTimeoutEnv,
     client_name: Arc<OnceLock<String>>,
+    budget_client_name: Arc<OnceLock<String>>,
+    host_limit: Option<Duration>,
     seq_tracker: Arc<seq_tracker::SequentialReadTracker>,
 }
 
@@ -367,6 +460,7 @@ impl WyldshMcp {
                 .attr
                 .clone()
                 .with_meta(rmcp::model::MetaObject(always_load.clone()));
+            route.attr.input_schema = Arc::new(plain_input_schema(&route.attr.input_schema));
         }
         Self {
             tool_router,
@@ -376,6 +470,12 @@ impl WyldshMcp {
             env_max_output_bytes: output::env_max_output_bytes(),
             env_default_timeout_ms: env_default_timeout_ms(),
             client_name: Arc::new(OnceLock::new()),
+            budget_client_name: Arc::new(OnceLock::new()),
+            host_limit: parse_host_limit(
+                env_var_compat(HOST_LIMIT_ENV, HOST_LIMIT_ENV_LEGACY)
+                    .ok()
+                    .as_deref(),
+            ),
             seq_tracker: Arc::new(seq_tracker::SequentialReadTracker::new()),
         }
     }
@@ -386,6 +486,7 @@ impl WyldshMcp {
         self
     }
 
+    #[cfg(test)]
     fn default_timeout_ms_for_client(&self, client: &str) -> Option<u64> {
         match self.env_default_timeout_ms {
             DefaultTimeoutEnv::Unset => host_default_timeout_ms(client),
@@ -394,14 +495,80 @@ impl WyldshMcp {
         }
     }
 
-    fn default_run_cap_for_client(&self, client: &str) -> usize {
-        self.env_max_output_bytes
-            .unwrap_or_else(|| output::host_default_run_mtu(client))
+    fn explicit_default_timeout_ms(&self) -> Option<u64> {
+        match self.env_default_timeout_ms {
+            DefaultTimeoutEnv::Millis(ms) => Some(ms),
+            DefaultTimeoutEnv::Unset | DefaultTimeoutEnv::Disabled => None,
+        }
     }
 
-    fn default_batch_cap_for_client(&self, client: &str) -> usize {
-        self.env_max_output_bytes
-            .unwrap_or_else(|| output::host_default_batch_mtu(client))
+    fn default_run_cap_for_cmd(&self, client: &str, cmd: &str) -> usize {
+        let all_exact = output::classify_command_codec(cmd).is_exact_read();
+        output::plan_budget(
+            client,
+            output::ToolKind::Run,
+            all_exact,
+            None,
+            self.env_max_output_bytes,
+        )
+    }
+
+    fn default_batch_cap_for_jobs(&self, client: &str, jobs: &[BatchJob]) -> usize {
+        let all_exact = !jobs.is_empty()
+            && jobs
+                .iter()
+                .all(|j| output::classify_command_codec(&j.cmd).is_exact_read());
+        output::plan_budget(
+            client,
+            output::ToolKind::Batch,
+            all_exact,
+            None,
+            self.env_max_output_bytes,
+        )
+    }
+
+    /// The deadline of a call that arrived at `t0`, with the sessions that take over what is
+    /// still running then.
+    fn host_deadline(&self, request_client: &str, t0: Instant) -> Option<HostDeadline> {
+        self.host_cutoff(request_client, t0).map(|at| HostDeadline {
+            at,
+            sessions: self.sessions.clone(),
+        })
+    }
+
+    /// Nobody learns the ids in the answer to a cancelled request, so its commands end here.
+    async fn end_unannounced(&self, ids: Vec<String>) {
+        let sessions = self.sessions.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for id in ids {
+                let _ = sessions.kill_cap(&id, None);
+            }
+        })
+        .await;
+    }
+
+    /// When a call that arrived at `t0` must be answered. Only a client that names itself
+    /// Antigravity, both on the connection and on the request, has a known limit.
+    /// `WYLDSH_DEFAULT_TIMEOUT_MS=0` disables the default host guard/handover, and an explicit
+    /// positive `WYLDSH_DEFAULT_TIMEOUT_MS` overrides it with a hard default command timeout.
+    fn host_cutoff(&self, request_client: &str, t0: Instant) -> Option<Instant> {
+        if !matches!(self.env_default_timeout_ms, DefaultTimeoutEnv::Unset) {
+            return None;
+        }
+        let limit = self.host_limit?;
+        let connected = self.budget_client_name.get().map(String::as_str);
+        (request_client == "antigravity" && connected == Some("antigravity"))
+            .then(|| t0 + limit - HOST_LIMIT_RESERVE)
+    }
+
+    fn session_cap(&self, budget_client: &str, explicit: Option<usize>) -> usize {
+        output::plan_budget(
+            budget_client,
+            output::ToolKind::Session,
+            false,
+            explicit,
+            self.env_max_output_bytes,
+        )
     }
 
     fn metrics_writer(&self) -> Arc<metrics::MetricsWriter> {
@@ -412,11 +579,11 @@ impl WyldshMcp {
         &self,
         ctx: &rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Option<String> {
-        let resolved = ctx
-            .client_info()
-            .as_ref()
-            .map(resolve_client_info)?;
+        let info = ctx.client_info()?;
+        let resolved = resolve_client_info(&info);
+        let budget = resolve_budget_client_info(&info);
         let _ = self.client_name.set(resolved.clone());
+        let _ = self.budget_client_name.set(budget);
         Some(resolved)
     }
 
@@ -428,6 +595,19 @@ impl WyldshMcp {
             .get()
             .cloned()
             .unwrap_or_else(|| metrics::resolve_mcp_client(""))
+    }
+
+    fn budget_client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
+        if let Some(info) = ctx.client_info() {
+            let budget = resolve_budget_client_info(&info);
+            let _ = self.budget_client_name.set(budget.clone());
+            let _ = self.client_name.set(resolve_client_info(&info));
+            return budget;
+        }
+        self.budget_client_name
+            .get()
+            .cloned()
+            .unwrap_or_else(|| "other".to_string())
     }
 }
 
@@ -443,6 +623,16 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
         }
     }
     None
+}
+
+/// Resolves budget eligibility strictly from explicit MCP `clientInfo` recognition.
+/// Ambient environment variables (e.g. `CODEX_THREAD_ID`) must never upgrade an
+/// unrecognized client above the conservative 8,800 B default.
+fn resolve_budget_client_info(info: &rmcp::model::Implementation) -> String {
+    if let Some(c) = explicit_client_from_info(info) {
+        return metrics::resolve_mcp_client(&c);
+    }
+    "other".to_string()
 }
 
 fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
@@ -468,6 +658,157 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
         .as_deref()
         .map(metrics::normalize_client)
         .unwrap_or_else(|| "other".to_string())
+}
+
+/// The age in ms at which Antigravity drops a tool call and its output, when it differs from
+/// `ANTIGRAVITY_CALL_LIMIT`. `0` means no limit. Read once when the MCP server starts.
+const HOST_LIMIT_ENV: &str = "WYLDSH_ANTIGRAVITY_CALL_LIMIT_MS";
+const HOST_LIMIT_ENV_LEGACY: &str = "FASTSH_ANTIGRAVITY_CALL_LIMIT_MS";
+/// Measured in December 2026: every call ends after exactly 3 minutes, with or without progress
+/// notifications.
+const ANTIGRAVITY_CALL_LIMIT: Duration = Duration::from_secs(180);
+/// How long before that limit the call is answered, so the output can still be delivered.
+const HOST_LIMIT_RESERVE: Duration = Duration::from_secs(5);
+pub(crate) const HOST_STOPPED: &str = "stopped before the host deadline";
+pub(crate) const HOST_NOT_STARTED: &str = "not started: host deadline reached";
+
+fn parse_host_limit(raw: Option<&str>) -> Option<Duration> {
+    let limit = raw
+        .and_then(|raw| raw.trim().parse().ok())
+        .map_or(ANTIGRAVITY_CALL_LIMIT, Duration::from_millis);
+    (limit > HOST_LIMIT_RESERVE).then_some(limit)
+}
+
+/// The timeout that makes a command end by `cutoff`, and whether the cutoff decides it rather
+/// than the caller's own timeout (which wins when both fall together).
+pub(crate) fn timeout_before(
+    cutoff: Option<Instant>,
+    requested_ms: Option<u64>,
+) -> (Option<u64>, bool) {
+    let Some(cutoff) = cutoff else {
+        return (requested_ms, false);
+    };
+    let left_ms = cutoff.saturating_duration_since(Instant::now()).as_millis() as u64;
+    match requested_ms {
+        Some(ms) if ms <= left_ms => (requested_ms, false),
+        _ => (Some(left_ms), true),
+    }
+}
+
+/// Labels a command that ended because of the host cutoff.
+pub(crate) fn mark_host_stop(mut out: shell::RunOutput, by_host: bool) -> shell::RunOutput {
+    if by_host && out.timed_out {
+        out.hint = Some(match out.hint.take() {
+            Some(hint) if !hint.is_empty() => format!("{HOST_STOPPED} · {hint}"),
+            _ => HOST_STOPPED.to_string(),
+        });
+    }
+    out
+}
+
+fn is_host_stop(out: &shell::RunOutput) -> bool {
+    out.hint
+        .as_deref()
+        .is_some_and(|h| h.starts_with(HOST_STOPPED))
+}
+
+fn host_stop_notice(elapsed: Duration, detail: &str) -> String {
+    format!(
+        "Stopped before the host deadline, after {:.1} s{detail}. Partial output follows. Check side effects before retrying. Start long work with session(action=\"start\", cmd=...), then session(action=\"read\", id=..., wait_for=\"@exit\", timeout_ms=170000).\n",
+        elapsed.as_secs_f64()
+    )
+}
+
+/// How to go on with commands that are still running. `whose` names them.
+fn still_running_notice(whose: &str, ids: &[&str]) -> String {
+    let id = ids[0];
+    let minutes = session::UNREAD_LIMIT.as_secs() / 60;
+    format!(
+        "NOT FINISHED: {whose}. Do not run it again, and start nothing that writes the same files before it ends. Output so far follows. Wait for the rest with session(action=\"read\", id=\"{id}\", wait_for=\"@exit\", timeout_ms=170000), or end it with action=\"kill\". Unread for {minutes} minutes, it ends.\n"
+    )
+}
+
+fn batch_host_notice(
+    results: &[Result<shell::RunOutput, String>],
+    elapsed: Duration,
+) -> Option<String> {
+    let running: Vec<(usize, &str)> = results
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| Some((i + 1, handover::session_of(r.as_ref().ok()?)?)))
+        .collect();
+    let detail = batch_host_stop_detail(results);
+    if running.is_empty() {
+        return detail.map(|detail| host_stop_notice(elapsed, &detail));
+    }
+    let list: Vec<String> = running
+        .iter()
+        .map(|(job, id)| format!("#{job} as session {id}"))
+        .collect();
+    let ids: Vec<&str> = running.iter().map(|(_, id)| *id).collect();
+    let whose = format!(
+        "still running: {}{}",
+        list.join(", "),
+        detail.unwrap_or_default()
+    );
+    Some(still_running_notice(&whose, &ids))
+}
+
+fn batch_host_stop_detail(results: &[Result<shell::RunOutput, String>]) -> Option<String> {
+    let numbers = |pick: &dyn Fn(&Result<shell::RunOutput, String>) -> bool| {
+        let hits: Vec<String> = results
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| pick(r))
+            .map(|(i, _)| format!("#{}", i + 1))
+            .collect();
+        hits
+    };
+    let stopped = numbers(&|r| r.as_ref().is_ok_and(is_host_stop));
+    let not_started = numbers(&|r| r.as_ref().is_err_and(|e| e == HOST_NOT_STARTED));
+    if stopped.is_empty() && not_started.is_empty() {
+        return None;
+    }
+    let list = |label: &str, jobs: &[String]| match jobs.len() {
+        0 => String::new(),
+        n if n > 12 => format!(", {n} {label}"),
+        n => format!(", {n} {label} ({})", jobs.join(" ")),
+    };
+    let running = numbers(&|r| r.as_ref().is_ok_and(|o| handover::session_of(o).is_some()));
+    let rest = results.len() - stopped.len() - not_started.len() - running.len();
+    Some(format!(
+        " (jobs: {rest} ended on their own{}{})",
+        list("stopped", &stopped),
+        list("not started", &not_started)
+    ))
+}
+
+/// Puts `notice` in front of a rendered result without exceeding the budget it was given.
+fn render_with_notice(
+    cap: usize,
+    notice: Option<&str>,
+    mut render: impl FnMut(usize) -> output::FormattedOutput,
+) -> output::FormattedOutput {
+    let Some(notice) = notice else {
+        return output::render_within_wire(cap, render);
+    };
+    output::render_within_wire(cap, |budget| {
+        let body_budget = match budget {
+            0 => 0,
+            b => b.saturating_sub(notice.len()).max(1),
+        };
+        let mut out = render(body_budget);
+        out.text.insert_str(0, notice);
+        out.text = output::cap_strict_envelope(out.text, budget);
+        out.sent_bytes = out.text.len();
+        out
+    })
+}
+
+fn tool_ok(text: String) -> CallToolResult {
+    let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+    res.is_error = None;
+    res
 }
 
 struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);
@@ -530,30 +871,11 @@ fn start_progress_heartbeat(
     CancelBridgeGuard(Some(handle))
 }
 
-fn cap_mcp_error(msg: String, raw_cap: usize) -> String {
-    if raw_cap == 0 {
-        return msg;
-    }
-    let capped = if msg.len() > raw_cap {
-        let cut = output::floor_char_boundary(&msg, raw_cap);
-        msg[..cut].to_string()
-    } else {
-        msg
-    };
-    if let Some(wire_cap) = output::antigravity_wire_cap(raw_cap) {
-        if output::json_escaped_len(&capped) > wire_cap {
-            return output::enforce_wire_budget(raw_cap, wire_cap, |b| {
-                let cut = output::floor_char_boundary(&capped, b.min(capped.len()));
-                capped[..cut].to_string()
-            });
-        }
-    }
-    capped
-}
-
 #[tool_router]
 impl WyldshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(
+        description = "Run Bash scripts, PowerShell cmdlets (`ps:`), Windows programs or built-ins (rg, fd, outline, slice, awk, jq, sed, diff, xargs, fetch, websearch, compact)."
+    )]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -561,28 +883,49 @@ impl WyldshMcp {
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
         let client = self.client_for(&ctx);
+        let budget_client = self.budget_client_for(&ctx);
         let cap = args
             .max_output_bytes
-            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
+            .unwrap_or_else(|| self.default_run_cap_for_cmd(&budget_client, &args.cmd));
         let default_timeout_ms = if args.timeout_ms.is_none() {
-            self.default_timeout_ms_for_client(&client)
+            self.explicit_default_timeout_ms()
         } else {
             None
         };
         let effective_timeout_ms = args.timeout_ms.or(default_timeout_ms);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
-        match shell::run_command_with_root_cancel(
-            &args.cmd,
-            args.cwd.as_deref(),
-            effective_timeout_ms,
-            self.root.as_deref(),
-            Some(cancel),
-        )
-        .await
-        {
+        let res = match self.host_deadline(&budget_client, t0) {
+            Some(host) => {
+                let job = handover::Job {
+                    cmd: args.cmd.clone(),
+                    cwd: args.cwd.clone(),
+                    timeout_ms: effective_timeout_ms,
+                    root: self.root.clone(),
+                    env: Default::default(),
+                    allowed_read_files: Vec::new(),
+                    keep: None,
+                };
+                handover::run(job, Some(&cancel), &host).await
+            }
+            None => {
+                shell::run_command_with_root_cancel(
+                    &args.cmd,
+                    args.cwd.as_deref(),
+                    effective_timeout_ms,
+                    self.root.as_deref(),
+                    Some(cancel),
+                )
+                .await
+            }
+        };
+        match res {
             Ok(mut out) => {
-                if out.timed_out {
+                let session = handover::session_of(&out).map(str::to_string);
+                if ctx.ct.is_cancelled() {
+                    self.end_unannounced(session.iter().cloned().collect()).await;
+                }
+                if out.timed_out && session.is_none() && !is_host_stop(&out) {
                     if let Some(guard_ms) = default_timeout_ms {
                         append_run_hint(&mut out, &format_default_timeout_guard_hint(guard_ms));
                     }
@@ -592,26 +935,30 @@ impl WyldshMcp {
                 if seq.emit_tip {
                     append_run_hint(&mut out, seq_tracker::SEQUENTIAL_BATCH_TIP);
                 }
-                let mut measured = output::format_capped_run_measured_for_cmd_opt(
-                    &out,
-                    Some(&args.cmd),
-                    cap,
-                    args.compact,
-                );
-                if let Some(wire_cap) = output::antigravity_wire_cap(cap) {
-                    if output::json_escaped_len(&measured.text) > wire_cap {
-                        measured.text = output::enforce_wire_budget(cap, wire_cap, |b| {
-                            output::format_capped_run_measured_for_cmd_opt(
-                                &out,
-                                Some(&args.cmd),
-                                b,
-                                args.compact,
-                            )
-                            .text
-                        });
-                        measured.sent_bytes = measured.text.len();
-                    }
-                }
+                let still_running = session.as_deref().map(|id| {
+                    let whose = format!(
+                        "still running as session {id} after {:.1} s",
+                        t0.elapsed().as_secs_f64()
+                    );
+                    still_running_notice(&whose, &[id])
+                });
+                let notice = still_running.or_else(|| {
+                    is_host_stop(&out).then(|| {
+                        let asked = args
+                            .timeout_ms
+                            .map(|ms| format!(" (requested timeout_ms was {ms})"))
+                            .unwrap_or_default();
+                        host_stop_notice(t0.elapsed(), &asked)
+                    })
+                });
+                let measured = render_with_notice(cap, notice.as_deref(), |b| {
+                    output::format_capped_run_measured_for_cmd_opt(
+                        &out,
+                        Some(&args.cmd),
+                        b,
+                        args.compact,
+                    )
+                });
                 let mut ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -627,15 +974,16 @@ impl WyldshMcp {
                     ev.mark_cancelled();
                 }
                 self.metrics_writer.record(ev);
-                if metrics::is_command_failure(&args.cmd, &out) {
+                if session.is_some() || metrics::is_command_failure(&args.cmd, &out) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
-                    Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
+                    Ok(tool_ok(measured.text))
                 }
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let msg = cap_mcp_error(format!("{e}\n[{}ms · error]", elapsed.as_millis()), cap);
+                let raw_msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let msg = output::cap_strict_envelope(raw_msg, cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
                     raw_stdout_bytes: None,
@@ -677,12 +1025,13 @@ impl WyldshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run commands in parallel or DAG order (`cmds`+`cwd` or `jobs` with `after`/`after_any`) under one byte budget.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
         Parameters(args): Parameters<RunBatchArgs>,
     ) -> Result<CallToolResult, McpError> {
+        let t0 = Instant::now();
         let mut jobs: Vec<BatchJob> = Vec::new();
         if let Some(cmds) = args.cmds {
             for c in cmds {
@@ -710,77 +1059,83 @@ impl WyldshMcp {
                 });
             }
         }
+        let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
+        let budget_client = self.budget_client_for(&ctx);
         let budget = args
             .max_output_bytes
-            .unwrap_or_else(|| self.default_batch_cap_for_client(&client));
+            .unwrap_or_else(|| self.default_batch_cap_for_jobs(&budget_client, &jobs));
         if jobs.is_empty() {
-            let msg = cap_mcp_error(
+            let msg = output::cap_strict_envelope(
                 "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".to_string(),
                 budget,
             );
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
-        let fail_fast = args.fail_fast.unwrap_or(false);
-        let default_timeout_ms = self.default_timeout_ms_for_client(&client);
-        let batch_deadline = default_timeout_ms.and_then(|ms| {
-            Instant::now()
-                .checked_add(std::time::Duration::from_millis(ms.min(shell::MAX_TIMEOUT_MS)))
-        });
+        let default_timeout_ms = self.explicit_default_timeout_ms();
+        let defaulted_jobs: Vec<bool> = jobs.iter().map(|j| j.timeout_ms.is_none()).collect();
+        if let Some(guard_ms) = default_timeout_ms {
+            for job in &mut jobs {
+                if job.timeout_ms.is_none() {
+                    job.timeout_ms = Some(guard_ms);
+                }
+            }
+        }
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
-        let mut batch_out = shell::run_batch_with_opts_cancel_and_deadline(
+        let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
             Some(cancel),
-            batch_deadline,
+            self.host_deadline(&budget_client, t0),
         )
         .await;
         if let Some(guard_ms) = default_timeout_ms {
             let guard_hint = format_default_timeout_guard_hint(guard_ms);
-            for (res, job) in batch_out.results.iter_mut().zip(&jobs) {
-                if job.timeout_ms.is_none() {
+            for (res, &was_defaulted) in batch_out.results.iter_mut().zip(&defaulted_jobs) {
+                if was_defaulted {
                     if let Ok(out) = res {
-                        if out.timed_out {
+                        if out.timed_out && !is_host_stop(out) && handover::session_of(out).is_none() {
                             append_run_hint(out, &guard_hint);
                         }
                     }
                 }
             }
         }
+        let notice =
+            batch_host_notice(&batch_out.results, t0.elapsed()).filter(|_| !ctx.ct.is_cancelled());
+        if ctx.ct.is_cancelled() {
+            let running = batch_out.results.iter().flatten();
+            let ids = running.filter_map(handover::session_of).map(str::to_string);
+            self.end_unannounced(ids.collect()).await;
+        }
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         self.seq_tracker.reset_on_batch();
-        let mut measured =
-            output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
-        if let Some(wire_cap) = output::antigravity_wire_cap(budget) {
-            if output::json_escaped_len(&measured.text) > wire_cap {
-                measured.text = output::enforce_wire_budget(budget, wire_cap, |b| {
-                    output::format_budgeted_batch_measured_opt(&batch_out, &jobs, b, args.compact)
-                        .text
-                });
-                measured.sent_bytes = measured.text.len();
-            }
-        }
+        let measured = render_with_notice(budget, notice.as_deref(), |b| {
+            output::format_budgeted_batch_measured_opt(&batch_out, &jobs, b, args.compact)
+        });
         let mut ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         if ctx.ct.is_cancelled() {
             ev.mark_cancelled();
         }
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
-            && batch_out.results.iter().zip(&jobs).all(|(r, job)| match r {
+            && batch_out.results.iter().zip(jobs.iter()).all(|(r, job)| match r {
                 Ok(o) => metrics::is_command_failure(&job.cmd, o),
                 Err(_) => true,
             });
-        if all_failed {
+        if all_failed || notice.is_some() {
             Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
         } else {
-            Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
+            Ok(tool_ok(measured.text))
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
+    #[tool(
+        description = "Background jobs, servers and REPLs (start, read, write, kill, list, restart). Read NOT FINISHED sessions with wait_for=@exit instead of rerunning. Multiline wait_for regexes must start within last 16 KiB."
+    )]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -788,14 +1143,13 @@ impl WyldshMcp {
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
         let client = self.client_for(&ctx);
+        let budget_client = self.budget_client_for(&ctx);
+        let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
-        let session_cap = args
-            .max_output_bytes
-            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
-            let msg = cap_mcp_error(
+            let msg = output::cap_strict_envelope(
                 format!("session request cancelled\n[{elapsed_ms}ms · error]"),
                 session_cap,
             );
@@ -900,7 +1254,7 @@ impl WyldshMcp {
                         .ok_or_else(|| "session kill requires `id`".to_string())?;
                     sessions.kill_cap(id, Some(session_cap))
                 }
-                "list" => sessions.list(),
+                "list" => sessions.list_cap(Some(session_cap)),
                 other => Err(format!(
                     "unknown session action '{other}' (expected start, read, write, kill, list, or restart)"
                 )),
@@ -913,10 +1267,8 @@ impl WyldshMcp {
         let was_cancelled = ctx.ct.is_cancelled()
             || cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
         match res {
-            Ok(Ok(mut text)) => {
-                if action_name == "list" {
-                    text = cap_mcp_error(text, session_cap);
-                }
+            Ok(Ok(text)) => {
+                let text = output::cap_strict_envelope(text, session_cap);
                 let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
@@ -929,10 +1281,13 @@ impl WyldshMcp {
                     ev.mark_cancelled();
                 }
                 self.metrics_writer.record(ev);
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                Ok(tool_ok(text))
             }
             Ok(Err(err)) => {
-                let msg = cap_mcp_error(format!("{err}\n[{elapsed_ms}ms · error]"), session_cap);
+                let msg = output::cap_strict_envelope(
+                    format!("{err}\n[{elapsed_ms}ms · error]"),
+                    session_cap,
+                );
                 let mut ev = metrics::build_session_event(
                     &client,
                     &action_name,
@@ -948,7 +1303,7 @@ impl WyldshMcp {
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
-                let msg = cap_mcp_error(
+                let msg = output::cap_strict_envelope(
                     format!("session task error: {e}\n[{elapsed_ms}ms · error]"),
                     session_cap,
                 );
@@ -974,7 +1329,7 @@ impl WyldshMcp {
 impl ServerHandler for WyldshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops or shell functions; PowerShell cmdlets, `$env:`, and explicit `ps:` run via warm PowerShell 5.1 pool; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Windows POSIX/Bash scripts: for/if/while/until/case, functions, heredocs, arrays, diff <(...), pipefail; PowerShell cmdlets & ps: via warm pool; ls omits total. Parallel: run_batch (cwd+cmds or jobs DAG). Over 2 min: session start, read wait_for=@exit timeout_ms<=170000. Built-ins: rg --counts, fd --max-results N, outline, slice file#symbol, fetch, @N spills.",
         )
     }
 
@@ -986,6 +1341,9 @@ impl ServerHandler for WyldshMcp {
         let _ = self
             .client_name
             .set(resolve_client_info(&request.client_info));
+        let _ = self
+            .budget_client_name
+            .set(resolve_budget_client_info(&request.client_info));
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -1212,6 +1570,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cwd,
             timeout_ms,
             quiet,
+            json,
             stdin,
             no_stdin,
         } => {
@@ -1243,23 +1602,29 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_compat("WYLDSH_QUIET", "FASTSH_QUIET");
             let stdout_is_tty = stdout.is_terminal();
-            write_cli_run_output(
-                &out,
-                suppress_footer,
-                stdout_is_tty,
-                stderr.is_terminal(),
-                &mut stdout,
-                &mut stderr,
-            )?;
-
-            let sent_stdout_bytes = if !stdout_is_tty {
-                out.raw_stdout_bytes
-                    .as_ref()
-                    .map_or(out.stdout.len(), Vec::len)
+            let sent_bytes = if json {
+                let text = format!("{}\n", out.to_json());
+                stdout.write_all(text.as_bytes())?;
+                stdout.flush()?;
+                text.len()
             } else {
-                out.stdout.len()
+                write_cli_run_output(
+                    &out,
+                    suppress_footer,
+                    stdout_is_tty,
+                    stderr.is_terminal(),
+                    &mut stdout,
+                    &mut stderr,
+                )?;
+                let sent_stdout_bytes = if !stdout_is_tty {
+                    out.raw_stdout_bytes
+                        .as_ref()
+                        .map_or(out.stdout.len(), Vec::len)
+                } else {
+                    out.stdout.len()
+                };
+                sent_stdout_bytes + out.stderr.len()
             };
-            let sent_bytes = sent_stdout_bytes + out.stderr.len();
             let measured = output::FormattedOutput {
                 text: String::new(),
                 raw_bytes,
@@ -1284,6 +1649,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             max_concurrency,
             timeout_ms,
             stdin,
+            json,
         } => {
             let resolved_root = resolve_cli_root(None)?;
             let mut jobs = Vec::new();
@@ -1343,7 +1709,11 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 }
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
-            let formatted_text = batch_out.format_output(&jobs);
+            let formatted_text = if json {
+                batch_out.to_json(&jobs).to_string()
+            } else {
+                batch_out.format_output(&jobs)
+            };
             let measured = output::FormattedOutput {
                 text: formatted_text.clone(),
                 raw_bytes: formatted_text.len(),
@@ -1358,6 +1728,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &measured,
             ));
             println!("{formatted_text}");
+            workspace_cache::global().flush_pending_index_writes();
             let mut exit_code = 0i32;
             for r in &batch_out.results {
                 match r {
@@ -1378,8 +1749,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 std::process::exit(exit_code);
             }
         }
-        Commands::Doctor => {
-            println!("{}", session::run_doctor().await);
+        Commands::Doctor { json } => {
+            println!("{}", session::run_doctor(json).await);
         }
         Commands::Install {
             dry_run,
@@ -1388,13 +1759,17 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only,
             profile,
-        } => match install::run_install_opts(
+            no_mcp,
+            print_config,
+        } => match install::run_install_opts_no_mcp(
             dry_run,
             root.as_deref(),
             with_rules,
             no_hooks,
             only.as_deref(),
             profile.as_deref(),
+            no_mcp,
+            print_config,
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1416,13 +1791,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let metrics_writer = mcp.metrics_writer();
             let service = mcp.serve(rmcp::transport::stdio()).await?;
             let wait_res = service.waiting().await;
-            let _ = tokio::task::spawn_blocking(move || metrics_writer.shutdown()).await;
+            let _ = tokio::task::spawn_blocking(move || {
+                metrics_writer.shutdown();
+                workspace_cache::global().flush_pending_index_writes();
+            })
+            .await;
             wait_res?;
         }
         Commands::Stats {
             window,
             from,
             to,
+            top,
             json,
         } => {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
@@ -1440,10 +1820,20 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 metrics::now_unix_ms(),
                 alerts_since_ms,
             );
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-            } else {
-                print!("{}", metrics::format_stats_cli(&snap));
+            let top = top.map(|n| metrics::top_commands(&snap, usize::from(n)));
+            match (json, top) {
+                (true, None) => println!("{}", serde_json::to_string_pretty(&snap)?),
+                (true, Some(top)) => {
+                    let mut value = serde_json::to_value(&snap)?;
+                    value["top"] = serde_json::to_value(top)?;
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                (false, top) => {
+                    print!("{}", metrics::format_stats_cli(&snap));
+                    if let Some(top) = top {
+                        print!("{}", metrics::format_top_commands(&top));
+                    }
+                }
             }
         }
         Commands::Ui {
@@ -1488,10 +1878,10 @@ mod tests {
         assert!(capped.contains("LINE_0999_"));
         assert!(capped.contains("output capped:"));
 
-        let marker = "full output saved to: ";
-        let start = capped.find(marker).unwrap() + marker.len();
-        let end = capped[start..].find(" — inspect").unwrap() + start;
-        let saved_path = PathBuf::from(&capped[start..end]);
+        let marker = "file: ";
+        let start = capped.rfind(marker).unwrap() + marker.len();
+        let end = capped[start..].find([']', '\n']).unwrap_or(capped.len() - start) + start;
+        let saved_path = PathBuf::from(capped[start..end].trim());
         assert_eq!(std::fs::read_to_string(&saved_path).unwrap(), large);
         let _ = std::fs::remove_file(&saved_path);
     }
@@ -1508,13 +1898,186 @@ mod tests {
         assert!(!raw.contains("\"oneOf\""), "schema must not use oneOf for Gemini/Antigravity compatibility");
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
         for tool in &parsed {
+            let name = tool["name"].as_str().unwrap();
             assert_eq!(
                 tool["_meta"]["anthropic/alwaysLoad"],
                 serde_json::Value::Bool(true),
-                "expected _meta.anthropic/alwaysLoad=true on tool {}",
-                tool["name"]
+                "expected _meta.anthropic/alwaysLoad=true on tool {name}"
             );
         }
+
+        // Verify all documented fields and required constraints remain intact.
+        let run_props = parsed[0]["inputSchema"]["properties"].as_object().unwrap();
+        for k in ["cmd", "cwd", "timeout_ms", "compact", "max_output_bytes"] {
+            assert!(run_props.contains_key(k), "run missing prop {k}");
+        }
+        assert_eq!(parsed[0]["inputSchema"]["required"], serde_json::json!(["cmd"]));
+
+        let batch_props = parsed[1]["inputSchema"]["properties"].as_object().unwrap();
+        for k in ["cmds", "jobs", "cwd", "timeout_ms", "max_concurrency", "max_output_bytes", "compact", "fail_fast"] {
+            assert!(batch_props.contains_key(k), "run_batch missing prop {k}");
+        }
+        let job_def = &batch_props["jobs"]["items"];
+        let job_props = job_def["properties"].as_object().unwrap();
+        for k in ["id", "cmd", "cwd", "timeout_ms", "after", "after_any", "reserve_output_bytes"] {
+            assert!(job_props.contains_key(k), "BatchJobArg missing prop {k}");
+        }
+        assert_eq!(job_def["required"], serde_json::json!(["cmd"]));
+
+        let sess_props = parsed[2]["inputSchema"]["properties"].as_object().unwrap();
+        for k in [
+            "action",
+            "id",
+            "cmd",
+            "cwd",
+            "input",
+            "wait_ms",
+            "wait_for",
+            "timeout_ms",
+            "peek",
+            "tail_lines",
+            "match",
+            "exclude",
+            "max_output_bytes",
+        ] {
+            assert!(sess_props.contains_key(k), "session missing prop {k}");
+        }
+        assert_eq!(parsed[2]["inputSchema"]["required"], serde_json::json!(["action"]));
+        assert_eq!(
+            sess_props["action"]["enum"],
+            serde_json::json!(["start", "read", "write", "kill", "list", "restart"])
+        );
+    }
+
+    #[test]
+    fn plain_schema_preserves_other_constraints() {
+        let custom = serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["req_string"],
+            "properties": {
+                "req_string": { "type": "string" },
+                "opt_uri": { "type": ["string", "null"], "format": "uri" },
+                "opt_pos": { "type": ["integer", "null"], "format": "uint64", "minimum": 1 },
+                "opt_zero": { "type": ["integer", "null"], "format": "uint", "minimum": 0 }
+            }
+        });
+        let custom = plain_input_schema(custom.as_object().unwrap());
+        assert!(custom.get("$schema").is_none());
+        assert_eq!(custom["required"], serde_json::json!(["req_string"]));
+        assert_eq!(custom["properties"]["opt_uri"]["type"], "string");
+        assert_eq!(custom["properties"]["opt_uri"]["format"], "uri");
+        assert_eq!(custom["properties"]["opt_pos"]["type"], "integer");
+        assert!(custom["properties"]["opt_pos"].get("format").is_none());
+        assert_eq!(custom["properties"]["opt_pos"]["minimum"], 1);
+        assert_eq!(custom["properties"]["opt_zero"]["type"], "integer");
+        assert!(custom["properties"]["opt_zero"].get("format").is_none());
+        assert!(custom["properties"]["opt_zero"].get("minimum").is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_accepts_explicit_null_optional_fields_over_jsonrpc() {
+        let messages = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo null_ok","cwd":null,"timeout_ms":null,"compact":null,"max_output_bytes":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":null,"jobs":[{"id":null,"cmd":"echo batch_null_ok","cwd":null,"timeout_ms":null,"after":null,"after_any":null,"reserve_output_bytes":null}],"cwd":null,"timeout_ms":null,"max_concurrency":null,"max_output_bytes":null,"compact":null,"fail_fast":null}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session","arguments":{"action":"list","id":null,"cmd":null,"cwd":null,"input":null,"wait_ms":null,"wait_for":null,"timeout_ms":null,"peek":null,"tail_lines":null,"match":null,"exclude":null,"max_output_bytes":null}}}"#,
+        ];
+        let (responses, _) = run_mcp_client_attribution_test("explicit_nulls", &messages).await;
+        for id in [2, 3, 4] {
+            let resp = responses.iter().find(|r| r["id"] == id).unwrap();
+            assert!(resp.get("error").is_none(), "unexpected JSON-RPC error on id {id}: {resp}");
+            assert_ne!(resp["result"]["isError"], true, "unexpected tool error on id {id}: {resp}");
+        }
+        let run_text = responses.iter().find(|r| r["id"] == 2).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(run_text.contains("null_ok"), "{run_text}");
+        let batch_text = responses.iter().find(|r| r["id"] == 3).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(batch_text.contains("batch_null_ok"), "{batch_text}");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_omits_is_error_on_success_and_keeps_true_on_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "wyldsh_mcp_iserror_envelope_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo ok"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo batch"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"session","arguments":{"action":"list"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo 'unterminated"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":[]}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session","arguments":{"action":"bogus"}}}"#,
+        ];
+        for m in msgs {
+            w.write_all(m.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut lines = Vec::new();
+        for _ in 0..8 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "MCP server exited early");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            lines.push((v, line));
+        }
+
+        let (_, list_raw) = lines.iter().find(|(v, _)| v["id"] == 2).unwrap();
+        assert!(!list_raw.contains("\"$schema\""));
+        assert!(!list_raw.contains("\"format\""));
+        assert!(!list_raw.contains("\"minimum\""));
+
+        for ok_id in [3, 4, 5] {
+            let (v, raw) = lines.iter().find(|(v, _)| v["id"] == ok_id).unwrap();
+            assert!(
+                !raw.contains("\"isError\""),
+                "successful tools/call id={ok_id} serialized isError: {raw}"
+            );
+            assert!(
+                v["result"].as_object().unwrap().get("isError").is_none(),
+                "successful tools/call id={ok_id} had isError field: {v}"
+            );
+        }
+
+        for err_id in [6, 7, 8] {
+            let (v, _) = lines.iter().find(|(v, _)| v["id"] == err_id).unwrap();
+            assert_eq!(
+                v["result"]["isError"], true,
+                "failed tools/call id={err_id} missing isError=true: {v}"
+            );
+        }
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 
     #[test]
@@ -2070,7 +2633,7 @@ mod tests {
         ];
         let (responses, _) = run_mcp_client_attribution_test("no_match", &msgs).await;
         for (response, error) in responses[1..].iter().zip([false, true, false, false, true]) {
-            assert_eq!(response["result"]["isError"], error, "{response}");
+            assert_eq!(response["result"]["isError"] == true, error, "{response}");
         }
         let body = |i: usize| responses[i]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(body(1).contains("exit 1"));
@@ -2209,13 +2772,14 @@ mod tests {
         };
 
         let cleanup_spill = |text: &str| {
-            let marker = "full output saved to: ";
-            if let Some(pos) = text.find(marker) {
-                let rest = &text[pos + marker.len()..];
-                let end = rest.find([']', '\n']).unwrap_or(rest.len());
-                let raw = rest[..end].trim();
-                let path = raw.split(" — ").next().unwrap_or(raw).trim();
-                let _ = std::fs::remove_file(path);
+            for marker in ["file: ", "full output saved to: "] {
+                if let Some(pos) = text.rfind(marker) {
+                    let rest = &text[pos + marker.len()..];
+                    let end = rest.find([']', '\n']).unwrap_or(rest.len());
+                    let raw = rest[..end].trim();
+                    let path = raw.split(" — ").next().unwrap_or(raw).trim();
+                    let _ = std::fs::remove_file(path);
+                }
             }
         };
 
@@ -2361,10 +2925,12 @@ mod tests {
         std::fs::write(dir.join("sample.txt"), &sample).unwrap();
 
         let cleanup_batch_spill = |text: &str| {
-            if let Some(idx) = text.find("full batch saved to: ") {
-                let rest = &text[idx + "full batch saved to: ".len()..];
-                let end = rest.find(']').unwrap_or(rest.len());
-                let _ = std::fs::remove_file(rest[..end].trim());
+            for marker in ["file: ", "full batch saved to: "] {
+                if let Some(idx) = text.rfind(marker) {
+                    let rest = &text[idx + marker.len()..];
+                    let end = rest.find([']', '\n']).unwrap_or(rest.len());
+                    let _ = std::fs::remove_file(rest[..end].trim());
+                }
             }
         };
 
@@ -2684,9 +3250,11 @@ mod tests {
         assert_eq!(r4["result"]["isError"], true, "{r4}");
         let r5 = resps.iter().find(|r| r["id"] == 5).unwrap();
         let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
-        if let Some(rest) = text5.split("full output saved to: ").nth(1) {
-            if let Some(p) = rest.split([']', ' ', '\n']).next() {
-                let _ = std::fs::remove_file(p);
+        for marker in ["file: ", "full output saved to: "] {
+            if let Some(rest) = text5.rsplit(marker).next().filter(|_| text5.contains(marker)) {
+                if let Some(p) = rest.split([']', ' ', '\n']).next() {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
         assert!(
@@ -2738,7 +3306,7 @@ mod tests {
                     reserve_output_bytes: None,
                 },
             ];
-            let res = shell::run_batch_with_opts_cancel(jobs, None, Some(&root_dir), false, None)
+            let res = shell::run_batch_with_opts_cancel(jobs, None, Some(&root_dir), false, None, None)
                 .await;
             let b_res = &res.results[1];
             match b_res {
@@ -2777,9 +3345,9 @@ mod tests {
         assert!(metrics::is_command_failure("grep NEVER a.txt && echo yes", &fake_miss));
         assert!(!metrics::is_command_failure("grep NEVER a.txt", &fake_miss));
 
-        let capped_err = cap_mcp_error("a".repeat(200), 16);
+        let capped_err = output::cap_strict_envelope("a".repeat(200), 16);
         assert!(capped_err.len() <= 16);
-        let big_bs_err = cap_mcp_error("\\".repeat(6_000), 8_800);
+        let big_bs_err = output::cap_strict_envelope("\\".repeat(6_000), 8_800);
         assert!(output::json_escaped_len(&big_bs_err) <= output::ANTIGRAVITY_MAX_WIRE_BYTES);
 
         let ev = metrics::build_session_event("antigravity", "secretToken123", None, 1, 10, true);
@@ -2992,5 +3560,448 @@ mod tests {
                 .to_string();
             assert!(txt.contains("ok-batch"), "mode {mode:?} batch failed: {txt}");
         }
+    }
+
+    #[test]
+    fn resolve_budget_client_info_never_upgrades_unknown_clients_from_env() {
+        let info = |v: serde_json::Value| -> rmcp::model::Implementation {
+            serde_json::from_value(v).unwrap()
+        };
+        let unknown = info(serde_json::json!({"name":"unrecognized-app","version":"1.0"}));
+        assert_eq!(resolve_budget_client_info(&unknown), "other");
+        let codex = info(serde_json::json!({"name":"codex-mcp-client","version":"1.0"}));
+        assert_eq!(resolve_budget_client_info(&codex), "codex");
+        let agy = info(serde_json::json!({"name":"antigravity","version":"2.0"}));
+        assert_eq!(resolve_budget_client_info(&agy), "antigravity");
+    }
+
+    #[test]
+    fn mcp_server_instructions_advertise_v2_capabilities_without_stale_denials() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_info_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mcp = WyldshMcp::new(Some(dir.clone()));
+        let info = mcp.get_info();
+        let instr = info
+            .instructions
+            .as_deref()
+            .expect("ServerConfig must carry instructions");
+        assert!(
+            !instr.contains("no if/for/while"),
+            "instructions must not falsely deny supported POSIX loops: {instr}"
+        );
+        assert!(
+            !instr.contains("subset POSIX parser"),
+            "instructions must not advertise obsolete subset parser warning: {instr}"
+        );
+        assert!(instr.len() <= 400, "MCP instructions grew to {} bytes", instr.len());
+        for required in [
+            "POSIX/Bash",
+            "PowerShell",
+            "ps:",
+            "run_batch",
+            "session",
+            "@exit",
+            "170000",
+            "rg --counts",
+            "outline",
+            "fetch",
+            "for",
+            "if",
+            "while",
+            "case",
+            "functions",
+            "diff <(...)",
+            "slice file#symbol",
+            "@N",
+        ] {
+            assert!(
+                instr.contains(required),
+                "instructions missing advertised V2 capability '{required}': {instr}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_overflowing_result_saves_one_file_and_stays_within_the_wire_limit() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_one_spill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = "\"\\".repeat(30_000);
+        std::fs::write(dir.join("long.txt"), &body).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let (out, batch) = {
+            let jobs = vec![BatchJob {
+                id: None,
+                cmd: "cat long.txt".into(),
+                cwd: Some(cwd.clone()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            }];
+            let out = shell::run_command("cat long.txt", Some(&cwd), None)
+                .await
+                .unwrap();
+            let batch =
+                shell::run_batch_with_opts_cancel(jobs.clone(), None, None, false, None, None)
+                    .await;
+            (out, (batch, jobs))
+        };
+        let cap = output::host_default_run_mtu("antigravity");
+        let passes = std::cell::Cell::new(0);
+        let paths = std::cell::RefCell::new(std::collections::BTreeSet::new());
+        let note = |f: output::FormattedOutput| {
+            passes.set(passes.get() + 1);
+            for tail in f.text.split("wyldsh-out-").skip(1) {
+                let end = tail.find(".txt").unwrap_or(0);
+                paths.borrow_mut().insert(tail[..end].to_string());
+            }
+            f
+        };
+        let run = output::render_within_wire(cap, |b| {
+            note(output::format_capped_run_measured_for_cmd(
+                &out,
+                Some("cat long.txt"),
+                b,
+                false,
+            ))
+        });
+        assert!(passes.get() > 1, "fixture no longer needs a second pass");
+        assert_eq!(paths.borrow().len(), 1, "{:?}", paths.borrow());
+        assert!(run.spilled);
+        assert_eq!(run.sent_bytes, run.text.len());
+        assert!(output::json_escaped_len(&run.text) <= output::ANTIGRAVITY_MAX_WIRE_BYTES);
+        let saved = std::env::temp_dir().join(format!(
+            "wyldsh-out-{}.txt",
+            paths.borrow().first().unwrap()
+        ));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap().trim_end(), body);
+        let _ = std::fs::remove_file(saved);
+
+        paths.borrow_mut().clear();
+        let batched = output::render_within_wire(cap, |b| {
+            note(output::format_budgeted_batch_measured(
+                &batch.0, &batch.1, b, false,
+            ))
+        });
+        // A later result never reuses the previous result's file.
+        assert_eq!(paths.borrow().len(), 1, "{:?}", paths.borrow());
+        assert!(output::json_escaped_len(&batched.text) <= output::ANTIGRAVITY_MAX_WIRE_BYTES);
+        let saved = std::env::temp_dir().join(format!(
+            "wyldsh-out-{}.txt",
+            paths.borrow().first().unwrap()
+        ));
+        assert!(saved.exists());
+        let _ = std::fs::remove_file(saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_limit_is_on_by_default_and_the_earliest_deadline_wins() {
+        for raw in [None, Some(""), Some("-1"), Some("180s"), Some(" 180000 ")] {
+            assert_eq!(parse_host_limit(raw), Some(ANTIGRAVITY_CALL_LIMIT), "{raw:?}");
+        }
+        for raw in ["0", "5000"] {
+            assert_eq!(parse_host_limit(Some(raw)), None, "{raw}");
+        }
+        assert_eq!(
+            parse_host_limit(Some("60000")),
+            Some(Duration::from_secs(60))
+        );
+
+        assert_eq!(timeout_before(None, None), (None, false));
+        assert_eq!(timeout_before(None, Some(250_000)), (Some(250_000), false));
+        let cutoff = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            timeout_before(Some(cutoff), Some(1_000)),
+            (Some(1_000), false)
+        );
+        for requested in [None, Some(60_001), Some(250_000)] {
+            let (ms, by_host) = timeout_before(Some(cutoff), requested);
+            assert!(
+                by_host && (59_000..=60_000).contains(&ms.unwrap()),
+                "{requested:?} {ms:?}"
+            );
+        }
+        // Past the cutoff nothing is launched; a caller's own 0 keeps its meaning.
+        assert_eq!(timeout_before(Some(Instant::now()), None), (Some(0), true));
+        assert_eq!(
+            timeout_before(Some(Instant::now()), Some(0)),
+            (Some(0), false)
+        );
+    }
+
+    #[test]
+    fn host_cutoff_needs_a_client_that_names_itself_antigravity() {
+        let mut mcp = WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Unset);
+        let t0 = Instant::now();
+        let _ = mcp.budget_client_name.set("antigravity".to_string());
+        mcp.host_limit = None;
+        assert_eq!(mcp.host_cutoff("antigravity", t0), None);
+        mcp.host_limit = Some(Duration::from_secs(180));
+        assert_eq!(
+            mcp.host_cutoff("antigravity", t0),
+            Some(t0 + Duration::from_secs(175))
+        );
+        assert_eq!(mcp.host_cutoff("other", t0), None);
+
+        // `WYLDSH_DEFAULT_TIMEOUT_MS=0` disables default Antigravity host cutoff/handover.
+        let mut disabled = WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Disabled);
+        let _ = disabled.budget_client_name.set("antigravity".to_string());
+        disabled.host_limit = Some(Duration::from_secs(180));
+        assert_eq!(disabled.host_cutoff("antigravity", t0), None);
+
+        let mut other = WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Unset);
+        other.host_limit = Some(Duration::from_secs(180));
+        assert_eq!(other.host_cutoff("antigravity", t0), None);
+        let _ = other.budget_client_name.set("codex".to_string());
+        assert_eq!(other.host_cutoff("antigravity", t0), None);
+    }
+
+    /// Runs `calls` at the same time on one MCP connection whose calls are cut off `cutoff_ms`
+    /// after they arrive. Returns (isError, text, seconds until the answer) per call.
+    async fn call_with_host_cutoff(
+        name: &str,
+        client: &str,
+        cutoff_ms: u64,
+        calls: &[serde_json::Value],
+    ) -> Vec<(bool, String, f64)> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let metrics_file =
+            std::env::temp_dir().join(format!("wyldsh_{name}_{}.jsonl", std::process::id()));
+        let mut mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone())
+            .with_default_timeout_env(DefaultTimeoutEnv::Unset);
+        mcp.host_limit = Some(HOST_LIMIT_RESERVE + Duration::from_millis(cutoff_ms));
+        let writer = mcp.metrics_writer();
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+        let mut msgs = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1000,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":client,"version":"0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        ];
+        for (i, call) in calls.iter().enumerate() {
+            msgs.push(
+                serde_json::json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":call}),
+            );
+        }
+        for m in msgs {
+            w.write_all(format!("{m}\n").as_bytes()).await.unwrap();
+        }
+        w.flush().await.unwrap();
+        let t0 = Instant::now();
+        let mut out = vec![(false, String::new(), 0.0); calls.len()];
+        let mut missing = calls.len() + 1;
+        while missing > 0 {
+            let mut line = String::new();
+            assert!(
+                reader.read_line(&mut line).await.unwrap() > 0,
+                "server exited early"
+            );
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let Some(id) = v["id"].as_u64() else { continue };
+            missing -= 1;
+            if let Some(slot) = out.get_mut(id as usize) {
+                let text = v["result"]["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                *slot = (
+                    v["result"]["isError"] == true,
+                    text,
+                    t0.elapsed().as_secs_f64(),
+                );
+            }
+        }
+        drop(w);
+        drop(reader);
+        let _ = server_task.await;
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+        out
+    }
+
+    const SLOW: &str = "python -c \"import time; print('EARLY', flush=True); time.sleep(20)\"";
+    const NOTICE: &str = "NOT FINISHED: ";
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_cutoff_turns_direct_and_script_commands_into_sessions() {
+        let run = |cmd: &str, timeout: Option<u64>| serde_json::json!({"name":"run","arguments":{"cmd":cmd,"timeout_ms":timeout}});
+        let script = format!("for i in 1 2; do {SLOW}; echo NEXT; done");
+        let calls = [
+            run(SLOW, None),
+            run(&script, Some(250_000)),
+            run("echo QUICK", None),
+            run("echo FIRST; sleep 20", Some(700)),
+        ];
+        let res = call_with_host_cutoff("cutoff_run", "antigravity-client", 2_500, &calls).await;
+        for (failed, text, secs) in &res[..2] {
+            assert!(*failed && text.starts_with(NOTICE), "{text}");
+            assert!(text.contains("EARLY") && !text.contains("NEXT"), "{text}");
+            assert!(
+                text.contains("Do not run it again") && text.contains("wait_for=\"@exit\""),
+                "{text}"
+            );
+            assert!(!text.contains("exit 0") && !text.contains("timed out"), "{text}");
+            assert!((2.0..4.5).contains(secs), "answered after {secs} s");
+        }
+        assert!(!res[2].0 && res[2].1.contains("QUICK") && !res[2].1.contains(NOTICE));
+        // The caller's shorter timeout behaves as it always did.
+        let (_, text, secs) = &res[3];
+        assert!(
+            text.contains("FIRST") && !text.contains(NOTICE) && *secs < 2.4,
+            "{secs} {text}"
+        );
+
+        // Another client has no cutoff even with the switch on.
+        let other = call_with_host_cutoff(
+            "cutoff_other",
+            "codex",
+            300,
+            &[run("sleep 1; echo DONE", None)],
+        )
+        .await;
+        assert!(!other[0].0 && other[0].1.contains("DONE") && !other[0].1.contains(NOTICE));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_cutoff_keeps_finished_batch_results_and_starts_nothing_more() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_cutoff_batch_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let calls = [
+            serde_json::json!({"name":"run_batch","arguments":{"cwd":cwd,"jobs":[
+                {"id":"a","cmd":"echo DONE_A"},
+                {"id":"b","cmd":SLOW},
+                {"id":"c","cmd":"echo ran > c.txt","after":["b"]},
+                {"id":"d","cmd":"echo ran > d.txt","after_any":["b"]},
+                {"id":"e","cmd":"echo E; sleep 20","timeout_ms":600},
+            ]}}),
+            serde_json::json!({"name":"run_batch","arguments":{"cwd":cwd,"max_concurrency":1,
+                "cmds":["echo DONE_1", "sleep 20", "echo ran > queued.txt"]}}),
+            serde_json::json!({"name":"run_batch","arguments":{"cwd":cwd,"cmds":["echo FINE"]}}),
+        ];
+        let res = call_with_host_cutoff("cutoff_batch", "antigravity-client", 2_500, &calls).await;
+        let (failed, text, _) = &res[0];
+        assert!(*failed && text.starts_with(NOTICE), "{text}");
+        assert!(text.contains("DONE_A") && text.contains("EARLY"), "{text}");
+        assert!(
+            text.contains("still running: #2 as session s")
+                && text.contains("2 ended on their own, 2 not started (#3 #4)"),
+            "{text}"
+        );
+        let (failed, text, _) = &res[1];
+        assert!(*failed && text.contains("DONE_1"), "{text}");
+        assert!(
+            text.contains("still running: #2 as session s")
+                && text.contains("1 ended on their own, 1 not started (#3)"),
+            "{text}"
+        );
+        assert!(!res[2].0 && !res[2].1.contains(NOTICE), "{}", res[2].1);
+        for file in ["c.txt", "d.txt", "queued.txt"] {
+            assert!(
+                !dir.join(file).exists(),
+                "{file} was written after the cutoff"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_stop_notice_fits_the_response_budget() {
+        let notice = host_stop_notice(Duration::from_secs(175), "");
+        let render = |b: usize| output::FormattedOutput {
+            text: "x\"\\"
+                .repeat(9_000)
+                .chars()
+                .take(if b == 0 { 27_000 } else { b })
+                .collect(),
+            raw_bytes: 27_000,
+            sent_bytes: b,
+            spilled: false,
+        };
+        for cap in [600, 8_800, 16_384] {
+            let out = render_with_notice(cap, Some(&notice), render);
+            assert!(out.text.starts_with(&notice), "cap {cap}: {}", out.text);
+            assert!(out.text.len() <= cap && out.sent_bytes == out.text.len());
+        }
+        assert!(render_with_notice(0, Some(&notice), render).text.len() > 27_000);
+    }
+
+    #[test]
+    fn tool_schemas_use_only_what_strict_validators_accept() {
+        use serde_json::Value;
+        fn check(node: &Value, at: &str) {
+            let obj = node
+                .as_object()
+                .unwrap_or_else(|| panic!("{at}: not a schema object"));
+            for key in ["$schema", "$defs", "$ref", "anyOf", "oneOf", "allOf"] {
+                assert!(!obj.contains_key(key), "{at}: {key}");
+            }
+            assert_ne!(obj.get("minimum").and_then(Value::as_f64), Some(0.0), "{at}");
+            let ty = obj.get("type").and_then(Value::as_str);
+            let ty = ty.unwrap_or_else(|| panic!("{at}: needs one plain type: {node}"));
+            let format = obj.get("format").and_then(Value::as_str);
+            assert!(
+                format.is_none_or(|f| matches!(f, "int32" | "int64")),
+                "{at}: {format:?}"
+            );
+            assert_eq!(ty == "array", obj.contains_key("items"), "{at}");
+            if let Some(items) = obj.get("items") {
+                check(items, &format!("{at}[]"));
+            }
+            for (name, prop) in obj
+                .get("properties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+            {
+                check(prop, &format!("{at}.{name}"));
+            }
+        }
+        let tools = WyldshMcp::new(None).tool_router.list_all();
+        let mut names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["run", "run_batch", "session"]);
+        for tool in &tools {
+            check(&Value::Object((*tool.input_schema).clone()), &tool.name);
+        }
+        let batch = tools.iter().find(|t| t.name == "run_batch").unwrap();
+        let job = &batch.input_schema["properties"]["jobs"]["items"];
+        assert_eq!(job["required"], serde_json::json!(["cmd"]));
+        assert_eq!(job["properties"]["after"]["items"]["type"], "string");
+        let size = serde_json::to_string(&tools).unwrap().len();
+        assert!(size <= 4_500, "tools/list grew to {size} bytes");
+    }
+
+    #[test]
+    fn omitted_and_null_arguments_are_both_accepted() {
+        use serde_json::{json, Value};
+        let run = |v: Value| serde_json::from_value::<RunArgs>(v).unwrap();
+        for args in [
+            run(json!({"cmd":"x"})),
+            run(
+                json!({"cmd":"x","cwd":null,"timeout_ms":null,"compact":null,"max_output_bytes":null}),
+            ),
+        ] {
+            assert!(args.cwd.is_none() && args.timeout_ms.is_none() && args.compact.is_none());
+        }
+        let batch = json!({"cmds":null,"cwd":null,"fail_fast":null,
+            "jobs":[{"cmd":"x","id":null,"cwd":null,"timeout_ms":null,"after":null,"after_any":null,"reserve_output_bytes":null}]});
+        let batch = serde_json::from_value::<RunBatchArgs>(batch).unwrap();
+        assert!(batch.cmds.is_none() && batch.jobs.unwrap()[0].after.is_none());
+        let session = json!({"action":"list","id":null,"wait_ms":null,"wait_for":null,"timeout_ms":null,"peek":null,"tail_lines":null,"match":null,"exclude":null,"max_output_bytes":null});
+        assert!(serde_json::from_value::<SessionArgs>(session)
+            .unwrap()
+            .id
+            .is_none());
     }
 }
