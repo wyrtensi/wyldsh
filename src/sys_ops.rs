@@ -1232,7 +1232,11 @@ pub(crate) fn prepare_mem_redirects(cmd: &str) -> Result<Option<MemRedirectPlan>
                     }
                     let slot = validate_mem_slot_name(&cmd[name_start..name_end])?.to_string();
                     let seq = MEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                    let tmp = std::env::temp_dir()
+                    // Canonicalize temp_dir so 8.3 short paths (e.g. `RUNNER~1` on GitHub Actions)
+                    // match canonicalized `--root` allowlist checks in `fence.rs` / `plan.rs`.
+                    let temp_base = std::env::temp_dir();
+                    let tmp_dir = crate::shell::canonicalize_clean(&temp_base).unwrap_or(temp_base);
+                    let tmp = tmp_dir
                         .join(format!("wyldsh-mem-{}-{seq}.tmp", std::process::id()));
                     if is_read {
                         let data = mem_get(&slot)
@@ -1340,5 +1344,24 @@ mod tests {
         let _ = mem_rm(&in_slot);
         let _ = mem_rm(&out_slot);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_mem_redirects_canonicalizes_temp_staging_paths() {
+        let slot = format!("canon_slot_{}", std::process::id());
+        mem_set(&slot, b"ok".to_vec()).unwrap();
+        let plan = prepare_mem_redirects(&format!("cat < @mem:{slot} > @mem:{slot}"))
+            .unwrap()
+            .expect("mem redirect plan");
+        let canon_tmp = crate::shell::canonicalize_clean(&std::env::temp_dir()).unwrap();
+        for p in plan.staging_paths() {
+            assert_eq!(
+                p.parent().unwrap(),
+                canon_tmp.as_path(),
+                "staging path should use canonical temp dir, got: {}",
+                p.display()
+            );
+        }
+        let _ = mem_rm(&slot);
     }
 }

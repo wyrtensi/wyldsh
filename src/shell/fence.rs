@@ -91,11 +91,12 @@ impl ExecCtx {
                 Err(_) => {
                     if access == PathAccess::Read {
                         if let Ok(canon) = canonicalize_clean(&candidate) {
-                            if self
-                                .allowed_read_files
-                                .iter()
-                                .any(|allowed| paths_equal_ci(allowed, &canon))
-                                || crate::ledger::is_registered_spill_path(&canon)
+                            if self.allowed_read_files.iter().any(|allowed| {
+                                paths_equal_ci(allowed, &canon)
+                                    || canonicalize_clean(allowed)
+                                        .ok()
+                                        .is_some_and(|a| paths_equal_ci(&a, &canon))
+                            }) || crate::ledger::is_registered_spill_path(&canon)
                             {
                                 return Ok(canon);
                             }
@@ -999,5 +1000,36 @@ mod tests {
 
         let _ = std::fs::remove_file(&spill_file);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn allowed_read_files_matches_non_canonical_alias_under_root() {
+        let root = fence_dir("allowed_alias_root");
+        let outside_dir = fence_dir("allowed_alias_outside");
+        let sub = outside_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let target = outside_dir.join("staged.tmp");
+        std::fs::write(&target, b"hello").unwrap();
+
+        // Simulate an uncanonicalized path in `allowed_read_files` (like Windows 8.3 `RUNNER~1`
+        // short paths or dot-dot segments) while `resolve_path` canonicalizes the candidate.
+        let uncanonical_allowed = sub.join("..").join("staged.tmp");
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(root.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(vec![uncanonical_allowed]),
+        };
+
+        let resolved = ctx
+            .resolve_path(&root, target.to_str().unwrap(), PathAccess::Read)
+            .expect("canonicalized allowed_read_files entry should be admitted under --root");
+        assert_eq!(resolved, canonicalize_clean(&target).unwrap());
+        assert!(ctx
+            .resolve_path(&root, target.to_str().unwrap(), PathAccess::Write)
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&outside_dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
