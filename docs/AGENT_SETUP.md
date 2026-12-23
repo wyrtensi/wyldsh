@@ -13,10 +13,15 @@
 # Install to %LOCALAPPDATA%\wyldsh\wyldsh.exe, add Start Menu shortcut, patch MCP configs (.wyldsh.bak backups), and enable rules + hooks
 .\wyldsh-windows-x86_64.exe install --with-rules
 
-# Optional variants: rules without PreToolUse hooks, only specific agents, or built-ins fenced to one repo
+# Optional variants: rules without PreToolUse hooks, only specific agents, fenced to one repo, or skip MCP config edits
 .\wyldsh-windows-x86_64.exe install --with-rules --no-hooks
 .\wyldsh-windows-x86_64.exe install --only antigravity,claude-code --with-rules
 .\wyldsh-windows-x86_64.exe install --root C:\my\repo --with-rules
+.\wyldsh-windows-x86_64.exe install --no-mcp --with-rules
+
+# Print the MCP entries (and rules with --with-rules) to paste by hand without writing anything;
+# --only also accepts agents not yet installed on this PC
+.\wyldsh-windows-x86_64.exe install --print-config --only codex --with-rules
 ```
 
 Restart your client (or reload MCP servers), then run `wyldsh doctor`.
@@ -39,12 +44,12 @@ Paste into rules/instructions for Antigravity, Cursor, Windsurf, Codex CLI, Clau
 # Prefer `wyldsh` MCP for Local Commands, Parallel Batches & Web Docs
 
 - Default to `wyldsh` MCP (`run`, `run_batch`, `session`) over raw terminal spawns for searches, file counts, log/JSON inspection, multi-step checks, warm PowerShell cmdlets, and web docs.
-- Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"], reserve_output_bytes: 1200}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
-- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-M`, `--type-add`, `-x`, `-N -I`), `grep` (`-x`, `--include`/`--exclude`/`--exclude-dir`), `fd -H --no-ignore -t f --changed-within`, `find -size -newermt`, `sort -V`, `outline` (incl. Ruby), `slice a:1-5,20-40 b:20-90`, `awk` (`getline`/`close`/`print >`/`>>`), `jq` (`--jsonc`, `--schema`, `--arg`, `--argjson`, `del`, `@tsv`, `map_values`, `"\(...)"`, `tojson`, `fromjson`, `ltrimstr`, `rtrimstr`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`, heredocs (`<<`/`<<-`), and herestrings (`<<<`).
-- PowerShell cmdlets (`Get-*`, `Invoke-*`, `$env:`, or explicit `ps:`) run through the warm PowerShell 5.1 worker pool (~20-30 ms warm).
+- Write normal POSIX/Bash scripts, multi-line if needed (`for`/`if`/`while`/`until`/`case`, functions, `[[ ]]`, heredocs `<<`/`<<'`/`<<-`, herestrings `<<<`, arrays, `diff <(...)`, `set -o pipefail`). PowerShell cmdlets (`Get-*`, `Invoke-*`, `$env:`, or explicit `ps:`) run through the warm PowerShell 5.1 worker pool (~20-30 ms warm). Built-in `ls` omits `total` header lines.
+- Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"], reserve_output_bytes: 1200}]` via `$OUT_prev` / `$FILE_prev`).
+- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-M`, `--type-add`, `-x`, `-N -I`; prints plain lines when piped/redirected — add `-n` to keep numbers), `grep` (`-x`, `--include`/`--exclude`/`--exclude-dir`), `fd -H --no-ignore -t f --changed-within`, `find -size -newermt`, `sort -V`, `outline` (incl. Ruby), `slice a:1-5,20-40 b:20-90` or `slice file#symbol`, `awk` (`getline`/`close`/`print >`/`>>`), `printf`, `mktemp`, `ps`, `jq` (`--jsonc`, `--schema`, `--arg`, `--argjson`, `del`, `@tsv`, `map_values`, `"\(...)"`, `tojson`, `fromjson`, `ltrimstr`, `rtrimstr`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`, and `@1`..`@64` read-only spill handles.
 - Read web pages in 2 steps: `fetch <url>` (returns full body when it fits; otherwise `L...` map with 1-hour cache), then `--query`, `--section` (incl. `text/plain` READMEs), `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")` (multiline `wait_for` regexes must start within the last 16 KiB before new output), then `read` (`peek`, `tail_lines`, `max_output_bytes`, `match`, `exclude`), `write` (overlapped non-blocking stdin write with stall timeout; FIFO consumer queue; `write(wait_for)` excludes complete pre-write markers), `restart`, `list`, `kill`. Long `run`/`run_batch` calls emit `notifications/progress` every 15 s when a `progressToken` is supplied.
-- Subset POSIX parser (no `if`/`for`/`while`/`case` loops or shell functions; built-in `ls` omits `total` header lines): use `run_batch` (`cmds`) instead of loops. Use POSIX single quotes (`'...'`) for raw literal arguments (`'C:\dir path\'`, `'func\('`) and native `Start-Process` for persistent desktop GUI apps. If `wyldsh` returns `shell parse error`, `unsupported flag`, or `jq: unsupported in built-in jq:`, fall back to the native shell or bypass a specific built-in with `WYLDSH_NO_BUILTIN=<tool>` (ignored under `--root`).
+- Run servers, watchers, and jobs that may pass 2 minutes via `session(action="start", cmd="...", wait_for="READY"|"port:3000")` (multiline `wait_for` regexes must start within the last 16 KiB before new output), then `read` (`wait_for="@exit"` with `timeout_ms` up to `170000` for finished jobs, `peek`, `tail_lines`, `max_output_bytes`, `match`, `exclude`), `write`, `restart`, `list`, `kill`. If a `run`/`run_batch` call replies with `NOT FINISHED` and a session ID, read that session instead of rerunning.
+- Use POSIX single quotes (`'...'`) for raw literal arguments (`'C:\dir path\'`, `'func\('`) and native `Start-Process` for persistent desktop GUI apps. If `wyldsh` returns `shell parse error` or `unsupported flag`, fall back to the native shell or bypass a specific built-in with `WYLDSH_NO_BUILTIN=<tool>` (ignored under `--root`).
 ```
 
 ---
@@ -88,7 +93,15 @@ Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`,
 }
 ```
 
-> **Antigravity focus & pairing with `agy-fast`:** `wyldsh` currently focuses on **Google Antigravity** (App, `agy` CLI, and IDE) and pairs cleanly with **`agy-fast`** (`wyldsh` handles shell execution, warm PowerShell 5.1 pool, builds/tests/checks, sessions, and web fetch/distillation; `agy-fast` handles batched codebase search and multi-file outlines/skeletons; native `read_file`/`edit_file` handle reads and edits). Keep `wyldsh` in default lazy mode (no `"tools": { "...": { "eager": true } }` block). On Antigravity Desktop `v2.40+`, marking tools `"eager": true` (upstream `fastsh` `#130`) suppresses `call_mcp_tool` lazy registration without exposing native `mcp_wyldsh_*` declarations, leaving all tools unreachable. Re-running `wyldsh install` automatically heals legacy v1.1.0 `"eager": true` entries. Package-manager install flags (`--no-copy` / `--binary`), T3 Code (`#156`), AtomCode, and default-on `#180` aggressive compaction/`dedup.rs` are also intentionally excluded; see [`README.md`](../README.md#differences-from-upstream-fastsh--deliberately-excluded-features).
+> **Antigravity focus & pairing with `agy-fast`:** `wyldsh` currently focuses on **Google Antigravity** (App, `agy` CLI, and IDE) and pairs cleanly with **`agy-fast`** (`wyldsh` handles shell execution, warm PowerShell 5.1 pool, builds/tests/checks, sessions, and web fetch/distillation; `agy-fast` handles batched codebase search and multi-file outlines/skeletons; native `read_file`/`edit_file` handle reads and edits). Keep `wyldsh` in default lazy mode (no `"tools": { "...": { "eager": true } }` block). On Antigravity Desktop `v2.40+`, marking tools `"eager": true` hides tools from the client; re-running `wyldsh install` automatically heals legacy v1.1.0 `"eager": true` entries while keeping any other settings in `tools`. Package-manager install flags (`--no-copy` / `--binary`), Crush (`#255`), OpenCode hook plugin (`#243`), Trae (`#266`), Codewhale (`#183`), standalone WorkBuddy (`#113`), T3 Code (`#156`), AtomCode (`#101`), `rm --recycle` (`#260`), and default-on `#180` aggressive compaction/`dedup.rs` are intentionally excluded; see [`README.md`](../README.md#differences-from-upstream-fastsh--deliberately-excluded-features).
+
+**When the hook blocks a shell command** (Antigravity, Claude Code, ZCode with `--with-rules`):
+
+- The message suggests the equivalent `wyldsh` call, including the working directory.
+- Adding `# allow-shell` to a command always lets it through.
+- The hook blocks nothing while `wyldsh` is out of reach: missing, disabled, its program deleted, the config unreadable, `run` turned off by `disabledTools` / `enabledTools`, any `tools` block in the Antigravity entry, or `wyldsh` switched off or denied in Claude Code settings.
+
+**Config safety & live upgrades:** Order, comments, and formatting outside `wyldsh`'s own entry are preserved, and the first change saves `<file>.wyldsh.bak`. Reinstalls keep custom `wyldsh` arguments such as `--root`. Malformed JSON, or YAML/TOML entries using constructs `wyldsh` cannot parse completely, are left untouched and reported with the line to fix (`--dry-run` reports the same error). Upgrading while agents are running moves the old binary aside safely so open sessions keep running until reloaded.
 
 Oh-My-Pi (`%USERPROFILE%\.omp\agent\mcp.json`):
 
@@ -199,7 +212,8 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `WYLDSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; disables warm PowerShell; not an OS sandbox) | `C:\my\repo` |
 | `WYLDSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
 | `WYLDSH_MAX_OUTPUT_BYTES` | Override caps (`8800` Antigravity / `16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
-| `WYLDSH_DEFAULT_TIMEOUT_MS` | Default MCP timeout guard in ms when `timeout_ms` is omitted (`175000` on Antigravity to beat its 3m MCP deadline; `None` on other hosts; `0` disables) | `150000` |
+| `WYLDSH_ANTIGRAVITY_CALL_LIMIT_MS` | Antigravity host call limit in ms for graceful `run`/`run_batch` session handover (default `180000`, handing over 5 s early at `175 s`; `0` disables) | `180000` |
+| `WYLDSH_DEFAULT_TIMEOUT_MS` | Backward-compatible hard default MCP timeout guard in ms when `timeout_ms` is omitted (`0` also disables Antigravity default handover; explicit value overrides with a hard timeout) | `150000` |
 | `WYLDSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `WYLDSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |
 | `WYLDSH_QUIET` | Suppress interactive CLI `wyldsh run` timing footnote on stderr (`1`/`true`/`yes`; pipes/redirects are always clean) | `1` |
@@ -216,3 +230,15 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `OPENCLAW_*`, `MINIMAX_*`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `CODEBUDDY_CONFIG_DIR`, `QODER_CONFIG_DIR`, `STRATA_HOME` | Override per-client config directories (supports `~`) | `~/.codex` |
 | `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` / `KEENABLE_API_KEY` | Enable `websearch` (first configured wins, in that order; Keenable is last) | `your-api-key` |
 | `KEENABLE_KEYLESS` | Explicit opt-in (`1`/`true`) for Keenable's keyless `/v1/search/public` when no key above is set | `1` |
+
+---
+
+## 5. Known Differences from Git Bash
+
+- `du` sums file content lengths rather than allocated disk blocks.
+- `rg` replaces invalid UTF-8 bytes with `U+FFFD`, and `$` matches before `\r\n`.
+- `sed -i` preserves a file's `\r\n` line endings.
+- `grep -m N -A M` prints `M` trailing context lines after the last match even if they match too (matching GNU grep 3.5+).
+- Shell variables hold UTF-8 text: non-UTF-8 bytes are replaced with a warning.
+- `printf` accepts leading text like `---` without requiring `--` first (`%a`, `%n`, and `%(...)T` fall back to external Bash).
+- A file rewritten in place at the exact same size while still open in another process may read from cache until flushed/closed; appended logs are always read fresh.

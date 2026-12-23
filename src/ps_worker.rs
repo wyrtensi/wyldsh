@@ -296,6 +296,8 @@ fn has_powershell_markers(s: &str) -> bool {
     let mut ps_escaped_dq_open = false;
     let mut at_cmd_pos = true;
     let mut prev_ps_operand = false;
+    let mut prev_was_for = false;
+    let mut bash_vars: Vec<&str> = Vec::new();
 
     while i < len {
         let b = bytes[i];
@@ -458,22 +460,32 @@ fn has_powershell_markers(s: &str) -> bool {
                         return true;
                     }
                 }
-                // PowerShell variable assignment: `$foo = ...` ONLY at command position
-                // (never inside POSIX `[ $x = foo ]` or `test $a = $b`).
+                // PowerShell variable assignment: `$foo = ...` (or `+=`, `-=`, etc.) ONLY at
+                // command position (never inside POSIX `[ $x = foo ]` or `test $a = $b`), never
+                // for Bash positional parameters (`$1 = 5`), and never for variables already bound
+                // by Bash (`x=echo; $x = 5`, `for c in echo; do $c = 5; done`).
                 let mut k = end;
                 while k < len && (bytes[k] == b' ' || bytes[k] == b'\t') {
                     k += 1;
                 }
-                if at_cmd_pos
-                    && end > i + 1
-                    && k < len
-                    && bytes[k] == b'='
-                    && (k + 1 >= len || bytes[k + 1] != b'=')
+                let raw_name = &s[i + 1..end];
+                let starts_with_digit = raw_name
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_digit);
+                let is_bash_bound = bash_vars.iter().any(|v| *v == raw_name);
+                let is_ps_assign = k < len
+                    && ((bytes[k] == b'=' && (k + 1 >= len || bytes[k + 1] != b'='))
+                        || (k + 1 < len
+                            && matches!(bytes[k], b'+' | b'-' | b'*' | b'/' | b'%')
+                            && bytes[k + 1] == b'='));
+                if at_cmd_pos && end > i + 1 && !starts_with_digit && !is_bash_bound && is_ps_assign
                 {
                     return true;
                 }
                 at_cmd_pos = false;
                 prev_ps_operand = true;
+                prev_was_for = false;
                 i = end.max(i + 1);
                 continue;
             }
@@ -501,6 +513,32 @@ fn has_powershell_markers(s: &str) -> bool {
                 return true;
             }
             let low = tok.to_ascii_lowercase();
+            // Track POSIX `name=value` assignments at command position so a subsequent
+            // `$name = ...` invocation is recognized as Bash, not PowerShell.
+            if let Some((lhs, _)) = tok.split_once('=') {
+                if !lhs.is_empty()
+                    && (lhs.as_bytes()[0].is_ascii_alphabetic() || lhs.as_bytes()[0] == b'_')
+                    && lhs
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
+                    bash_vars.push(lhs);
+                    prev_was_for = false;
+                    // Command position stays true after a prefix assignment (`A=1 cmd`).
+                    continue;
+                }
+            }
+            // POSIX shell keywords that introduce another command in command position.
+            if matches!(low.as_str(), "do" | "then" | "else" | "elif") {
+                prev_was_for = false;
+                continue;
+            }
+            if low == "for" {
+                prev_was_for = true;
+                at_cmd_pos = false;
+                prev_ps_operand = false;
+                continue;
+            }
             // `foreach { ... }` / `where { ... }`
             if matches!(low.as_str(), "foreach" | "where") {
                 let mut k = i;
@@ -511,7 +549,19 @@ fn has_powershell_markers(s: &str) -> bool {
                     return true;
                 }
             }
+            prev_was_for = false;
             at_cmd_pos = false;
+            prev_ps_operand = false;
+        } else if prev_was_for {
+            if !tok.is_empty()
+                && (tok.as_bytes()[0].is_ascii_alphabetic() || tok.as_bytes()[0] == b'_')
+                && tok
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            {
+                bash_vars.push(tok);
+            }
+            prev_was_for = false;
             prev_ps_operand = false;
         } else if prev_ps_operand && tok.starts_with('-') {
             let low = tok.to_ascii_lowercase();
@@ -615,41 +665,45 @@ while ($true) {
         $__sb = [scriptblock]::Create($__script)
         $__objBuf = New-Object System.Collections.Generic.List[object]
 
-        & $__sb 2>&1 6>&1 | ForEach-Object {
-            if ($_ -is [System.Management.Automation.ErrorRecord]) {
-                [Console]::Error.WriteLine($_.ToString())
-                $__fqid = [string]$_.FullyQualifiedErrorId
-                if ($__fqid -ne 'NativeCommandError' -and $__fqid -ne 'NativeCommandErrorMessage') {
-                    $__psErr = $true
-                }
-            } elseif ($_ -is [System.Management.Automation.InformationRecord]) {
-                if ($__objBuf.Count -gt 0) {
-                    $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
-                        [Console]::Out.WriteLine($_.TrimEnd())
+        try {
+            & $__sb 2>&1 6>&1 | ForEach-Object {
+                if ($_ -is [System.Management.Automation.ErrorRecord]) {
+                    [Console]::Error.WriteLine($_.ToString())
+                    $__fqid = [string]$_.FullyQualifiedErrorId
+                    if ($__fqid -ne 'NativeCommandError' -and $__fqid -ne 'NativeCommandErrorMessage') {
+                        $__psErr = $true
                     }
-                    $__objBuf.Clear()
-                }
-                [Console]::Out.WriteLine($_.ToString())
-                [Console]::Out.Flush()
-            } elseif ($_ -is [string]) {
-                if ($__objBuf.Count -gt 0) {
-                    $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
-                        [Console]::Out.WriteLine($_.TrimEnd())
+                } elseif ($_ -is [System.Management.Automation.InformationRecord]) {
+                    if ($__objBuf.Count -gt 0) {
+                        $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
+                            [Console]::Out.WriteLine($_.TrimEnd())
+                        }
+                        $__objBuf.Clear()
                     }
-                    $__objBuf.Clear()
+                    [Console]::Out.WriteLine($_.ToString())
+                    [Console]::Out.Flush()
+                } elseif ($_ -is [string]) {
+                    if ($__objBuf.Count -gt 0) {
+                        $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
+                            [Console]::Out.WriteLine($_.TrimEnd())
+                        }
+                        $__objBuf.Clear()
+                    }
+                    [Console]::Out.WriteLine($_)
+                    [Console]::Out.Flush()
+                } else {
+                    $__objBuf.Add($_)
                 }
-                [Console]::Out.WriteLine($_)
-                [Console]::Out.Flush()
-            } else {
-                $__objBuf.Add($_)
             }
-        }
-
-        if ($__objBuf.Count -gt 0) {
-            $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
-                [Console]::Out.WriteLine($_.TrimEnd())
+        } finally {
+            # Flush any buffered formatting/table objects (e.g. Format-Table / Select-Object)
+            # even if the script terminated early via `exit` or a terminating error.
+            if ($__objBuf.Count -gt 0) {
+                $__objBuf | Out-String -Width 4096 -Stream | ForEach-Object {
+                    [Console]::Out.WriteLine($_.TrimEnd())
+                }
+                $__objBuf.Clear()
             }
-            $__objBuf.Clear()
         }
 
         if ($null -ne $global:LASTEXITCODE -and [int]$global:LASTEXITCODE -ne 0) {
@@ -890,6 +944,7 @@ impl PsWorker {
         let out_marker = format!("{SENTINEL_PREFIX}{nonce}:");
         let err_marker = format!("{SENTINEL_PREFIX}{nonce}");
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let tap = crate::shell::ExecStats::for_request(cancel).tap;
 
         let mut stdout_buf = String::new();
         let mut stderr_buf = String::new();
@@ -960,6 +1015,9 @@ impl PsWorker {
                     if let Some(pos) = line.find(&out_marker) {
                         let before = &line[..pos];
                         if !before.is_empty() {
+                            if let Some(ref t) = tap {
+                                t.send(crate::session::Stream::Stdout, before.as_bytes());
+                            }
                             push_capped_ps_chunk(
                                 &mut stdout_buf,
                                 before,
@@ -971,6 +1029,10 @@ impl PsWorker {
                         exit_code = after.parse::<i32>().unwrap_or(1);
                         stdout_done = true;
                     } else {
+                        if let Some(ref t) = tap {
+                            t.send(crate::session::Stream::Stdout, line.as_bytes());
+                            t.send(crate::session::Stream::Stdout, b"\n");
+                        }
                         push_capped_ps_chunk(
                             &mut stdout_buf,
                             &line,
@@ -983,6 +1045,9 @@ impl PsWorker {
                     if let Some(pos) = line.find(&err_marker) {
                         let before = &line[..pos];
                         if !before.is_empty() {
+                            if let Some(ref t) = tap {
+                                t.send(crate::session::Stream::Stderr, before.as_bytes());
+                            }
                             push_capped_ps_chunk(
                                 &mut stderr_buf,
                                 before,
@@ -992,6 +1057,10 @@ impl PsWorker {
                         }
                         stderr_done = true;
                     } else {
+                        if let Some(ref t) = tap {
+                            t.send(crate::session::Stream::Stderr, line.as_bytes());
+                            t.send(crate::session::Stream::Stderr, b"\n");
+                        }
                         push_capped_ps_chunk(
                             &mut stderr_buf,
                             &line,
@@ -1285,6 +1354,22 @@ mod tests {
         );
         assert_eq!(detect_powershell("ps: 1 + 2"), Some("1 + 2"));
         assert_eq!(detect_powershell("pwsh: Write-Output hi"), Some("Write-Output hi"));
+        assert_eq!(
+            detect_powershell("$x = 'a,b'; $x.Split(',')[1]"),
+            Some("$x = 'a,b'; $x.Split(',')[1]")
+        );
+        assert_eq!(
+            detect_powershell("echo hi; $n=1; $n += 4; $n"),
+            Some("echo hi; $n=1; $n += 4; $n")
+        );
+        assert_eq!(
+            detect_powershell("[math]::Max(3, 7)"),
+            Some("[math]::Max(3, 7)")
+        );
+        assert_eq!(
+            detect_powershell("[Environment]::NewLine.Length"),
+            Some("[Environment]::NewLine.Length")
+        );
     }
 
     #[test]
@@ -1307,6 +1392,13 @@ mod tests {
             detect_powershell("powershell -NoProfile -NonInteractive -Command exit 0"),
             None
         );
+        // PR #265 Bash-vs-PowerShell boundaries: positional `$1 = 5`, Bash-bound vars, globs.
+        assert_eq!(detect_powershell("$1 = 5"), None);
+        assert_eq!(detect_powershell("set -- echo; $1 = 5"), None);
+        assert_eq!(detect_powershell("x=echo; $x = 5"), None);
+        assert_eq!(detect_powershell("for c in echo; do $c = 5; done"), None);
+        assert_eq!(detect_powershell("$CMD --opt=1"), None);
+        assert_eq!(detect_powershell("[abc]*"), None);
     }
 
     static PS_TEST_LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
@@ -1672,5 +1764,27 @@ mod tests {
             .expect("follow-up ps run");
         assert_eq!(code2, 0, "follow-up failed: {stderr2}");
         assert_eq!(stdout2.trim(), "still_alive");
+    }
+
+    #[tokio::test]
+    async fn warm_powershell_preserves_format_table_and_object_output() {
+        let _guard = lock_ps_tests().await;
+        let cwd = std::env::current_dir().unwrap();
+        for (script, expected_code, must_contain) in [
+            ("Get-Item Cargo.toml | Select-Object Name, Length", 0, "Cargo.toml"),
+            ("Get-Item Cargo.toml | Format-Table -AutoSize", 0, "Cargo.toml"),
+            ("[pscustomobject]@{a=1}; echo end", 0, "end"),
+            ("Get-Item Cargo.toml | Select-Object Name; cmd.exe /c exit 7", 7, "Cargo.toml"),
+        ] {
+            let out = run_powershell(script, &cwd, None, Some(30_000), Instant::now())
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, expected_code, "{script}: stderr={}", out.stderr);
+            assert!(
+                out.stdout.contains(must_contain),
+                "{script}: expected {must_contain:?} in {:?}",
+                out.stdout
+            );
+        }
     }
 }

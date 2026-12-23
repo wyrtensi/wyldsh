@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::handover::{self, HostDeadline};
 use crate::output;
 
-use super::exec::{run_command_with_root_cancel, run_command_with_root_env_and_files_cancel};
+use super::exec::run_command_with_root_env_and_files_cancel;
 use super::fence::canonicalize_clean;
 use super::{BatchJob, BatchOutput, CancelHandle, RunOutput};
 
@@ -86,6 +87,8 @@ struct JobDone {
     ok: bool,
     out: OutEnvValue,
     file_val: Option<PathBuf>,
+    /// The job is still running as a session, so there is no result to build on.
+    handed_over: bool,
 }
 
 enum DepResolution {
@@ -108,6 +111,9 @@ fn resolve_ready_deps(
         let d_idx = id_map[dep_id];
         match &done_states[d_idx] {
             None => all_ready = false,
+            Some(st) if st.handed_over => {
+                return DepResolution::Skip(crate::HOST_NOT_STARTED.to_string());
+            }
             Some(st) if !st.ok => {
                 return DepResolution::Skip(format!("skipped: dependency '{dep_id}' failed"));
             }
@@ -244,77 +250,64 @@ pub async fn run_batch_with_opts(
     root: Option<&Path>,
     fail_fast: bool,
 ) -> BatchOutput {
-    run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None).await
+    run_batch_with_opts_cancel(jobs, max_concurrency, root, fail_fast, None, None).await
 }
 
-fn timed_out_batch_job_output() -> RunOutput {
-    RunOutput {
-        stdout: String::new(),
-        raw_stdout_bytes: None,
-        stderr: String::new(),
-        exit_code: 124,
-        elapsed_ms: 0,
-        elapsed_us: 0,
-        used_builtin: true,
-        used_external: false,
-        reaped_helpers: 0,
-        timed_out: true,
-        web_tag: None,
-        hint: None,
-        source_ref: None,
-        web_raw_bytes: 0,
-        web_hits: 0,
-        web_cached_hits: 0,
-    }
+/// The result of a job whose turn came after `cutoff`: it is not started.
+fn refuse_after(cutoff: Option<Instant>, requested_ms: Option<u64>) -> Option<String> {
+    // A requested timeout of 0 already means "do not launch" and keeps its own result.
+    let past = cutoff.is_some_and(|at| Instant::now() >= at) && requested_ms != Some(0);
+    past.then(|| crate::HOST_NOT_STARTED.to_string())
 }
 
-enum BatchJobTimeout {
-    Ready(Option<u64>),
-    Expired,
-}
-
-/// Resolves a batch job's timeout against an optional shared default batch deadline.
-/// Returns `BatchJobTimeout::Expired` if the shared deadline has already elapsed for a job
-/// with `job_timeout == None`.
-fn resolve_batch_job_timeout(
-    job_timeout: Option<u64>,
-    default_deadline: Option<Instant>,
-) -> BatchJobTimeout {
-    if job_timeout.is_some() {
-        return BatchJobTimeout::Ready(job_timeout);
-    }
-    let Some(dl) = default_deadline else {
-        return BatchJobTimeout::Ready(None);
+/// Runs one job, which outlives the batch when the host's deadline comes first.
+async fn run_one(
+    job: BatchJob,
+    root: Option<&Path>,
+    env: HashMap<OsString, OsString>,
+    allowed_read_files: Vec<PathBuf>,
+    keep: Option<Arc<BatchTempCleaner>>,
+    cancel: Option<CancelHandle>,
+    host: Option<&HostDeadline>,
+) -> anyhow::Result<RunOutput> {
+    let Some(host) = host else {
+        return run_command_with_root_env_and_files_cancel(
+            &job.cmd,
+            job.cwd.as_deref(),
+            job.timeout_ms,
+            root,
+            Some(&env).filter(|env| !env.is_empty()),
+            allowed_read_files,
+            cancel,
+        )
+        .await;
     };
-    match dl.checked_duration_since(Instant::now()) {
-        Some(rem) if !rem.is_zero() => BatchJobTimeout::Ready(Some((rem.as_millis() as u64).max(1))),
-        _ => BatchJobTimeout::Expired,
-    }
+    let job = handover::Job {
+        cmd: job.cmd,
+        cwd: job.cwd,
+        timeout_ms: job.timeout_ms,
+        root: root.map(Path::to_path_buf),
+        env,
+        allowed_read_files,
+        keep: keep.map(|k| k as _),
+    };
+    handover::run(job, cancel.as_ref(), host).await
 }
 
 /// Runs N commands in parallel or topological DAG order with cooperative cancellation.
+/// At the host's deadline running jobs go on as sessions, no further job starts, and all results
+/// so far are kept.
 pub async fn run_batch_with_opts_cancel(
     jobs: Vec<BatchJob>,
     max_concurrency: Option<usize>,
     root: Option<&Path>,
     fail_fast: bool,
     cancel: Option<CancelHandle>,
-) -> BatchOutput {
-    run_batch_with_opts_cancel_and_deadline(jobs, max_concurrency, root, fail_fast, cancel, None)
-        .await
-}
-
-/// Runs N commands in parallel or topological DAG order with cooperative cancellation and an
-/// optional shared default deadline applied to jobs whose `timeout_ms` is `None`.
-pub async fn run_batch_with_opts_cancel_and_deadline(
-    jobs: Vec<BatchJob>,
-    max_concurrency: Option<usize>,
-    root: Option<&Path>,
-    fail_fast: bool,
-    cancel: Option<CancelHandle>,
-    default_deadline: Option<Instant>,
+    host: Option<HostDeadline>,
 ) -> BatchOutput {
     let start = Instant::now();
+    let cutoff = host.as_ref().map(|h| h.at);
+    let host = host.as_ref();
     let default_conc = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(8)
@@ -341,20 +334,12 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
-                let job_timeout = match resolve_batch_job_timeout(job.timeout_ms, default_deadline)
-                {
-                    BatchJobTimeout::Ready(t) => t,
-                    BatchJobTimeout::Expired => return Ok(timed_out_batch_job_output()),
-                };
-                run_command_with_root_cancel(
-                    &job.cmd,
-                    job.cwd.as_deref(),
-                    job_timeout,
-                    root,
-                    cancel,
-                )
-                .await
-                .map_err(|e| e.to_string())
+                if let Some(reason) = refuse_after(cutoff, job.timeout_ms) {
+                    return Err(reason);
+                }
+                run_one(job, root, HashMap::new(), Vec::new(), None, cancel, host)
+                    .await
+                    .map_err(|e| e.to_string())
             }
         });
         let results = futures::future::join_all(futs).await;
@@ -406,7 +391,8 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
             .collect(),
     );
     let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
-    let _temp_cleaner = BatchTempCleaner(temp_files.clone());
+    // A job that goes on as a session keeps the files it reads until it ends.
+    let temp_cleaner = Arc::new(BatchTempCleaner(temp_files.clone()));
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
         Arc::new(parking_lot::Mutex::new(vec![None; n]));
 
@@ -418,6 +404,7 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
         let id_map = id_map.clone();
         let file_referenced_ids = file_referenced_ids.clone();
         let temp_files = temp_files.clone();
+        let temp_cleaner = temp_cleaner.clone();
         let done_states = done_states.clone();
         let my_idx = job.id.as_ref().and_then(|id| id_map.get(id).copied());
 
@@ -501,27 +488,20 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
                             Err("cancelled".to_string())
                         } else if ff_tripped() {
                             Err(FAIL_FAST_SKIP.to_string())
+                        } else if let Some(reason) = refuse_after(cutoff, job.timeout_ms) {
+                            Err(reason)
                         } else {
-                            match resolve_batch_job_timeout(job.timeout_ms, default_deadline) {
-                                BatchJobTimeout::Expired => Ok(timed_out_batch_job_output()),
-                                BatchJobTimeout::Ready(job_timeout) => {
-                                    run_command_with_root_env_and_files_cancel(
-                                        &job.cmd,
-                                        job.cwd.as_deref(),
-                                        job_timeout,
-                                        root,
-                                        if dep_env.is_empty() {
-                                            None
-                                        } else {
-                                            Some(&dep_env)
-                                        },
-                                        dep_allowed_files,
-                                        cancel.clone(),
-                                    )
-                                    .await
-                                    .map_err(|e| e.to_string())
-                                }
-                            }
+                            run_one(
+                                job,
+                                root,
+                                dep_env,
+                                dep_allowed_files,
+                                Some(temp_cleaner),
+                                cancel.clone(),
+                                host,
+                            )
+                            .await
+                            .map_err(|e| e.to_string())
                         }
                     }
                 }
@@ -531,6 +511,7 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
                 .as_ref()
                 .map(|r| r.exit_code == 0 && !r.timed_out)
                 .unwrap_or(false);
+            let handed_over = res.as_ref().is_ok_and(|r| handover::session_of(r).is_some());
             if fail_fast && !ok {
                 fail_fast_tripped.store(true, Ordering::Release);
             }
@@ -569,7 +550,12 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
                     }
                     Err(_) => (out_env_value(""), None),
                 };
-                done_states.lock()[idx] = Some(JobDone { ok, out, file_val });
+                done_states.lock()[idx] = Some(JobDone {
+                    ok,
+                    out,
+                    file_val,
+                    handed_over,
+                });
                 notify.notify_waiters();
             } else if fail_fast && !ok {
                 notify.notify_waiters();
@@ -783,69 +769,5 @@ mod tests {
             "after edge ignored: {needs_bad}"
         );
         assert!(out.results[4].is_err(), "{:?}", out.results[4]);
-    }
-
-    #[tokio::test]
-    async fn expired_default_deadline_short_circuits_compound_after_any_and_ps_jobs_without_side_effects() {
-        let dir = std::env::temp_dir().join(format!(
-            "wyldsh-expired-deadline-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cwd = dir.to_string_lossy().to_string();
-        let m_compound = dir.join("compound.marker");
-        let m_dag = dir.join("dag.marker");
-        let m_ps = dir.join("ps.marker");
-
-        let expired = Some(Instant::now() - std::time::Duration::from_millis(10));
-        let jobs = vec![
-            BatchJob {
-                id: Some("a".into()),
-                cmd: format!("echo LEAK > \"{}\" && echo ok", m_compound.display()),
-                cwd: Some(cwd.clone()),
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
-                reserve_output_bytes: None,
-            },
-            BatchJob {
-                id: Some("b".into()),
-                cmd: format!("echo \"$OUT_a\" > \"{}\"", m_dag.display()),
-                cwd: Some(cwd.clone()),
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec!["a".into()],
-                reserve_output_bytes: None,
-            },
-            BatchJob {
-                id: Some("c".into()),
-                cmd: format!("ps: Set-Content -Path '{}' -Value 'LEAK'", m_ps.display()),
-                cwd: Some(cwd),
-                timeout_ms: None,
-                after: vec![],
-                after_any: vec![],
-                reserve_output_bytes: None,
-            },
-        ];
-
-        let t0 = Instant::now();
-        let out = run_batch_with_opts_cancel_and_deadline(jobs, Some(2), None, false, None, expired)
-            .await;
-        assert!(
-            t0.elapsed() < std::time::Duration::from_millis(500),
-            "expired deadline must short-circuit without spawning PowerShell or deno_task_shell: {:?}",
-            t0.elapsed()
-        );
-        for idx in 0..3 {
-            let r = ok_stdout(&out, idx);
-            assert_eq!(r.exit_code, 124, "job {idx} should time out: {r:?}");
-            assert!(r.timed_out, "job {idx} must set timed_out: {r:?}");
-        }
-        assert!(!m_compound.exists(), "compound job must not execute post-deadline");
-        assert!(!m_dag.exists(), "after_any DAG job must not execute post-deadline");
-        assert!(!m_ps.exists(), "PowerShell job must not execute post-deadline");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
