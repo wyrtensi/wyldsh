@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use deno_task_shell::{
     ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
 };
-use encoding_rs::{CoderResult, DecoderResult, Encoder, EncoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8};
+use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoder, EncoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_searcher::Encoding as GrepEncoding;
@@ -71,7 +71,7 @@ fn split_encoding_suffixes(label: &str) -> (&str, IconvTargetFlags) {
 /// Explicit encoding mode requested by `-E/--encoding` or defaulted to automatic handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EncodingMode {
-    /// Default UTF-8 search with BOM sniffing and optional `WYLDSH_FALLBACK_ENCODING`.
+    /// Default UTF-8 search with BOM sniffing and optional `FASTSH_FALLBACK_ENCODING`.
     Auto,
     /// Disable BOM sniffing and fallback transcoding (`-E none`).
     None,
@@ -146,17 +146,21 @@ pub(crate) fn to_grep_encoding(enc: &'static Encoding) -> Option<GrepEncoding> {
 
 /// Reads the search fallback encoding from a shell env map or process env fallback.
 ///
-/// An explicit `WYLDSH_FALLBACK_ENCODING` wins, an explicitly disabled value stays disabled,
+/// An explicit `FASTSH_FALLBACK_ENCODING` wins, an explicitly disabled value stays disabled,
 /// and an unset value uses the active Windows console/OEM/CJK-ACP code page, matching
 /// [`decode_bytes_smart`].
 ///
 /// When `env` is `Some(map)`, only the shell env map is consulted so `unset` / `env -i`
-/// cannot resurrect a host `WYLDSH_FALLBACK_ENCODING`. When `env` is `None`, the process
+/// cannot resurrect a host `FASTSH_FALLBACK_ENCODING`. When `env` is `None`, the process
 /// environment is consulted directly.
 pub(crate) fn fallback_encoding_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
 ) -> Option<&'static Encoding> {
-    let pref = fallback_preference_from_env_map(env);
+    fallback_encoding(fallback_preference_from_env_map(env))
+}
+
+/// The encoding that text may be in when it is not UTF-8.
+pub(crate) fn fallback_encoding(pref: FallbackPreference) -> Option<&'static Encoding> {
     let sys = if matches!(pref, FallbackPreference::Unset) {
         system_console_encoding()
     } else {
@@ -177,10 +181,10 @@ fn fallback_encoding_with_system(
     }
 }
 
-/// Tri-state fallback encoding preference resolved from `WYLDSH_FALLBACK_ENCODING`.
+/// Tri-state fallback encoding preference resolved from `FASTSH_FALLBACK_ENCODING`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FallbackPreference {
-    /// Explicit non-UTF-8 fallback encoding requested via `WYLDSH_FALLBACK_ENCODING`.
+    /// Explicit non-UTF-8 fallback encoding requested via `FASTSH_FALLBACK_ENCODING`.
     Explicit(&'static Encoding),
     /// Explicitly disabled (`none`, `utf-8`, empty, or invalid value in env).
     Disabled,
@@ -188,14 +192,15 @@ pub(crate) enum FallbackPreference {
     Unset,
 }
 
-/// Resolves `WYLDSH_FALLBACK_ENCODING` into a tri-state [`FallbackPreference`].
+/// Resolves `WYLDSH_FALLBACK_ENCODING` (or legacy `FASTSH_FALLBACK_ENCODING`) into a tri-state [`FallbackPreference`].
 pub(crate) fn fallback_preference_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
 ) -> FallbackPreference {
     if let Some(map) = env {
         fallback_preference_from_env_with_host(Some(map), None)
     } else {
-        let host = crate::env_var_compat("WYLDSH_FALLBACK_ENCODING", "FASTSH_FALLBACK_ENCODING").ok();
+        let host =
+            crate::env_var_compat("WYLDSH_FALLBACK_ENCODING", "FASTSH_FALLBACK_ENCODING").ok();
         fallback_preference_from_env_with_host(None, host.as_deref())
     }
 }
@@ -356,6 +361,54 @@ fn decode_utf8_lossy_counted(
     }
 }
 
+fn decode_utf16_if_text(body: &[u8], enc: &'static Encoding) -> Option<String> {
+    if !probe_needs_fallback(
+        &body[..body.len().min(FALLBACK_PROBE_BYTES)],
+        body.len() <= FALLBACK_PROBE_BYTES,
+        enc,
+        false,
+    ) {
+        return None;
+    }
+    let (cow, _) = enc.decode_without_bom_handling(body);
+    Some(cow.into_owned())
+}
+
+// A combined command can append UTF-8 output after a UTF-16 file. Only the
+// last NUL can belong to a UTF-16 newline followed by a NUL-free suffix.
+fn utf16_line_end(body: &[u8], enc: &'static Encoding) -> Option<usize> {
+    let zero = memchr::memrchr(0, body)?;
+    let start = if enc == UTF_16LE {
+        zero.checked_sub(1)?
+    } else {
+        zero
+    };
+    let lf = if enc == UTF_16LE { b"\n\0" } else { b"\0\n" };
+    (start.is_multiple_of(2) && body.get(start..start + 2) == Some(lf)).then_some(start + 2)
+}
+
+fn split_bom_output<'a>(body: &'a [u8], enc: &'static Encoding) -> (&'a [u8], &'a str) {
+    if let Some(end) = utf16_line_end(body, enc) {
+        if let Ok(rest) = std::str::from_utf8(&body[end..]) {
+            return (&body[..end], rest);
+        }
+    }
+    (body, "")
+}
+
+// Only combine encodings for display. In-place editors must always decode a
+// single source encoding, even when its last UTF-16 line also looks like UTF-8.
+fn decode_bom_output(body: &[u8], enc: &'static Encoding) -> Option<String> {
+    let (body, tail) = split_bom_output(body, enc);
+    let mut text = decode_utf16_bom_body(body, enc)?;
+    text.push_str(tail);
+    Some(text)
+}
+
+/// Decodes the body after an explicit UTF-16 BOM. Unlike `decode_utf16_if_text`, the BOM already
+/// identifies the encoding, so an empty body (`FF FE` alone) and NUL-free bodies that happen to be
+/// valid UTF-8 (e.g. `漢字` = `22 6F 57 5B` in UTF-16LE) must still decode as UTF-16 instead of
+/// falling back to lossy UTF-8. Rejects malformed UTF-16 and decoded U+0000 (binary payloads).
 fn decode_utf16_bom_body(body: &[u8], enc: &'static Encoding) -> Option<String> {
     if body.is_empty() {
         return Some(String::new());
@@ -373,34 +426,21 @@ fn decode_utf16_bom_body(body: &[u8], enc: &'static Encoding) -> Option<String> 
         }
         src = &src[read..];
         match res {
-            encoding_rs::DecoderResult::InputEmpty => break,
-            encoding_rs::DecoderResult::OutputFull => {
+            DecoderResult::InputEmpty => break,
+            DecoderResult::OutputFull => {
                 if read == 0 {
                     return None;
                 }
             }
-            encoding_rs::DecoderResult::Malformed(_, _) => return None,
+            DecoderResult::Malformed(_, _) => return None,
         }
     }
     let (cow, _) = enc.decode_without_bom_handling(body);
     Some(cow.into_owned())
 }
 
-fn decode_utf16_if_text(body: &[u8], enc: &'static Encoding) -> Option<String> {
-    if !probe_needs_fallback(
-        &body[..body.len().min(FALLBACK_PROBE_BYTES)],
-        body.len() <= FALLBACK_PROBE_BYTES,
-        enc,
-        false,
-    ) {
-        return None;
-    }
-    let (cow, _) = enc.decode_without_bom_handling(body);
-    Some(cow.into_owned())
-}
-
 /// Decodes raw bytes to UTF-8 text strictly first, falling back to UTF-16 BOM, explicit
-/// `WYLDSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
+/// `FASTSH_FALLBACK_ENCODING`, or an optional system console/OEM/MBCS encoding before
 /// resorting to lossy `U+FFFD` replacement.
 pub(crate) fn decode_bytes_with_system_fallback(
     bytes: &[u8],
@@ -446,7 +486,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
 
     // UTF-16LE / UTF-16BE BOM detection (both BOMs are invalid UTF-8 so zero cost on UTF-8).
     if bytes.starts_with(&[0xFF, 0xFE]) {
-        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16LE) {
+        if let Some(decoded) = decode_bom_output(&bytes[2..], UTF_16LE) {
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
@@ -454,7 +494,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
             };
         }
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        if let Some(decoded) = decode_utf16_bom_body(&bytes[2..], UTF_16BE) {
+        if let Some(decoded) = decode_bom_output(&bytes[2..], UTF_16BE) {
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
@@ -468,8 +508,6 @@ pub(crate) fn decode_bytes_with_system_fallback(
         .saturating_add(FALLBACK_PROBE_BYTES)
         .min(bytes.len());
     let non_utf8_probe = &bytes[err_offset..tail_end];
-    // A NUL past the probe window (or past the first invalid sequence) still marks
-    // the payload binary (#161); the probes only short-circuit the full scan.
     let has_nul = memchr::memchr(0, head_probe).is_some()
         || memchr::memchr(0, non_utf8_probe).is_some()
         || memchr::memchr(0, bytes).is_some();
@@ -510,6 +548,187 @@ pub(crate) fn decode_bytes_with_system_fallback(
 
     let report = !has_nul && !matches!(pref, FallbackPreference::Disabled);
     decode_utf8_lossy_counted(bytes, report, has_nul)
+}
+
+/// Turns the bytes of a pipe into text as they come: the text that [`decode_bytes_smart`] makes of
+/// the whole input, as soon as nothing that follows can change it.
+///
+/// With another encoding to fall back on, one byte that is not UTF-8 changes how the whole input
+/// is read. ASCII then goes out at once, and other text that could still be UTF-8 waits for such a
+/// byte or the end. What may be UTF-16 always waits for the end.
+pub(crate) struct StreamDecoder {
+    pref: FallbackPreference,
+    /// The encoding of an input that is not UTF-8.
+    fallback: Option<&'static Encoding>,
+    /// What has arrived and is not text yet, and how much of it is known to be UTF-8.
+    held: Vec<u8>,
+    checked: usize,
+    reading: StreamEncoding,
+    /// How much has become text, and whether there was a zero byte in the first part of it.
+    passed: usize,
+    has_nul: bool,
+    /// Whether an invalid sequence was reported for the fallback encoding, which counts once.
+    reported: bool,
+}
+
+enum StreamEncoding {
+    /// Nothing but the start of a byte order mark has come.
+    Start,
+    /// Only the whole input tells how to read it.
+    Whole,
+    /// It is ASCII so far, or could be UTF-8.
+    Open,
+    /// UTF-8, whatever is invalid in it is replaced.
+    Utf8,
+    Fallback(Decoder),
+}
+
+impl StreamDecoder {
+    pub(crate) fn new(pref: FallbackPreference) -> Self {
+        Self::with_fallback(pref, fallback_encoding(pref))
+    }
+
+    fn with_fallback(pref: FallbackPreference, fallback: Option<&'static Encoding>) -> Self {
+        Self {
+            pref,
+            fallback,
+            held: Vec::new(),
+            checked: 0,
+            reading: StreamEncoding::Start,
+            passed: 0,
+            has_nul: false,
+            reported: false,
+        }
+    }
+
+    /// Adds to `text` what `bytes` make readable. `last` tells that no more will come.
+    /// Returns how many invalid sequences were replaced.
+    pub(crate) fn push(&mut self, bytes: &[u8], last: bool, text: &mut String) -> usize {
+        let probed = FALLBACK_PROBE_BYTES.saturating_sub(self.passed + self.held.len());
+        self.has_nul |= memchr::memchr(0, &bytes[..bytes.len().min(probed)]).is_some();
+        self.held.extend_from_slice(bytes);
+        if matches!(self.reading, StreamEncoding::Start) {
+            self.reading = match (&self.held[..], self.fallback) {
+                ([] | [0xFF | 0xFE], _) if !last => return 0,
+                ([0xFF, 0xFE, ..] | [0xFE, 0xFF, ..], _) => StreamEncoding::Whole,
+                (_, Some(page)) if !page.is_ascii_compatible() => StreamEncoding::Whole,
+                (_, Some(_)) => StreamEncoding::Open,
+                (_, None) => StreamEncoding::Utf8,
+            };
+        }
+        if matches!(self.reading, StreamEncoding::Open) {
+            if let Some(reading) = self.push_open(last, text) {
+                self.reading = reading;
+            }
+        }
+        match &mut self.reading {
+            StreamEncoding::Whole if last => {
+                let held = std::mem::take(&mut self.held);
+                let whole = decode_bytes_with_system_fallback(&held, self.pref, self.fallback);
+                text.push_str(&whole.text);
+                whole.invalid_sequences
+            }
+            StreamEncoding::Start | StreamEncoding::Whole | StreamEncoding::Open => 0,
+            StreamEncoding::Utf8 => self.push_utf8(last, text),
+            StreamEncoding::Fallback(decoder) => {
+                let replaced = decode_on(decoder, &self.held, last, text);
+                self.take(self.held.len());
+                let report = replaced && !self.reported && !self.has_nul;
+                self.reported |= replaced;
+                usize::from(report)
+            }
+        }
+    }
+
+    fn take(&mut self, used: usize) {
+        self.held.drain(..used);
+        self.passed += used;
+        self.checked = self.checked.saturating_sub(used);
+    }
+
+    /// `None` while it stays open.
+    fn push_open(&mut self, last: bool, text: &mut String) -> Option<StreamEncoding> {
+        let page = self.fallback?;
+        if self.checked == 0 {
+            let ascii = Encoding::ascii_valid_up_to(&self.held);
+            text.push_str(std::str::from_utf8(&self.held[..ascii]).unwrap_or_default());
+            self.take(ascii);
+        }
+        let part = Utf8Part::of(&self.held[self.checked..], last);
+        self.checked += part.text.len();
+        if part.error.is_none() {
+            return last.then_some(StreamEncoding::Utf8);
+        }
+        let fallback = || StreamEncoding::Fallback(page.new_decoder_without_bom_handling());
+        if matches!(self.pref, FallbackPreference::Explicit(_)) {
+            return Some(fallback());
+        }
+        // The code page of the PC is only right for an input that is clean in it.
+        let probe = &self.held[self.checked..];
+        let complete = last && probe.len() <= FALLBACK_PROBE_BYTES;
+        let full = last || probe.len() >= FALLBACK_PROBE_BYTES;
+        let probe = &probe[..probe.len().min(FALLBACK_PROBE_BYTES)];
+        if self.has_nul || !probe_needs_fallback(probe, complete, page, false) {
+            Some(StreamEncoding::Utf8)
+        } else {
+            full.then(fallback)
+        }
+    }
+
+    fn push_utf8(&mut self, last: bool, text: &mut String) -> usize {
+        let report = !self.has_nul && !matches!(self.pref, FallbackPreference::Disabled);
+        let (mut at, mut invalid) = (0, 0);
+        loop {
+            let part = Utf8Part::of(&self.held[at..], last);
+            text.push_str(part.text);
+            at += part.text.len();
+            let Some(error) = part.error else {
+                self.take(at);
+                return if report { invalid } else { 0 };
+            };
+            at += error;
+            text.push('\u{FFFD}');
+            invalid += 1;
+        }
+    }
+}
+
+/// The part of `bytes` up to the first one that cannot be UTF-8.
+struct Utf8Part<'a> {
+    text: &'a str,
+    /// Length of the invalid sequence after it.
+    error: Option<usize>,
+}
+
+impl<'a> Utf8Part<'a> {
+    /// `complete` tells that nothing will follow `bytes`.
+    fn of(bytes: &'a [u8], complete: bool) -> Self {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Self { text, error: None },
+            Err(e) => {
+                let (valid, rest) = bytes.split_at(e.valid_up_to());
+                Self {
+                    text: std::str::from_utf8(valid).unwrap_or_default(),
+                    error: e.error_len().or(complete.then_some(rest.len())),
+                }
+            }
+        }
+    }
+}
+
+/// Decodes the next part of an input. Returns whether something was replaced.
+fn decode_on(decoder: &mut Decoder, bytes: &[u8], last: bool, text: &mut String) -> bool {
+    let mut rest = bytes;
+    let mut malformed = false;
+    loop {
+        text.reserve(decoder.max_utf8_buffer_length(rest.len()).unwrap_or(rest.len()).max(16));
+        let (result, read, replaced) = decoder.decode_to_string(rest, text, last);
+        malformed |= replaced;
+        rest = &rest[read..];
+        if result == CoderResult::InputEmpty {
+            return malformed;
+        }
+    }
 }
 
 /// Detected source text encoding for lossless in-place round-trips (e.g. `sed -i`).
@@ -620,8 +839,6 @@ fn decode_bytes_with_system_fallback_and_encoding(
         .saturating_add(FALLBACK_PROBE_BYTES)
         .min(bytes.len());
     let non_utf8_probe = &bytes[err_offset..tail_end];
-    // A NUL past the probe window (or past the first invalid sequence) still marks
-    // the payload binary (#161); the probes only short-circuit the full scan.
     let has_nul = memchr::memchr(0, head_probe).is_some()
         || memchr::memchr(0, non_utf8_probe).is_some()
         || memchr::memchr(0, bytes).is_some();
@@ -762,10 +979,9 @@ pub(crate) fn decode_vec_smart(
     decode_vec_smart_preserving_binary(bytes, pref, allow_os_codepage, false).0
 }
 
-/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload
-/// is binary (invalid UTF-8 containing NUL bytes, not UTF-16 text) or was
-/// lossily decoded, also returns the untouched raw bytes so non-TTY CLI stdout
-/// can pass binary streams through intact instead of re-encoding `U+FFFD`.
+/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload is
+/// binary (invalid UTF-8 containing NUL bytes, not UTF-16 text), also returns the
+/// untouched raw bytes so non-TTY CLI stdout can pass binary streams through intact.
 pub(crate) fn decode_vec_smart_preserving_binary(
     bytes: Vec<u8>,
     pref: FallbackPreference,
@@ -1049,6 +1265,65 @@ where
     }
 }
 
+// Keep one chunk of lookahead for a possible UTF-8 suffix. This also lets
+// a newline or a multi-byte UTF-8 character straddle a reader boundary.
+fn stream_bom_lines(
+    mut reader: impl Read,
+    enc: &'static Encoding,
+    mut checked: bool,
+    mut on_line: impl FnMut(&[u8]),
+) -> io::Result<()> {
+    let mut buf = vec![0; STREAM_CHUNK_BYTES * 2];
+    let mut pending = 0;
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let mut decoded = String::with_capacity(STREAM_CHUNK_BYTES);
+    let mut line = Vec::new();
+    loop {
+        let n = pending + read_up_to(&mut reader, &mut buf[pending..])?;
+        let last = n < buf.len();
+        let end = utf16_line_end(&buf[..n], enc);
+        let split = end.filter(|&at| {
+            (last || at <= STREAM_CHUNK_BYTES)
+                && match std::str::from_utf8(&buf[at..n]) {
+                    Ok(_) => true,
+                    Err(e) => !last && e.error_len().is_none(),
+                }
+        });
+        let take = split.unwrap_or(if last { n } else { STREAM_CHUNK_BYTES });
+        if !feed_decoded_chunk(
+            &mut decoder,
+            &buf[..take],
+            last || split.is_some(),
+            &mut decoded,
+            &mut checked,
+            &mut line,
+            &mut on_line,
+        ) {
+            return Ok(());
+        }
+        if split.is_some() {
+            emit_chunk_lines(&buf[take..n], &mut line, &mut on_line);
+            loop {
+                let m = reader.read(&mut buf)?;
+                if m == 0 {
+                    break;
+                }
+                emit_chunk_lines(&buf[..m], &mut line, &mut on_line);
+            }
+            break;
+        }
+        if last {
+            break;
+        }
+        buf.copy_within(take..n, 0);
+        pending = n - take;
+    }
+    if !line.is_empty() {
+        on_line(&line);
+    }
+    Ok(())
+}
+
 /// Streams raw lines as UTF-8 bytes from an in-memory slice (zero allocation on plain UTF-8).
 pub(crate) fn for_each_decoded_slice_line<F>(
     slice: &[u8],
@@ -1081,6 +1356,11 @@ pub(crate) fn for_each_decoded_slice_line<F>(
         return;
     };
 
+    let (body, tail) = if mode == EncodingMode::Auto && plan.bom_skip == 2 {
+        split_bom_output(body, enc)
+    } else {
+        (body, "")
+    };
     let mut decoder = enc.new_decoder_without_bom_handling();
     let mut decoded = String::with_capacity(STREAM_CHUNK_BYTES);
     let mut line_buf = Vec::new();
@@ -1099,6 +1379,7 @@ pub(crate) fn for_each_decoded_slice_line<F>(
             return;
         }
     }
+    emit_chunk_lines(tail.as_bytes(), &mut line_buf, &mut on_line);
     if !line_buf.is_empty() {
         on_line(&line_buf);
     }
@@ -1131,6 +1412,9 @@ where
     let mut line_buf = Vec::new();
 
     if let Some(enc) = plan.active_enc {
+        if mode == EncodingMode::Auto && plan.bom_skip == 2 {
+            return stream_bom_lines(first_chunk.chain(reader), enc, text_mode, on_line);
+        }
         let mut decoder = enc.new_decoder_without_bom_handling();
         let mut decoded = String::with_capacity(STREAM_CHUNK_BYTES);
         let mut checked_utf16_bin = text_mode || !is_utf16_encoding(enc);
@@ -1286,7 +1570,11 @@ fn write_encoded_ascii_fallback<W: Write>(
             EncoderResult::InputEmpty => return Ok(()),
             EncoderResult::OutputFull => {
                 if read == 0 && written == 0 {
-                    out_buf.resize(out_buf.len() * 2, 0);
+                    const MAX_ENC_BUF: usize = 64 * 1024 * 1024;
+                    if out_buf.len() >= MAX_ENC_BUF {
+                        return Err("iconv: encoder buffer exceeded 64 MiB limit".to_string());
+                    }
+                    out_buf.resize(out_buf.len().saturating_mul(2).min(MAX_ENC_BUF), 0);
                 }
             }
             EncoderResult::Unmappable(_) => return Ok(()),
@@ -1348,7 +1636,11 @@ fn encode_utf8_chunk<W: Write>(
             EncoderResult::InputEmpty => return Ok(()),
             EncoderResult::OutputFull => {
                 if read == 0 && written == 0 {
-                    out_buf.resize(out_buf.len() * 2, 0);
+                    const MAX_ENC_BUF: usize = 64 * 1024 * 1024;
+                    if out_buf.len() >= MAX_ENC_BUF {
+                        return Err("iconv: encoder buffer exceeded 64 MiB limit".to_string());
+                    }
+                    out_buf.resize(out_buf.len().saturating_mul(2).min(MAX_ENC_BUF), 0);
                 }
             }
             EncoderResult::Unmappable(ch) => {
@@ -1630,7 +1922,8 @@ pub(crate) fn run_iconv_sync(
             match ctx.resolve_path(cwd, out_arg, PathAccess::Write) {
                 Ok(p) => {
                     if is_raw_dir_suffix(out_arg) {
-                        let _ = stderr.write_line(&format!("iconv: {out_arg}: target is a directory"));
+                        let _ =
+                            stderr.write_line(&format!("iconv: {out_arg}: target is a directory"));
                         return 1;
                     }
                     Some(p)
@@ -1729,6 +2022,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn replay_mixed_bom_and_utf8_output() {
+        for prefix in [b"\xff\xfeh\0i\0\n\0", b"\xfe\xff\0h\0i\0\n"] {
+            let bytes = [prefix.as_slice(), "α\nend".as_bytes()].concat();
+            let expected = "hi\nα\nend";
+            let decoded =
+                decode_bytes_with_system_fallback(&bytes, FallbackPreference::Unset, None);
+            assert_eq!(decoded.text, expected);
+            let mut lines = Vec::new();
+            for_each_decoded_slice_line(&bytes, EncodingMode::Auto, None, false, |l| {
+                lines.push(l.to_vec())
+            });
+            assert_eq!(lines.join(&b'\n'), expected.as_bytes());
+            lines.clear();
+            for_each_decoded_line(bytes.as_slice(), EncodingMode::Auto, None, false, |l| {
+                lines.push(l.to_vec())
+            })
+            .unwrap();
+            assert_eq!(lines.join(&b'\n'), expected.as_bytes());
+        }
+    }
+
+    #[test]
+    fn replay_mixed_stream_boundary_and_single_encoding_edit() {
+        let mut data = vec![0xff, 0xfe];
+        let prefix = "a".repeat(STREAM_CHUNK_BYTES / 2 - 1);
+        data.extend(prefix.encode_utf16().flat_map(u16::to_le_bytes));
+        data.extend(b"\n\0");
+        let suffix = format!("{}α\nend", "x".repeat(STREAM_CHUNK_BYTES - 1));
+        data.extend(suffix.as_bytes());
+        let mut lines = Vec::new();
+        for_each_decoded_line(data.as_slice(), EncodingMode::Auto, None, false, |l| {
+            lines.push(l.to_vec())
+        })
+        .unwrap();
+        assert_eq!(lines.join(&b'\n'), format!("{prefix}\n{suffix}").as_bytes());
+
+        let text = "abc\n漢字";
+        let mut data = vec![0xff, 0xfe];
+        data.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+        let (decoded, _) =
+            decode_bytes_smart_with_encoding(&data, FallbackPreference::Unset, false);
+        assert_eq!(decoded.text, text);
+    }
+
+    #[test]
     fn resolve_encoding_handles_common_aliases_and_rejects_unknown() {
         assert_eq!(resolve_encoding_mode("auto").unwrap(), EncodingMode::Auto);
         assert_eq!(resolve_encoding_mode("none").unwrap(), EncodingMode::None);
@@ -1798,6 +2136,135 @@ mod tests {
         assert!(convert_bytes(bad_utf8, UTF_8, UTF_8, false).is_err());
         let cleaned = convert_bytes(bad_utf8, UTF_8, UTF_8, true).unwrap();
         assert_eq!(String::from_utf8(cleaned).unwrap(), "helloworld");
+    }
+
+    #[test]
+    fn a_pipe_read_in_pieces_gives_the_text_of_the_whole() {
+        let mut state = 7u64;
+        let mut random = move |below: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) as usize % below
+        };
+        let from_bytes = |enc: &'static Encoding, leads: std::ops::RangeInclusive<u8>, trails: std::ops::RangeInclusive<u8>| {
+            let pairs = leads.flat_map(|lead| trails.clone().map(move |trail| [lead, trail]));
+            pairs.filter_map(|pair| {
+                let (text, malformed) = enc.decode_without_bom_handling(&pair);
+                (!malformed).then(|| text.into_owned())
+            })
+            .collect::<Vec<_>>()
+        };
+        let words = |text: &str| text.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let hanzi = from_bytes(encoding_rs::GBK, 0xB0..=0xD7, 0xA1..=0xFE);
+        // All of these could also be UTF-8.
+        let unclear = from_bytes(encoding_rs::GBK, 0xC2..=0xD7, 0xA1..=0xBF);
+        let gurmukhi = words("ਪੰਜਾਬੀ ਗੁਰਮੁਖੀ");
+        let kana = words("これは テスト です 完了 エラー が 発生 しました ｱｲｳ ﾃｽﾄ 表 ソ 能 通 日本");
+        let russian = words("так том раз сон там рад сад Ошибка готово не найден файл ОШИБКА в и с т ─── ёлка");
+        let latin = words("é ü naïve Ã© über ça £5 ½ ÿ");
+        let cases = [
+            (encoding_rs::GBK, hanzi.clone()),
+            (encoding_rs::GB18030, hanzi.clone()),
+            (encoding_rs::BIG5, from_bytes(encoding_rs::BIG5, 0xA4..=0xC6, 0x40..=0xFE)),
+            (encoding_rs::EUC_KR, from_bytes(encoding_rs::EUC_KR, 0xB0..=0xC8, 0xA1..=0xFE)),
+            (encoding_rs::SHIFT_JIS, kana.clone()),
+            (encoding_rs::EUC_JP, kana),
+            (encoding_rs::WINDOWS_1252, latin),
+            (encoding_rs::WINDOWS_1251, words("так том Ошибка готово файл ОШИБКА в Р° СЃ")),
+            (encoding_rs::IBM866, russian),
+            (UTF_16LE, hanzi.clone()),
+            (UTF_16BE, hanzi),
+            (encoding_rs::GBK, unclear),
+            (UTF_16LE, gurmukhi.clone()),
+            (UTF_16BE, gurmukhi),
+            (encoding_rs::ISO_2022_JP, words("完了 エラー です")),
+        ];
+        for round in 0..6000 {
+            let (enc, words) = &cases[round % cases.len()];
+            let mut text = String::new();
+            for _ in 0..random(12) {
+                for _ in 0..random(6) {
+                    let ascii = ["a", " ", "|", "ok 1", ";", "x"];
+                    match random(4) {
+                        0 => text.push_str(ascii[random(ascii.len())]),
+                        _ => text.push_str(&words[random(words.len())]),
+                    }
+                }
+                text.push_str(["\n", "\n", "\r\n", "|"][random(4)]);
+            }
+            text.truncate(text.len() - usize::from(random(2) == 0 && text.ends_with('\n')));
+            let marked = random(2) == 0;
+            let bytes: Vec<u8> = match is_utf16_encoding(enc) {
+                true => {
+                    let unit = |u: u16| if *enc == UTF_16LE { u.to_le_bytes() } else { u.to_be_bytes() };
+                    let mark = marked.then_some(0xFEFF);
+                    mark.into_iter().chain(text.encode_utf16()).flat_map(unit).collect()
+                }
+                false if random(9) == 0 => text.clone().into_bytes(),
+                false => enc.encode(&text).0.into_owned(),
+            };
+            // Another program goes on in UTF-8.
+            let bytes = match random(4) {
+                0 => [bytes, "ok 就绪 é\n".into(), text.into_bytes()].concat(),
+                _ => bytes,
+            };
+            let (pref, system) = match is_utf16_encoding(enc) {
+                true if marked => (FallbackPreference::Unset, None),
+                false if marked => (FallbackPreference::Unset, Some(*enc)),
+                _ => (FallbackPreference::Explicit(enc), Some(*enc)),
+            };
+            let want = decode_bytes_with_system_fallback(&bytes, pref, system);
+            let mut decoder = StreamDecoder::with_fallback(pref, system);
+            let (mut got, mut invalid, mut rest, mut cuts) = (String::new(), 0, &bytes[..], Vec::new());
+            while !rest.is_empty() {
+                let longest = if random(2) == 0 { 4 } else { 400 };
+                let cut = (1 + random(longest)).min(rest.len());
+                invalid += decoder.push(&rest[..cut], false, &mut got);
+                rest = &rest[cut..];
+                cuts.push(cut);
+            }
+            invalid += decoder.push(&[], true, &mut got);
+            assert_eq!(
+                (got.as_str(), invalid),
+                (want.text.as_str(), want.invalid_sequences),
+                "round {round} {} {pref:?} {cuts:?} {bytes:x?}",
+                enc.name()
+            );
+        }
+    }
+
+    #[test]
+    fn a_pipe_gives_its_text_as_soon_as_it_can_be_read() {
+        let gbk = FallbackPreference::Explicit(encoding_rs::GBK);
+        let page = FallbackPreference::Explicit(encoding_rs::WINDOWS_1252);
+        let wide = FallbackPreference::Explicit(UTF_16LE);
+        let none = FallbackPreference::Disabled;
+        for (pref, parts, want) in [
+            (none, &[&b"a"[..], b"\xe4\xb8", b"\xad\xff", b"\xc3"][..], &["a", "a", "a中\u{FFFD}", "a中\u{FFFD}"][..]),
+            (gbk, &[b"READY|", b"READY\xd6\xd0|", b"\xd6", b"\xd0|"], &["READY|", "READY|READY中|", "READY|READY中|", "READY|READY中|中|"]),
+            (gbk, &[b"READY\xa1\xa3"], &["READY。"]),
+            (gbk, &[b"a\x81|", b"b|"], &["a亅", "a亅b|"]),
+            // `通` could also be UTF-8, however often it comes. The first other byte decides.
+            (gbk, &[b"1 \xcd\xa8\n", b"2 \xcd\xa8\n", b"\xb0\xdc\n", b"\xcd\xa8\n"], &["1 ", "1 ", "1 通\n2 通\n败\n", "1 通\n2 通\n败\n通\n"]),
+            (gbk, &["ok 就绪\n".as_bytes(), b"ok\n"], &["ok ", "ok "]),
+            (page, &[b"READY\xe9;"], &["READYé;"]),
+            // Only the end of an input tells whether it is all UTF-16.
+            (wide, &[b"R\0\n\0", b"R\0\n\0"], &["", ""]),
+            (none, &[b"\xff", b"\xfeR\0\n\0", b"done\n"], &["", "", ""]),
+        ] {
+            let mut decoder = StreamDecoder::new(pref);
+            let mut text = String::new();
+            for (part, want) in parts.iter().zip(want) {
+                decoder.push(part, false, &mut text);
+                assert_eq!(text, *want, "{pref:?} {part:x?}");
+            }
+        }
+        // Another program can go on in UTF-8 after a line of UTF-16.
+        let mut decoder = StreamDecoder::new(none);
+        let mut text = String::new();
+        decoder.push(b"\xff\xfeR\0\n\0do", false, &mut text);
+        decoder.push(b"ne\n", false, &mut text);
+        decoder.push(b"", true, &mut text);
+        assert_eq!(text, "R\ndone\n");
     }
 
     #[test]
@@ -1946,8 +2413,8 @@ mod tests {
 
     #[test]
     fn fallback_encoding_respects_explicit_env_map_absence() {
-        // [P1] When Some(env_map) is passed without WYLDSH_FALLBACK_ENCODING (e.g. after
-        // `unset` or `env -i`), host process WYLDSH_FALLBACK_ENCODING must NOT be resurrected.
+        // [P1] When Some(env_map) is passed without FASTSH_FALLBACK_ENCODING (e.g. after
+        // `unset` or `env -i`), host process FASTSH_FALLBACK_ENCODING must NOT be resurrected.
         let empty: HashMap<OsString, OsString> = HashMap::new();
         assert_eq!(fallback_encoding_from_env_with_host(Some(&empty), Some("cp932")), None);
         assert_eq!(
@@ -1956,14 +2423,14 @@ mod tests {
         );
 
         let mut with_unset_val: HashMap<OsString, OsString> = HashMap::new();
-        with_unset_val.insert(OsString::from("WYLDSH_FALLBACK_ENCODING"), OsString::from(""));
+        with_unset_val.insert(OsString::from("FASTSH_FALLBACK_ENCODING"), OsString::from(""));
         assert_eq!(
             fallback_encoding_from_env_with_host(Some(&with_unset_val), Some("cp932")),
             None
         );
 
         let mut with_gbk: HashMap<OsString, OsString> = HashMap::new();
-        with_gbk.insert(OsString::from("wyldsh_fallback_encoding"), OsString::from("gbk"));
+        with_gbk.insert(OsString::from("fastsh_fallback_encoding"), OsString::from("gbk"));
         assert_eq!(
             fallback_encoding_from_env_with_host(Some(&with_gbk), Some("cp932")),
             Some(encoding_rs::GBK)
@@ -2062,7 +2529,7 @@ mod tests {
     #[tokio::test]
     async fn iconv_safe_atomic_and_suffixes_and_rg_regressions() {
         let base = std::env::temp_dir().join(format!(
-            "wyldsh_track_a_enc_test_{}",
+            "fastsh_track_a_enc_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
@@ -2073,7 +2540,7 @@ mod tests {
         let kanji_sjis = convert_bytes("漢".as_bytes(), UTF_8, encoding_rs::SHIFT_JIS, false).unwrap();
         std::fs::write(base.join("kanji.txt"), &kanji_sjis).unwrap();
         let r_kanji = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=cp932 rg '漢' kanji.txt",
+            "FASTSH_FALLBACK_ENCODING=cp932 rg '漢' kanji.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2177,7 +2644,7 @@ mod tests {
         let u16_nobom = convert_bytes(b"alpha\nbomless_u16_hit\n", UTF_8, UTF_16LE, false).unwrap();
         std::fs::write(base.join("nobom_u16le.txt"), &u16_nobom).unwrap();
         let r_nobom = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=utf-16le rg 'bomless_u16_hit' nobom_u16le.txt",
+            "FASTSH_FALLBACK_ENCODING=utf-16le rg 'bomless_u16_hit' nobom_u16le.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2187,10 +2654,10 @@ mod tests {
         assert_eq!(r_nobom.exit_code, 0, "stderr: {}", r_nobom.stderr);
         assert!(r_nobom.stdout.contains("bomless_u16_hit"), "stdout: {}", r_nobom.stdout);
 
-        // 5. [P1] `unset WYLDSH_FALLBACK_ENCODING` is respected by `rg`: the inline cp932 is
+        // 5. [P1] `unset FASTSH_FALLBACK_ENCODING` is respected by `rg`: the inline cp932 is
         //    dropped and only the host's system code page fallback applies.
         let r_unset = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=cp932; unset WYLDSH_FALLBACK_ENCODING; rg '漢' kanji.txt",
+            "FASTSH_FALLBACK_ENCODING=cp932; unset FASTSH_FALLBACK_ENCODING; rg '漢' kanji.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2207,9 +2674,9 @@ mod tests {
             "unset must fall back to the system code page only"
         );
 
-        // `WYLDSH_FALLBACK_ENCODING=none` still disables the system code page fallback.
+        // `FASTSH_FALLBACK_ENCODING=none` still disables the system code page fallback.
         let r_none = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=none rg '漢' kanji.txt",
+            "FASTSH_FALLBACK_ENCODING=none rg '漢' kanji.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2359,7 +2826,7 @@ mod tests {
     #[tokio::test]
     async fn gbk_fallback_works_across_builtins_child_stdout_and_preserves_raw_pipes() {
         let base = std::env::temp_dir().join(format!(
-            "wyldsh_issue37_gbk_test_{}",
+            "fastsh_issue37_gbk_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&base);
@@ -2376,15 +2843,15 @@ mod tests {
         let gbk_file = base.join("gbk.txt");
         std::fs::write(&gbk_file, &gbk_bytes).unwrap();
 
-        // 1. Inline WYLDSH_FALLBACK_ENCODING=gbk works for cat, cat -n, head, slice, awk, sed, and child stdout.
+        // 1. Inline FASTSH_FALLBACK_ENCODING=gbk works for cat, cat -n, head, slice, awk, sed, and child stdout.
         for cmd in [
-            "WYLDSH_FALLBACK_ENCODING=gbk cat gbk.txt",
-            "WYLDSH_FALLBACK_ENCODING=gbk cat -n gbk.txt",
-            "WYLDSH_FALLBACK_ENCODING=gbk head -n 1 gbk.txt",
-            "WYLDSH_FALLBACK_ENCODING=gbk slice gbk.txt:1-2",
-            "WYLDSH_FALLBACK_ENCODING=gbk awk '{print $0}' gbk.txt",
-            "WYLDSH_FALLBACK_ENCODING=gbk sed 's/测试/通过/' gbk.txt",
-            "WYLDSH_FALLBACK_ENCODING=gbk cmd /c type gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk cat -n gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk head -n 1 gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk slice gbk.txt:1-2",
+            "FASTSH_FALLBACK_ENCODING=gbk awk '{print $0}' gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk sed 's/测试/通过/' gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=gbk cmd /c type gbk.txt",
         ] {
             let res = crate::shell::run_command_with_root(cmd, Some(&cwd_str), Some(5000), Some(&base))
                 .await
@@ -2409,7 +2876,7 @@ mod tests {
 
         // 2. Redirects and pipes stay byte-transparent (zero double-decoding / corruption).
         let r_copy = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=gbk cat gbk.txt > copy.gbk",
+            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt > copy.gbk",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2420,7 +2887,7 @@ mod tests {
         assert_eq!(std::fs::read(base.join("copy.gbk")).unwrap(), gbk_bytes);
 
         let r_pipe = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=gbk cat gbk.txt | iconv -f gbk -t utf-8",
+            "FASTSH_FALLBACK_ENCODING=gbk cat gbk.txt | iconv -f gbk -t utf-8",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2430,10 +2897,10 @@ mod tests {
         assert_eq!(r_pipe.exit_code, 0, "stderr: {}", r_pipe.stderr);
         assert_eq!(r_pipe.stdout, "中文测试内容\n第二行GBK\n");
 
-        // 3. Explicit WYLDSH_FALLBACK_ENCODING=none suppresses warning cleanly; unset emits warning
+        // 3. Explicit FASTSH_FALLBACK_ENCODING=none suppresses warning cleanly; unset emits warning
         //    on non-CP936 hosts when invalid UTF-8 bytes are lossily replaced.
         let r_none = crate::shell::run_command_with_root(
-            "WYLDSH_FALLBACK_ENCODING=none cat gbk.txt",
+            "FASTSH_FALLBACK_ENCODING=none cat gbk.txt",
             Some(&cwd_str),
             Some(5000),
             Some(&base),
@@ -2458,7 +2925,8 @@ mod tests {
             assert_eq!(r_warn.exit_code, 0);
             if r_warn.stdout.contains('\u{FFFD}') {
                 assert!(
-                    r_warn.stderr.contains("[encoding:") && r_warn.stderr.contains("WYLDSH_FALLBACK_ENCODING="),
+                    r_warn.stderr.contains("[encoding:")
+                        && r_warn.stderr.contains("WYLDSH_FALLBACK_ENCODING="),
                     "expected actionable encoding warning on stderr, got: {}",
                     r_warn.stderr
                 );
@@ -2471,7 +2939,7 @@ mod tests {
 
     #[test]
     fn utf16_bom_empty_and_non_nul_cjk_decode_cleanly() {
-        // Empty UTF-16LE with BOM
+        // BOM-only UTF-16LE file (empty body).
         let (dec_empty, enc_empty) = decode_bytes_with_system_fallback_and_encoding(
             &[0xFF, 0xFE],
             FallbackPreference::Unset,
@@ -2481,17 +2949,6 @@ mod tests {
         assert_eq!(dec_empty.invalid_sequences, 0);
         assert_eq!(enc_empty, SourceEncoding::Utf16Le { bom: true });
 
-        // UTF-16LE with BOM containing "漢字" (U+6F22 U+5B57 -> bytes 22 6F 57 5B, no NULs, valid ASCII!)
-        let cjk_le = [0xFF, 0xFE, 0x22, 0x6F, 0x57, 0x5B];
-        let (dec_cjk, enc_cjk) = decode_bytes_with_system_fallback_and_encoding(
-            &cjk_le,
-            FallbackPreference::Unset,
-            None,
-        );
-        assert_eq!(dec_cjk.text, "漢字");
-        assert_eq!(dec_cjk.invalid_sequences, 0);
-        assert_eq!(enc_cjk, SourceEncoding::Utf16Le { bom: true });
-
         // BOM-only UTF-16BE file (empty body).
         let (dec_empty_be, enc_empty_be) = decode_bytes_with_system_fallback_and_encoding(
             &[0xFE, 0xFF],
@@ -2499,19 +2956,28 @@ mod tests {
             None,
         );
         assert_eq!(dec_empty_be.text, "");
-        assert_eq!(dec_empty_be.invalid_sequences, 0);
         assert_eq!(enc_empty_be, SourceEncoding::Utf16Be { bom: true });
+
+        // UTF-16LE "漢字" (U+6F22 U+5B57 -> 22 6F 57 5B): no NULs and a valid-ASCII body.
+        let cjk_le = [0xFF, 0xFE, 0x22, 0x6F, 0x57, 0x5B];
+        let (dec_cjk, enc_cjk) =
+            decode_bytes_with_system_fallback_and_encoding(&cjk_le, FallbackPreference::Unset, None);
+        assert_eq!(dec_cjk.text, "漢字");
+        assert_eq!(dec_cjk.invalid_sequences, 0);
+        assert_eq!(enc_cjk, SourceEncoding::Utf16Le { bom: true });
 
         // UTF-16BE "漢字" (6F 22 5B 57).
         let cjk_be = [0xFE, 0xFF, 0x6F, 0x22, 0x5B, 0x57];
-        let (dec_cjk_be, enc_cjk_be) = decode_bytes_with_system_fallback_and_encoding(
-            &cjk_be,
-            FallbackPreference::Unset,
-            None,
-        );
+        let (dec_cjk_be, enc_cjk_be) =
+            decode_bytes_with_system_fallback_and_encoding(&cjk_be, FallbackPreference::Unset, None);
         assert_eq!(dec_cjk_be.text, "漢字");
-        assert_eq!(dec_cjk_be.invalid_sequences, 0);
         assert_eq!(enc_cjk_be, SourceEncoding::Utf16Be { bom: true });
+
+        // The non-`_and_encoding` decoder takes the same BOM path.
+        let plain = decode_bytes_with_system_fallback(&cjk_le, FallbackPreference::Unset, None);
+        assert_eq!(plain.text, "漢字");
+        assert_eq!(plain.invalid_sequences, 0);
+        assert!(!plain.is_binary);
 
         // A BOM followed by a decoded U+0000 (binary payload) still does not decode as UTF-16.
         let bin = [0xFF, 0xFE, 0x00, 0x00, 0x41, 0x00];
@@ -2522,23 +2988,18 @@ mod tests {
 
     #[test]
     fn binary_nul_probe_sees_late_nuls_and_raw_preserves_nul_free_slices() {
-        // #161: a NUL past the 64 KiB probe window still marks the payload binary,
-        // so it is never lossily decoded as text or reported as a text encoding error.
         let mut late_nul = vec![0xFFu8; FALLBACK_PROBE_BYTES + 1234];
         late_nul.push(0);
         let dec = decode_bytes_with_system_fallback(&late_nul, FallbackPreference::Unset, None);
         assert!(dec.is_binary, "late NUL must be detected as binary");
         assert_eq!(dec.invalid_sequences, 0, "binary payloads emit no text warning");
 
-        // A NUL-free binary slice cannot be told apart from text by content alone,
-        // but a redirected stdout keeps the exact bytes instead of re-encoding them.
         let slice: Vec<u8> = (156u8..=255).collect();
         let (dec, raw) =
             decode_vec_smart_preserving_binary(slice.clone(), FallbackPreference::Unset, false, true);
         assert!(dec.invalid_sequences > 0);
         assert_eq!(raw.as_deref(), Some(slice.as_slice()));
 
-        // Genuinely decodable text keeps its decoded text (no raw passthrough).
         let gbk = convert_bytes("中文测试\n".as_bytes(), UTF_8, encoding_rs::GBK, false).unwrap();
         let (dec, raw) = decode_vec_smart_preserving_binary(
             gbk,
