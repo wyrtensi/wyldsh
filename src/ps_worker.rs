@@ -671,6 +671,7 @@ while ($true) {
                 & $__sb 2>&1 6>&1 | ForEach-Object {
                     if ($_ -is [System.Management.Automation.ErrorRecord]) {
                         [Console]::Error.WriteLine($_.ToString())
+                        [Console]::Error.Flush()
                         $__fqid = [string]$_.FullyQualifiedErrorId
                         if ($__fqid -ne 'NativeCommandError' -and $__fqid -ne 'NativeCommandErrorMessage') {
                             $__psErr = $true
@@ -948,7 +949,10 @@ impl PsWorker {
 
         let out_marker = format!("{SENTINEL_PREFIX}{nonce}:");
         let err_marker = format!("{SENTINEL_PREFIX}{nonce}");
-        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = timeout_ms.and_then(|ms| {
+            Instant::now()
+                .checked_add(Duration::from_millis(ms.min(crate::shell::MAX_TIMEOUT_MS)))
+        });
         let tap = crate::shell::ExecStats::for_request(cancel).tap;
 
         let mut stdout_buf = String::new();
@@ -1845,5 +1849,21 @@ mod tests {
             .expect("post-break ps run");
         assert_eq!(code_next, 0, "stderr={err_next}");
         assert_eq!(out_next.trim(), "still-warm");
+    }
+
+    #[tokio::test]
+    async fn warm_powershell_u64_max_timeout_does_not_panic() {
+        let cwd = std::env::current_dir().unwrap();
+        let out = run_powershell(
+            "Write-Output 'ok-max'",
+            &cwd,
+            None,
+            Some(u64::MAX),
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert_eq!(out.stdout.trim(), "ok-max");
     }
 }

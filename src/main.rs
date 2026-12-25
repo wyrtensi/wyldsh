@@ -1448,11 +1448,72 @@ fn check_required_cmd(obj: &rmcp::model::JsonObject, prefix: &str) -> Option<Str
     }
 }
 
+fn check_typo_synonyms(
+    obj: &rmcp::model::JsonObject,
+    prefix: &str,
+    pairs: &[(&str, &str, &str)],
+) -> Option<String> {
+    for &(bad, canonical, hint) in pairs {
+        if obj.get(bad).is_some_and(|v| !v.is_null())
+            && obj.get(canonical).is_none_or(serde_json::Value::is_null)
+        {
+            return Some(format!(
+                "{prefix}: unknown parameter `{bad}` (use `{canonical}`{hint})"
+            ));
+        }
+    }
+    None
+}
+
+const COMMON_TYPO_SYNONYMS: &[(&str, &str, &str)] = &[
+    ("timeout", "timeout_ms", " in milliseconds"),
+    ("workdir", "cwd", ""),
+    ("dir", "cwd", ""),
+    ("working_dir", "cwd", ""),
+    ("working_directory", "cwd", ""),
+];
+
+fn check_opt_str_array_with_object_hint(
+    obj: &rmcp::model::JsonObject,
+    field: &str,
+    prefix: &str,
+    object_hint: Option<&str>,
+) -> Option<String> {
+    let val = obj.get(field)?;
+    if val.is_null() {
+        return None;
+    }
+    let Some(arr) = val.as_array() else {
+        return Some(format!(
+            "{prefix}: parameter `{field}` must be an array of strings (got {})",
+            describe_json_value(val)
+        ));
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_string() {
+            if item.is_object() {
+                if let Some(hint) = object_hint {
+                    return Some(format!(
+                        "{prefix}: `{field}[{idx}]` must be a string (got object; {hint})"
+                    ));
+                }
+            }
+            return Some(format!(
+                "{prefix}: `{field}[{idx}]` must be a string (got {})",
+                describe_json_value(item)
+            ));
+        }
+    }
+    None
+}
+
 /// Validates MCP tool arguments before `rmcp`'s generic serde deserialization (#273).
 ///
 /// Returning actionable messages here names the tool, parameter path, common synonyms
-/// (`command`/`script`/`shell` instead of `cmd`), and 0-based `jobs[i]` index/id without adding
-/// `anyOf`/`oneOf` keywords to `tools/list` schemas (which strict validators reject per #209).
+/// (`command`/`script`/`shell` instead of `cmd`, `commands` instead of `cmds`/`jobs`,
+/// `timeout` instead of `timeout_ms`, `workdir`/`dir` instead of `cwd`), and 0-based
+/// `jobs[i]` index/id without adding `anyOf`/`oneOf` keywords to `tools/list` schemas
+/// (which strict validators reject per #209).
 /// Explicit `null` values on optional fields remain accepted as omitted.
 fn validate_tool_call_args(
     tool_name: &str,
@@ -1463,6 +1524,9 @@ fn validate_tool_call_args(
     match tool_name {
         "run" => {
             if let Some(err) = check_required_cmd(obj, "run") {
+                return Some(err);
+            }
+            if let Some(err) = check_typo_synonyms(obj, "run", COMMON_TYPO_SYNONYMS) {
                 return Some(err);
             }
             if let Some(err) = check_opt_str(obj, "cwd", "run") {
@@ -1480,7 +1544,27 @@ fn validate_tool_call_args(
             None
         }
         "run_batch" => {
-            if let Some(err) = check_opt_str_array(obj, "cmds", "run_batch") {
+            let has_cmds = obj.get("cmds").is_some_and(|v| !v.is_null());
+            let has_jobs = obj.get("jobs").is_some_and(|v| !v.is_null());
+            if !has_cmds && !has_jobs {
+                if let Some(syn) = ["commands", "tasks", "steps", "batch"]
+                    .into_iter()
+                    .find(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
+                {
+                    return Some(format!(
+                        "run_batch: missing required parameter `cmds` or `jobs` (got `{syn}` instead — use `jobs` for objects or `cmds` for strings)"
+                    ));
+                }
+            }
+            if let Some(err) = check_typo_synonyms(obj, "run_batch", COMMON_TYPO_SYNONYMS) {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_str_array_with_object_hint(
+                obj,
+                "cmds",
+                "run_batch",
+                Some("use `jobs` for job objects, or `cmds` for plain command strings"),
+            ) {
                 return Some(err);
             }
             if let Some(jobs_val) = obj.get("jobs") {
@@ -1510,6 +1594,10 @@ fn validate_tool_call_args(
                             None => format!("run_batch: jobs[{idx}]"),
                         };
                         if let Some(err) = check_required_cmd(job_obj, &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_typo_synonyms(job_obj, &label, COMMON_TYPO_SYNONYMS)
+                        {
                             return Some(err);
                         }
                         if let Some(err) = check_opt_str(job_obj, "id", &label) {
@@ -1569,6 +1657,9 @@ fn validate_tool_call_args(
                     ));
                 }
                 _ => {}
+            }
+            if let Some(err) = check_typo_synonyms(obj, "session", COMMON_TYPO_SYNONYMS) {
+                return Some(err);
             }
             for field in ["id", "cmd", "cwd", "input", "wait_for", "match", "exclude"] {
                 if let Some(err) = check_opt_str(obj, field, "session") {
@@ -4549,6 +4640,30 @@ mod tests {
             check("run_batch", json!({"cmds": ["echo ok", 42]})).as_deref(),
             Some("run_batch: `cmds[1]` must be a string (got integer `42`)")
         );
+        assert_eq!(
+            check("run_batch", json!({"cmds": [{"cmd": "echo ok"}]})).as_deref(),
+            Some("run_batch: `cmds[0]` must be a string (got object; use `jobs` for job objects, or `cmds` for plain command strings)")
+        );
+        assert_eq!(
+            check("run_batch", json!({"commands": [{"cmd": "echo ok"}]})).as_deref(),
+            Some("run_batch: missing required parameter `cmds` or `jobs` (got `commands` instead — use `jobs` for objects or `cmds` for strings)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": "echo ok", "timeout": 5000})).as_deref(),
+            Some("run: unknown parameter `timeout` (use `timeout_ms` in milliseconds)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": "echo ok", "workdir": "."})).as_deref(),
+            Some("run: unknown parameter `workdir` (use `cwd`)")
+        );
+        assert_eq!(
+            check("run_batch", json!({"jobs": [{"cmd": "echo ok", "timeout": 5000}]})).as_deref(),
+            Some("run_batch: jobs[0]: unknown parameter `timeout` (use `timeout_ms` in milliseconds)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "start", "cmd": "echo ok", "dir": "."})).as_deref(),
+            Some("session: unknown parameter `dir` (use `cwd`)")
+        );
         assert!(check(
             "run_batch",
             json!({"cmds": null, "jobs": [{"cmd": "echo ok", "id": null, "after": null}]})
@@ -4623,5 +4738,149 @@ mod tests {
             sess_resp["result"]["content"][0]["text"].as_str(),
             Some("session: missing required parameter `action` (start, read, write, restart, kill, or list)")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_cutoff_hands_over_warm_powershell_and_supports_follow_and_kill() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        // Pre-warm the PowerShell worker pool so cold PowerShell startup on busy CI runners
+        // cannot consume the 2 s handover cutoff before `PS_EARLY` is emitted.
+        let warm = ps_worker::run_powershell(
+            "Write-Output 'PS_WARM'",
+            &std::env::current_dir().unwrap(),
+            None,
+            Some(30_000),
+            Instant::now(),
+        )
+        .await
+        .expect("ps warmup");
+        assert_eq!(warm.exit_code, 0, "ps warmup failed: {}", warm.stderr);
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "wyldsh_cutoff_ps_warm_{}.jsonl",
+            std::process::id()
+        ));
+        let mut mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone())
+            .with_default_timeout_env(DefaultTimeoutEnv::Unset);
+        mcp.host_limit = Some(HOST_LIMIT_RESERVE + Duration::from_millis(2_000));
+        let writer = mcp.metrics_writer();
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        // Initialize MCP session as Antigravity.
+        for msg in [
+            serde_json::json!({"jsonrpc":"2.0","id":1000,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"antigravity-client","version":"0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        ] {
+            w.write_all(format!("{msg}\n").as_bytes()).await.unwrap();
+        }
+        w.flush().await.unwrap();
+        loop {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0);
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["id"].as_u64() == Some(1000) {
+                break;
+            }
+        }
+
+        let mut rpc_call = async |id: u64, params: serde_json::Value| -> (bool, String, f64) {
+            let t0 = Instant::now();
+            let req = serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+            w.write_all(format!("{req}\n").as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0, "server exited early");
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if v["id"].as_u64() == Some(id) {
+                    let text = v["result"]["content"][0]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    return (
+                        v["result"]["isError"] == true,
+                        text,
+                        t0.elapsed().as_secs_f64(),
+                    );
+                }
+            }
+        };
+
+        // 1. Warm PS command hands over at cutoff with early stdout already captured.
+        let (failed1, text1, secs1) = rpc_call(
+            1,
+            serde_json::json!({
+                "name": "run",
+                "arguments": {
+                    "cmd": "ps: Write-Output 'PS_EARLY'; Start-Sleep -Milliseconds 3500; Write-Output 'PS_LATE'",
+                    "timeout_ms": 30_000
+                }
+            }),
+        )
+        .await;
+        assert!(failed1 && text1.starts_with(NOTICE), "{text1}");
+        assert!(text1.contains("PS_EARLY") && !text1.contains("PS_LATE"), "{text1}");
+        assert!(text1.contains("still running as session s1"), "{text1}");
+        assert!(secs1 < 6.0, "handover took {secs1}s: {text1}");
+
+        // 2. Following s1 until @exit receives PS_LATE cleanly.
+        let (failed2, text2, _) = rpc_call(
+            2,
+            serde_json::json!({
+                "name": "session",
+                "arguments": {
+                    "action": "read",
+                    "id": "s1",
+                    "wait_for": "@exit",
+                    "timeout_ms": 15_000
+                }
+            }),
+        )
+        .await;
+        assert!(!failed2, "follow s1 failed: {text2}");
+        assert!(text2.contains("PS_LATE"), "expected PS_LATE in follow output: {text2}");
+
+        // 3. Second warm PS call hands over as s2, and kill terminates it promptly.
+        let (failed3, text3, _) = rpc_call(
+            3,
+            serde_json::json!({
+                "name": "run",
+                "arguments": {
+                    "cmd": "ps: Write-Output 'PS_KILL_EARLY'; Start-Sleep -Seconds 30",
+                    "timeout_ms": 60_000
+                }
+            }),
+        )
+        .await;
+        assert!(failed3 && text3.starts_with(NOTICE), "{text3}");
+        assert!(text3.contains("PS_KILL_EARLY") && text3.contains("still running as session s2"), "{text3}");
+
+        let (failed4, text4, secs4) = rpc_call(
+            4,
+            serde_json::json!({
+                "name": "session",
+                "arguments": {
+                    "action": "kill",
+                    "id": "s2"
+                }
+            }),
+        )
+        .await;
+        assert!(!failed4, "kill s2 failed: {text4}");
+        assert!(secs4 < 5.0, "kill s2 hung for {secs4}s: {text4}");
+
+        drop(w);
+        drop(reader);
+        let _ = server_task.await;
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 }

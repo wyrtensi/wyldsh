@@ -2014,6 +2014,10 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
     let mut saw_body = false;
     // Only blocks inside parentheses so far, as in `const x = wrap(() => { ... })`.
     let mut saw_inner = false;
+    // For shell subshell-body functions (`foo() ( ... )` / `function foo ( ... )`):
+    // distinguish the optional empty `()` after the function name from the subshell body `(...)`.
+    let mut shell_saw_header_parens = false;
+    let mut shell_subshell_body = false;
     let mut in_block_comment = false;
     let mut open: Option<OpenString> = None;
     // Brace depth at which each `${` of a template literal was opened.
@@ -2065,6 +2069,13 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                 b'/' if !hash_comment && bytes.get(i + 1) == Some(&b'*') => {
                     in_block_comment = true;
                     i += 1;
+                }
+                b'<' if ps && bytes[i..].starts_with(b"<#") => {
+                    if let Some(rel) = bytes[i + 2..].windows(2).position(|w| w == b"#>") {
+                        i += 2 + rel + 1;
+                    } else {
+                        break;
+                    }
                 }
                 b'#' if hash_comment
                     && (i == 0
@@ -2148,9 +2159,28 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                         }
                     }
                 }
-                b'(' => parens += 1,
+                b'(' => {
+                    if shell && !saw_body && !shell_subshell_body && depth == 0 && parens == 0 {
+                        let is_empty_header_parens = idx == start_idx
+                            && !shell_saw_header_parens
+                            && bytes[i + 1..]
+                                .iter()
+                                .copied()
+                                .find(|b| !b.is_ascii_whitespace())
+                                == Some(b')');
+                        if is_empty_header_parens {
+                            shell_saw_header_parens = true;
+                        } else {
+                            shell_subshell_body = true;
+                        }
+                    }
+                    parens += 1;
+                }
                 b')' => {
                     parens -= 1;
+                    if shell_subshell_body && parens <= 0 && depth == 0 {
+                        return idx + 1;
+                    }
                     if parens <= 0
                         && depth == 0
                         && saw_inner
@@ -5571,5 +5601,48 @@ serde = \"1\"
         assert!(!r_escape.stdout.contains("secret"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_handles_ps_inline_block_comments_and_shell_subshell_functions() {
+        // 1. PowerShell single-line `<# ... } ... #>` and multi-line `<#` opener line with `}`
+        // must not prematurely close `find_brace_span_end`.
+        let ps_src = "\
+function Get-Demo {
+    $a = 1 <# inline } comment #>
+    $b = 2 <# multi-line opener }
+        still comment }
+    #>
+    Write-Output ($a + $b)
+}
+function Next-Demo {
+    Write-Output 'next'
+}
+";
+        let ps_lines: Vec<&str> = ps_src.lines().collect();
+        let ps_masked = mask_text_blocks("ps1", &ps_lines);
+        let spans = resolve_symbol_spans("ps1", &ps_masked, "Get-Demo");
+        assert_eq!(spans, vec![(1, 7)], "Get-Demo span should stop at line 7: {spans:?}");
+
+        // 2. Shell subshell-body functions `foo() ( ... )` and `function bar ( ... )` stop at their
+        // matching `)` rather than swallowing the next function.
+        let sh_src = "\
+foo() (
+    cd /tmp
+    (echo nested)
+    echo done
+)
+function bar (
+    echo in_bar
+)
+baz() {
+    echo in_baz
+}
+";
+        let sh_lines: Vec<&str> = sh_src.lines().collect();
+        let sh_masked = mask_text_blocks("sh", &sh_lines);
+        assert_eq!(resolve_symbol_spans("sh", &sh_masked, "foo"), vec![(1, 5)]);
+        assert_eq!(resolve_symbol_spans("sh", &sh_masked, "bar"), vec![(6, 8)]);
+        assert_eq!(resolve_symbol_spans("sh", &sh_masked, "baz"), vec![(9, 11)]);
     }
 }

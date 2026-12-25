@@ -5714,25 +5714,20 @@ fn transform_folder(
                 _ => ('1', &op[1..]),
             };
             let (pat_raw, rep_raw) = split_unquoted(rest, b'/');
-            if !pat_raw.contains('/') {
-                return Ok(None);
-            }
             let pat = expand_word_to_quoted_pattern(pat_raw, frame, sink)?;
             let rep = expand_word_to_quoted_pattern(rep_raw.unwrap_or(""), frame, sink)?;
-            let slashed = val.replace('\\', "/");
-            let on_slashed = replace_pattern(&slashed, &pat, &rep, mode, frame);
-            if on_slashed != slashed {
-                Ok(Some(on_slashed))
-            } else {
-                Ok(Some(replace_pattern(val, &pat, &rep, mode, frame)))
+            if pat.iter().any(|&(c, _)| c == '/') {
+                let slashed = val.replace('\\', "/");
+                let on_slashed = replace_pattern(&slashed, &pat, &rep, mode, frame);
+                if on_slashed != slashed {
+                    return Ok(Some(on_slashed));
+                }
             }
+            Ok(Some(replace_pattern(val, &pat, &rep, mode, frame)))
         }
         Some(&first @ (b'#' | b'%')) => {
             let doubled = op.as_bytes().get(1) == Some(&first);
             let pat_raw = &op[if doubled { 2 } else { 1 }..];
-            if !pat_raw.contains('/') {
-                return Ok(None);
-            }
             let pat = expand_word_to_quoted_pattern(pat_raw, frame, sink)?;
             let apply = |s: &str| {
                 if first == b'#' {
@@ -5741,13 +5736,14 @@ fn transform_folder(
                     strip_suffix_glob(s, &pat, doubled)
                 }
             };
-            let slashed = val.replace('\\', "/");
-            let on_slashed = apply(&slashed);
-            if on_slashed != slashed {
-                Ok(Some(on_slashed))
-            } else {
-                Ok(Some(apply(val)))
+            if pat.iter().any(|&(c, _)| c == '/') {
+                let slashed = val.replace('\\', "/");
+                let on_slashed = apply(&slashed);
+                if on_slashed != slashed {
+                    return Ok(Some(on_slashed));
+                }
             }
+            Ok(Some(apply(val)))
         }
         _ => Ok(None),
     }

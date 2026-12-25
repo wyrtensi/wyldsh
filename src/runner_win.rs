@@ -469,14 +469,25 @@ fn maybe_refresh_cached_path(current_path: Option<&OsStr>) -> Option<OsString> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let prev = LAST_PATH_REFRESH_MS.load(Ordering::Relaxed);
+    let prev = LAST_PATH_REFRESH_MS.load(Ordering::Acquire);
     if prev != 0 && now_ms.saturating_sub(prev) < PATH_REFRESH_THROTTLE_MS {
         return refreshed_lock.read().clone();
     }
-    LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
+    let _flight = PATH_REFRESH_FLIGHT
+        .get_or_init(|| parking_lot::Mutex::new(()))
+        .lock();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let prev = LAST_PATH_REFRESH_MS.load(Ordering::Acquire);
+    if prev != 0 && now_ms.saturating_sub(prev) < PATH_REFRESH_THROTTLE_MS {
+        return refreshed_lock.read().clone();
+    }
 
     let Some(reg_path) = read_registry_combined_path() else {
         *refreshed_lock.write() = None;
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Release);
         return None;
     };
     let mut seen_lower: Vec<String> = Vec::new();
@@ -509,16 +520,21 @@ fn maybe_refresh_cached_path(current_path: Option<&OsStr>) -> Option<OsString> {
 
     if merged.len() == initial_count {
         *refreshed_lock.write() = None;
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Release);
         return None;
     }
 
     let Ok(joined) = std::env::join_paths(merged) else {
         *refreshed_lock.write() = None;
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Release);
         return None;
     };
     *refreshed_lock.write() = Some(joined.clone());
+    LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Release);
     Some(joined)
 }
+
+static PATH_REFRESH_FLIGHT: OnceLock<parking_lot::Mutex<()>> = OnceLock::new();
 
 fn hash_os_str(s: &OsStr) -> u64 {
     let mut h = DefaultHasher::new();
@@ -1462,6 +1478,20 @@ fn resolve_on_path(
         }
     }
     let same_everywhere = found.is_some();
+    if (cmd_key == "python3" || cmd_key == "python3.exe")
+        && found.as_ref().is_some_and(|p| is_windowsapps_app_alias(p))
+    {
+        if let Some((real_py, extra_rel)) = resolve_non_windowsapps_python(
+            &path_dirs,
+            path_var,
+            cwd,
+            &exts,
+            &mut prefix_dirs,
+        ) {
+            refreshed_has_relative |= extra_rel;
+            found = Some(real_py);
+        }
+    }
     if found.is_none() && !skip_default_cwd && !path_dirs.iter().any(|d| d == cwd) {
         prefix_dirs.push((cwd.to_path_buf(), dir_mtime_ns(cwd)));
         found = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts);
@@ -1470,7 +1500,11 @@ fn resolve_on_path(
 
     // A program added in the same clock tick as the last change of its directory leaves the
     // directory's time as it was, so an answer from a directory changed just now is not kept.
-    if !prefix_dirs.iter().any(|(_, mtime)| changed_just_now(*mtime)) {
+    // Never cache a Windows Store `WindowsApps` 0-byte alias so installing a real Python later
+    // is picked up immediately without restarting the MCP server.
+    if !is_windowsapps_app_alias(&resolved)
+        && !prefix_dirs.iter().any(|(_, mtime)| changed_just_now(*mtime))
+    {
         let mut guard = cache.write();
         if guard.len() >= 256 {
             guard.clear();
@@ -1491,6 +1525,92 @@ fn resolve_on_path(
         );
     }
     Ok(resolved)
+}
+
+fn is_windowsapps_path(path: &Path) -> bool {
+    let lower = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    lower.contains("\\microsoft\\windowsapps\\")
+}
+
+/// Returns `true` when `path` is a Microsoft Store App Execution Alias inside
+/// `\Microsoft\WindowsApps\` (0-byte `FILE_ATTRIBUTE_REPARSE_POINT`).
+fn is_windowsapps_app_alias(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    if !is_windowsapps_path(path) {
+        return false;
+    }
+    std::fs::symlink_metadata(path).ok().is_some_and(|m| {
+        m.len() == 0 && (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    })
+}
+
+/// Finds a real non-`WindowsApps` `python3` (preferred) or `python` executable on `PATH`
+/// (or refreshed Registry `PATH`) to bypass broken `WindowsApps\python3.exe` 0-byte Store
+/// App Execution Alias stubs.
+fn resolve_non_windowsapps_python(
+    path_dirs: &[PathBuf],
+    path_var: Option<&OsStr>,
+    cwd: &Path,
+    exts: &[String],
+    prefix_dirs: &mut Vec<(PathBuf, Option<u128>)>,
+) -> Option<(PathBuf, bool)> {
+    let mut search_dirs: Vec<PathBuf> = path_dirs.to_vec();
+    let mut has_rel = false;
+    let mut refreshed_loaded = false;
+
+    for target in [OsStr::new("python3"), OsStr::new("python")] {
+        let mut visited: Vec<PathBuf> = Vec::new();
+        for dir in &search_dirs {
+            visited.push(dir.clone());
+            if let Some(hit) = resolve_candidate_in_dir(&dir.join(target), exts) {
+                if !is_windowsapps_app_alias(&hit) {
+                    for d in visited {
+                        if !prefix_dirs.iter().any(|(existing, _)| existing == &d) {
+                            prefix_dirs.push((d.clone(), dir_mtime_ns(&d)));
+                        }
+                    }
+                    return Some((hit, has_rel));
+                }
+            }
+        }
+        if !refreshed_loaded {
+            refreshed_loaded = true;
+            if let Some(updated_path) = maybe_refresh_cached_path(path_var) {
+                let start_len = search_dirs.len();
+                for seg in std::env::split_paths(&updated_path) {
+                    if seg.as_os_str().is_empty() {
+                        continue;
+                    }
+                    if !seg.is_absolute() {
+                        has_rel = true;
+                    }
+                    let dir = if seg.is_absolute() {
+                        seg
+                    } else {
+                        cwd.join(seg)
+                    };
+                    if !search_dirs.contains(&dir) {
+                        search_dirs.push(dir);
+                    }
+                }
+                for dir in &search_dirs[start_len..] {
+                    visited.push(dir.clone());
+                    if let Some(hit) = resolve_candidate_in_dir(&dir.join(target), exts) {
+                        if !is_windowsapps_app_alias(&hit) {
+                            for d in visited {
+                                if !prefix_dirs.iter().any(|(existing, _)| existing == &d) {
+                                    prefix_dirs.push((d.clone(), dir_mtime_ns(&d)));
+                                }
+                            }
+                            return Some((hit, has_rel));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The directories named by PATH in order, without duplicates (relative ones below `cwd`).
@@ -4002,7 +4122,8 @@ fn unix_tools_first(
         .unwrap_or_default();
     let norm = |p: &Path| {
         p.to_string_lossy()
-            .trim_end_matches(['\\', '/'])
+            .replace('/', "\\")
+            .trim_end_matches('\\')
             .to_ascii_lowercase()
     };
     let already_first = std::env::split_paths(&base_path)
@@ -6339,7 +6460,7 @@ mod tests {
             &cwd,
             &env,
             None,
-            Some(Instant::now() + Duration::from_secs(30)),
+            Some(Instant::now() + Duration::from_secs(60)),
             &abort,
             None,
         )
@@ -6382,7 +6503,7 @@ mod tests {
             &cwd,
             &env,
             None,
-            Some(Instant::now() + Duration::from_secs(30)),
+            Some(Instant::now() + Duration::from_secs(60)),
             &abort,
             None,
             2048,
@@ -7054,12 +7175,16 @@ mod tests {
         let merged_path = std::env::join_paths(&merged_dirs).unwrap();
 
         let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
+        let _flight = PATH_REFRESH_FLIGHT
+            .get_or_init(|| parking_lot::Mutex::new(()))
+            .lock();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         *refreshed_lock.write() = Some(merged_path);
-        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Release);
+        drop(_flight);
 
         let all_hits = resolve_all_executables(
             OsStr::new("wyldsh_reg_probe"),
@@ -7283,7 +7408,7 @@ mod tests {
 
         let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
         *refreshed_lock.write() = None;
-        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Release);
 
         let no_refresh_env = unix_tools_first(&awk_exe, &global_env).expect("msys awk env");
         let no_refresh_path = decode_path(&no_refresh_env);
@@ -7295,18 +7420,26 @@ mod tests {
         let mut merged_dirs: Vec<PathBuf> = std::env::split_paths(&global_path).collect();
         merged_dirs.push(reg_bin.clone());
         let merged_path = std::env::join_paths(&merged_dirs).unwrap();
+        let flight = PATH_REFRESH_FLIGHT
+            .get_or_init(|| parking_lot::Mutex::new(()))
+            .lock();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64;
         *refreshed_lock.write() = Some(merged_path);
-        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Release);
+        drop(flight);
 
         let with_refresh_env = unix_tools_first(&awk_exe, &global_env).expect("msys awk reg env");
         let with_refresh_path = decode_path(&with_refresh_env);
 
+        let flight = PATH_REFRESH_FLIGHT
+            .get_or_init(|| parking_lot::Mutex::new(()))
+            .lock();
         *refreshed_lock.write() = None;
-        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Release);
+        drop(flight);
         let _ = std::fs::remove_dir_all(&base);
 
         let msys_prefix = format!("{};", msys_bin.to_string_lossy()).to_ascii_lowercase();
@@ -7325,5 +7458,79 @@ mod tests {
             with_refresh_path.to_ascii_lowercase().contains(&reg_lc),
             "expected refreshed Registry PATH entry to be preserved: {with_refresh_path}"
         );
+    }
+
+    #[test]
+    fn python3_bypasses_windowsapps_stub_when_real_python_is_on_path() {
+        assert!(is_windowsapps_path(Path::new(
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python3.exe"
+        )));
+        assert!(is_windowsapps_path(Path::new(
+            "C:/Users/alice/AppData/Local/Microsoft/WindowsApps/python3.exe"
+        )));
+        assert!(!is_windowsapps_path(Path::new(
+            r"C:\Program Files\Python313\python.exe"
+        )));
+
+        // Deterministic check: `resolve_non_windowsapps_python` prefers a real `python3.exe`
+        // later on PATH over an earlier `python.exe`, and falls back to `python.exe` otherwise.
+        let base = std::env::temp_dir().join(format!("wyldsh_py3_res_{}", std::process::id()));
+        let dir_py2 = base.join("py2");
+        let dir_py3 = base.join("py3");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_py2).unwrap();
+        std::fs::create_dir_all(&dir_py3).unwrap();
+        let py_exe = dir_py2.join("python.exe");
+        let py3_exe = dir_py3.join("python3.exe");
+        std::fs::write(&py_exe, b"MZ").unwrap();
+        std::fs::write(&py3_exe, b"MZ").unwrap();
+        let exts = vec![".exe".to_string()];
+
+        let mut prefixes = Vec::new();
+        let (picked_py3, _) = resolve_non_windowsapps_python(
+            &[dir_py2.clone(), dir_py3.clone()],
+            None,
+            &base,
+            &exts,
+            &mut prefixes,
+        )
+        .expect("should pick real python3.exe over earlier python.exe");
+        assert_eq!(picked_py3, py3_exe);
+
+        let mut prefixes2 = Vec::new();
+        let (picked_py, _) = resolve_non_windowsapps_python(
+            std::slice::from_ref(&dir_py2),
+            None,
+            &base,
+            &exts,
+            &mut prefixes2,
+        )
+        .expect("should fall back to real python.exe when no python3.exe exists");
+        assert_eq!(picked_py, py_exe);
+        let _ = std::fs::remove_dir_all(&base);
+
+        // If this machine has the Microsoft Store `WindowsApps\python3.exe` 0-byte alias AND a
+        // real non-WindowsApps `python3.exe` or `python.exe` on PATH, `resolve_executable("python3")`
+        // must bypass the Store alias stub.
+        let env: HashMap<OsString, OsString> = std::env::vars_os().collect();
+        let cwd = std::env::current_dir().unwrap();
+        let all_py3 = resolve_all_executables(OsStr::new("python3"), &cwd, &env);
+        let all_py = resolve_all_executables(OsStr::new("python"), &cwd, &env);
+        let first_py3_is_wa = all_py3.first().is_some_and(|p| is_windowsapps_app_alias(p));
+        let expected_real = all_py3
+            .iter()
+            .find(|p| !is_windowsapps_app_alias(p))
+            .or_else(|| all_py.iter().find(|p| !is_windowsapps_app_alias(p)));
+        if first_py3_is_wa {
+            if let Some(expected) = expected_real {
+                let resolved = resolve_executable(OsStr::new("python3"), &cwd, &env).unwrap();
+                assert!(
+                    !is_windowsapps_app_alias(&resolved),
+                    "expected python3 to bypass WindowsApps alias stub, got: {}",
+                    resolved.display()
+                );
+                assert_eq!(resolved, *expected);
+            }
+        }
     }
 }

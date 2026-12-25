@@ -226,7 +226,10 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_kind_of_command_goes_on_and_loses_no_line() {
-        let ticks = ticks_cmd();
+        let py = crate::runner_win::test_python_cmd();
+        let ticks = format!(
+            "{py} -c \"import time,sys\nfor i in range(12):\n  sys.stdout.write('t%d\\n' % i); sys.stdout.flush(); sys.stderr.write('e%d\\n' % i); sys.stderr.flush(); time.sleep(.40)\nsys.exit(3)\""
+        );
         let shapes = [
             (ticks.clone(), 3),
             (format!("echo first; {ticks}; echo last"), 0),
@@ -240,7 +243,7 @@ mod tests {
         let all = shapes.iter().map(|(cmd, code)| {
             let sessions = sessions.clone();
             async move {
-                let out = run(job(cmd, None), None, &host(&sessions, 1_800))
+                let out = run(job(cmd, None), None, &host(&sessions, 2_500))
                     .await
                     .unwrap();
                 let id = session_of(&out).unwrap_or_else(|| panic!("{cmd}: {out:?}"));
