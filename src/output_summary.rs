@@ -33,8 +33,9 @@ pub(crate) fn summarize_omitted_code_outline(
 
     let mut items: Vec<String> = Vec::new();
     let mut total_found = 0usize;
+    let code = builtins_code::mask_text_blocks(&ext, omitted_lines);
     for (idx, &raw) in omitted_lines.iter().enumerate() {
-        if !builtins_code::is_outline_line(&ext, raw) {
+        if !builtins_code::is_outline_line(&ext, code[idx]) {
             continue;
         }
         total_found += 1;
@@ -571,6 +572,46 @@ mod tests {
         assert!(summary.contains("omitted outline (2 symbols)"), "{summary}");
         assert!(summary.contains("L51: pub fn alpha"), "{summary}");
         assert!(summary.contains("L54: pub struct Beta"), "{summary}");
+    }
+
+    #[test]
+    fn summarizes_omitted_shell_powershell_and_toml_skipping_text_blocks() {
+        let sh = vec![
+            "cat <<EOF",
+            "fake_in_heredoc() {",
+            "EOF",
+            "real_fn() {",
+            "  echo ok",
+            "}",
+        ];
+        let sh_sum = summarize_omitted_code_outline(&sh, "deploy.sh", 10, 400).unwrap();
+        assert!(sh_sum.contains("omitted outline (1 symbols)"), "{sh_sum}");
+        assert!(sh_sum.contains("L13: real_fn() {"), "{sh_sum}");
+        assert!(!sh_sum.contains("fake_in_heredoc"), "{sh_sum}");
+
+        let ps = vec![
+            "$doc = @'",
+            "function Fake-Ps {",
+            "'@",
+            "Function Get-Real {",
+            "}",
+        ];
+        let ps_sum = summarize_omitted_code_outline(&ps, "build.ps1", 20, 400).unwrap();
+        assert!(ps_sum.contains("omitted outline (1 symbols)"), "{ps_sum}");
+        assert!(ps_sum.contains("L23: Function Get-Real {"), "{ps_sum}");
+        assert!(!ps_sum.contains("Fake-Ps"), "{ps_sum}");
+
+        let toml = vec![
+            "desc = \"\"\"",
+            "[fake_table]",
+            "\"\"\"",
+            "[real_table]",
+            "key = 1",
+        ];
+        let toml_sum = summarize_omitted_code_outline(&toml, "Cargo.toml", 30, 400).unwrap();
+        assert!(toml_sum.contains("omitted outline (1 symbols)"), "{toml_sum}");
+        assert!(toml_sum.contains("L33: [real_table]"), "{toml_sum}");
+        assert!(!toml_sum.contains("fake_table"), "{toml_sum}");
     }
 
     #[test]
