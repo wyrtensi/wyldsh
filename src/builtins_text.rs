@@ -4144,6 +4144,37 @@ pub(crate) const FOLD_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+/// `-3`, `-b3` and `-sb3` are the old way to write `-w3`.
+pub(crate) fn parse_fold(args: &[String]) -> Result<crate::args::ParsedArgs, String> {
+    let mut words = Vec::with_capacity(args.len() + 1);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            words.push(arg.clone());
+            words.extend(args.by_ref().cloned());
+            break;
+        }
+        let split = arg.strip_prefix('-').and_then(|rest| {
+            let at = rest.find(|c| !matches!(c, 'b' | 's'))?;
+            let (flags, width) = rest.split_at(at);
+            width
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then_some((flags, width))
+        });
+        match split {
+            Some((flags, width)) => {
+                if !flags.is_empty() {
+                    words.push(format!("-{flags}"));
+                }
+                words.push(format!("-w{width}"));
+            }
+            None => words.push(arg.clone()),
+        }
+    }
+    PosixArgParser::parse("fold", FOLD_SPECS, &words, ParseOptions::default())
+}
+
 pub(crate) fn run_fold_sync(
     args: &[String],
     cwd: &Path,
@@ -4152,7 +4183,7 @@ pub(crate) fn run_fold_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let parsed = match PosixArgParser::parse("fold", FOLD_SPECS, args, ParseOptions::default()) {
+    let parsed = match parse_fold(args) {
         Ok(p) => p,
         Err(e) => {
             let _ = stderr.write_line(&e);
@@ -8398,7 +8429,9 @@ pub(crate) fn awk_input(args: &[String]) -> AwkInput {
     if parsed.has("help") {
         return nothing;
     }
-    let has_program_file = !parsed.strs("progfile").is_empty();
+    let program_files = parsed.strs("progfile");
+    let has_program_file = !program_files.is_empty();
+    let program_is_input = program_files.iter().any(|f| *f == "-" || *f == "/dev/stdin");
     let positionals = parsed.into_positionals();
     let skipped = usize::from(!has_program_file);
     let operands = positionals.get(skipped..).unwrap_or_default();
@@ -8413,7 +8446,7 @@ pub(crate) fn awk_input(args: &[String]) -> AwkInput {
     };
     let mut files = operands.iter().filter(is_file).peekable();
     let has_files = files.peek().is_some();
-    if has_files && !files.any(|f| f == "-" || f == "/dev/stdin") {
+    if has_files && !program_is_input && !files.any(|f| f == "-" || f == "/dev/stdin") {
         return nothing;
     }
     if has_program_file {
@@ -8920,6 +8953,8 @@ mod tests {
             ("{print}", "v=1", true, false),
             ("{print}", "v=1 file", false, false),
             ("{print}", "file -", true, false),
+            ("-f", "/dev/stdin file", true, false),
+            ("-f", "prog file", false, false),
             ("{print; exit}", "file", false, false),
         ] {
             let mut args = vec![program.to_string()];

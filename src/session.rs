@@ -1273,6 +1273,29 @@ impl SessionManager {
     }
 
     #[cfg(test)]
+    pub fn start_with_root_env_opts(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        env: HashMap<OsString, OsString>,
+    ) -> Result<String, String> {
+        self.start_with_id_root_opts_cancel_cap(
+            None,
+            cmd,
+            cwd,
+            root,
+            wait_for,
+            timeout_ms,
+            None,
+            None,
+            Some(env),
+        )
+    }
+
+    #[cfg(test)]
     pub fn start_with_root_opts_cancel(
         &self,
         cmd: &str,
@@ -1305,6 +1328,7 @@ impl SessionManager {
             timeout_ms,
             cancel,
             max_output_bytes,
+            None,
         )
     }
 
@@ -1347,6 +1371,7 @@ impl SessionManager {
             timeout_ms,
             cancel,
             max_output_bytes,
+            None,
         )
     }
 
@@ -1361,6 +1386,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
+        env_override: Option<HashMap<OsString, OsString>>,
     ) -> Result<String, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
@@ -1401,7 +1427,7 @@ impl SessionManager {
 
         self.ensure_capacity_before_spawn()?;
 
-        let env = runner_win::cached_process_env();
+        let env = env_override.unwrap_or_else(runner_win::cached_process_env);
         let clean_root =
             root.map(|r| shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
         let launch =
@@ -5348,11 +5374,198 @@ mod tests {
     }
 
     #[test]
+    fn qa_r2_session_kill_never_triggers_next_write_and_subst_stderr_streams_live() {
+        let base = std::env::temp_dir().join(format!("wyldsh_sess_r2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        let data = base.join("data");
+
+        // Pass the leaf Python directory via host env (not `export PATH=...` inside the command)
+        // because wyldsh intentionally blocks `export PATH` under `--root`.
+        let host_env = runner_win::test_python_host_env();
+
+        // Confirm `--root` still refuses `export PATH=...` inside the fenced script.
+        {
+            let mgr = SessionManager::new();
+            let started = mgr
+                .start_with_root_env_opts(
+                    "export PATH=\"$PATH\"; echo AFTER_EXPORT",
+                    Some(&cwd),
+                    Some(&base),
+                    Some("@exit"),
+                    Some(5_000),
+                    host_env.clone(),
+                )
+                .expect("start blocked export PATH check");
+            assert!(
+                !started.contains("AFTER_EXPORT") && !started.contains("exited 0"),
+                "expected --root to block export PATH in session command: {started:?}"
+            );
+        }
+
+        // R2-P0-2: Kill and SessionManager::drop shutdown must publish cancellation before
+        // terminating children so the command following the killed child never overwrites `data`
+        // (12 consecutive trials: 9 via explicit kill, 3 via manager drop/shutdown).
+        let kill_cmd =
+            "for i in 1; do python -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done";
+        for trial in 0..12 {
+            let mgr = SessionManager::new();
+            std::fs::write(&data, b"KEEP\n").unwrap();
+            let started = mgr
+                .start_with_root_env_opts(
+                    kill_cmd,
+                    Some(&cwd),
+                    Some(&base),
+                    Some("123"),
+                    Some(5_000),
+                    host_env.clone(),
+                )
+                .expect("start compound session");
+            let id = started.split_whitespace().nth(1).unwrap().to_string();
+            assert!(
+                started.contains("123"),
+                "trial {trial}: wait_for did not observe 123: {started:?}"
+            );
+            assert_eq!(
+                std::fs::read(&data).unwrap(),
+                b"KEEP\n",
+                "trial {trial}: data changed before kill"
+            );
+            if trial % 4 == 3 {
+                drop(mgr);
+            } else {
+                mgr.kill(&id).expect("kill session");
+            }
+            assert_eq!(
+                std::fs::read(&data).unwrap(),
+                b"KEEP\n",
+                "trial {trial}: session kill/shutdown let next command overwrite data"
+            );
+        }
+
+        // R2-P1-3: Stderr inside `diff <(...)` and `"$(...)"` streams live in session mode
+        // well before a 3 s trailing sleep completes.
+        let mgr = SessionManager::new();
+        let t_ps = Instant::now();
+        let diff_cmd =
+            "diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)";
+        let s_ps = mgr
+            .start_with_root_env_opts(
+                diff_cmd,
+                Some(&cwd),
+                Some(&base),
+                Some("123"),
+                Some(5_000),
+                host_env.clone(),
+            )
+            .expect("start diff proc-sub session");
+        let ps_ms = t_ps.elapsed().as_millis();
+        let ps_id = s_ps.split_whitespace().nth(1).unwrap().to_string();
+        assert!(s_ps.contains("123"), "diff proc-sub stderr missing: {s_ps:?}");
+        let _ = mgr.kill(&ps_id);
+        assert!(
+            ps_ms < 2_000,
+            "diff proc-sub stderr waited for the 3s sleep instead of streaming live ({ps_ms}ms)"
+        );
+
+        let t_cs = Instant::now();
+        let subst_cmd =
+            "for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done";
+        let s_cs = mgr
+            .start_with_root_env_opts(
+                subst_cmd,
+                Some(&cwd),
+                Some(&base),
+                Some("123"),
+                Some(5_000),
+                host_env,
+            )
+            .expect("start cmd-subst session");
+        let cs_ms = t_cs.elapsed().as_millis();
+        let cs_id = s_cs.split_whitespace().nth(1).unwrap().to_string();
+        assert!(s_cs.contains("123"), "cmd-subst stderr missing: {s_cs:?}");
+        let _ = mgr.kill(&cs_id);
+        assert!(
+            cs_ms < 2_000,
+            "cmd-subst stderr waited for the 3s sleep instead of streaming live ({cs_ms}ms)"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qa_r3_worker_and_redirect_subst_cancel_never_overwrites_data() {
+        let base = std::env::temp_dir().join(format!("wyldsh_sess_r3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        let data = base.join("data");
+        let host_env = runner_win::test_python_host_env();
+
+        let cases = [
+            (
+                "pipeline_worker",
+                "for i in 1; do python -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done | cat",
+            ),
+            (
+                "diff_procsub_worker",
+                "diff <(python -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)'; echo yes > data) <(echo other)",
+            ),
+            (
+                "redirect_target_subst",
+                "for i in 1; do echo hi > \"$(echo data; python -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)')\"; done",
+            ),
+        ];
+
+        for (label, cmd) in cases {
+            for trial in 0..8 {
+                let mgr = SessionManager::new();
+                std::fs::write(&data, b"KEEP\n").unwrap();
+                let started = mgr
+                    .start_with_root_env_opts(
+                        cmd,
+                        Some(&cwd),
+                        Some(&base),
+                        Some("123"),
+                        Some(5_000),
+                        host_env.clone(),
+                    )
+                    .unwrap_or_else(|e| panic!("{label} trial {trial}: start failed: {e}"));
+                let id = started.split_whitespace().nth(1).unwrap().to_string();
+                assert!(
+                    started.contains("123"),
+                    "{label} trial {trial}: wait_for missed 123: {started:?}"
+                );
+                assert_eq!(
+                    std::fs::read(&data).unwrap(),
+                    b"KEEP\n",
+                    "{label} trial {trial}: data changed before cancel"
+                );
+                if trial % 4 == 3 {
+                    drop(mgr);
+                } else {
+                    mgr.kill(&id).expect("kill session");
+                }
+                assert_eq!(
+                    std::fs::read(&data).unwrap(),
+                    b"KEEP\n",
+                    "{label} trial {trial}: cancel let command write or truncate data"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn direct_session_is_running_until_its_last_helper_is_gone() {
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!("{py} -I helper_main.py");
         for inherited in [false, true] {
             let fx = HelperFixture::new(&format!("helper_direct_{inherited}"), inherited);
             let mgr = SessionManager::new();
-            let id = fx.start(&mgr, "python -I helper_main.py");
+            let id = fx.start(&mgr, &cmd);
             let shared = session_shared(&mgr, &id);
             wait_state(&shared, "main exit", |st| st.main_exit.is_some());
             let job = lock_unpoisoned(&shared.0).job.clone().unwrap();
@@ -5387,6 +5600,71 @@ mod tests {
             wait_state(&shared, "session exit", |st| st.exited);
             assert_eq!(runner_win::active_process_count(&job), Some(0));
             assert!(mgr.list().unwrap().contains("exited 5"));
+        }
+    }
+
+    #[test]
+    fn ending_a_session_leaves_no_helper_behind() {
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!("{py} -I helper_main.py");
+        for how in ["kill", "drop", "blocked write"] {
+            let fx = HelperFixture::new(&format!("helper_end_{}", how.replace(' ', "_")), false);
+            let mgr = Arc::new(SessionManager::new());
+            let id = fx.start(&mgr, &cmd);
+            let shared = session_shared(&mgr, &id);
+            wait_state(&shared, "main exit", |st| st.main_exit.is_some());
+            let job = lock_unpoisoned(&shared.0).job.clone().unwrap();
+            assert!(runner_win::live_helper_count(&job) > 0);
+            match how {
+                "drop" => drop(mgr),
+                "kill" => {
+                    let out = mgr.kill(&id).unwrap();
+                    assert!(out.contains("killed]"), "{out}");
+                }
+                _ => {
+                    let (m, i) = (mgr.clone(), id.clone());
+                    let writer = thread::spawn(move || m.write(&i, &"x".repeat(1 << 20)));
+                    thread::sleep(Duration::from_millis(100));
+                    mgr.kill(&id).unwrap();
+                    assert!(writer.join().unwrap().is_err());
+                }
+            }
+            assert_eq!(runner_win::active_process_count(&job), Some(0), "{how}");
+        }
+    }
+
+    #[test]
+    fn script_session_exits_only_after_a_steps_helper_is_gone() {
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!(
+            "true; FASTSH_TEST_HELPER_END_PAUSE_MS=400 {py} -I helper_main.py; echo AFTER $?"
+        );
+        for inherited in [false, true] {
+            let fx = HelperFixture::new(&format!("helper_script_{inherited}"), inherited);
+            let mgr = SessionManager::new();
+            // The pause holds the step between the main process's exit and the helper's end.
+            let id = fx.start(&mgr, &cmd);
+            let shared = session_shared(&mgr, &id);
+            let job = {
+                let sessions = lock_unpoisoned(&mgr.sessions);
+                let jobs = lock_unpoisoned(&sessions[&id].active_jobs);
+                jobs.first().cloned().expect("step still owns its job")
+            };
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_millis(250) {
+                assert!(!lock_unpoisoned(&shared.0).exited);
+                assert!(mgr.list().unwrap().contains("running"));
+                assert!(runner_win::live_helper_count(&job) > 0);
+                thread::sleep(Duration::from_millis(10));
+            }
+            if inherited {
+                // The helper still holds the output pipes, so the step waits for it.
+                fx.release();
+            }
+            wait_state(&shared, "session exit", |st| st.exited);
+            assert_eq!(runner_win::active_process_count(&job), Some(0));
+            let out = mgr.read_opts(&id, Some(1_000), None, None).unwrap();
+            assert!(out.contains("AFTER 5") && out.contains("exited 0"), "{out}");
         }
     }
 

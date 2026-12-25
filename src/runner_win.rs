@@ -3974,6 +3974,41 @@ pub fn spawn_cmd_raw(
     spawn_win32_process(&comspec, cmdline_w, cwd, env)
 }
 
+/// The environment for an MSYS `awk` or `perl`, which start their commands with an `sh` that looks
+/// for `sort` and `ls` on PATH alone. The tools beside the program come first, as in Git Bash:
+/// Windows has its own `sort`.
+fn unix_tools_first(
+    program: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Option<HashMap<OsString, OsString>> {
+    let stem = program.file_stem()?.to_str()?.to_ascii_lowercase();
+    if !["awk", "gawk", "perl"].contains(&stem.as_str()) {
+        return None;
+    }
+    let tools = program.parent()?;
+    if !tools.join("msys-2.0.dll").is_file() {
+        return None;
+    }
+    let mut changed = env.clone();
+    let key = env
+        .keys()
+        .find(|k| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| OsString::from("PATH"));
+    // Preserve any live Registry PATH refresh when `env` uses the process default PATH, while
+    // still keeping MSYS `usr/bin` ahead of Windows tools like `sort.exe`.
+    let base_path = refreshed_path_override_for_env(env)
+        .or_else(|| changed.get(&key).cloned())
+        .unwrap_or_default();
+    let mut dirs = tools.as_os_str().to_os_string();
+    if !base_path.is_empty() {
+        dirs.push(";");
+        dirs.push(&base_path);
+    }
+    changed.insert(key, dirs);
+    Some(changed)
+}
+
 struct ChildStdioHandles {
     stdin_read: OwnedHandle,
     stdout_write: OwnedHandle,
@@ -4044,7 +4079,7 @@ fn spawn_into_job_with_stdio(
         );
         Cow::Owned(cloned)
     } else {
-        Cow::Borrowed(env)
+        unix_tools_first(actual_prog, env).map_or(Cow::Borrowed(env), Cow::Owned)
     };
 
     let app_w = to_wide_null(actual_prog.as_os_str());
@@ -5869,6 +5904,88 @@ fn compute_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
 }
 
 #[cfg(test)]
+fn resolved_test_python_exe() -> Option<&'static str> {
+    use std::os::windows::process::CommandExt;
+
+    static EXE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    EXE.get_or_init(|| {
+        std::process::Command::new("python")
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["-I", "-c", "import sys; print(sys.executable)"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file())
+    })
+    .as_deref()
+}
+
+/// Resolves `python` to its leaf interpreter (`sys.executable`) once per test process,
+/// shell-quoted if needed, so Job Object helper/kill tests keep passing when `PATH` points to
+/// a Microsoft Store App Execution Alias or `PythonManager` shim (#204).
+///
+/// Probing `sys.executable` directly bypasses multi-hop redirectors (e.g. `WindowsApps\python.exe`
+/// -> `PythonManager\python.exe` -> `pythoncore\python.exe`) where resolving `IO_REPARSE_TAG_APPEXECLINK`
+/// once is not enough. Falls back to `"python"` if probing fails.
+#[cfg(test)]
+pub(crate) fn test_python_cmd() -> &'static str {
+    static CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CMD.get_or_init(|| match resolved_test_python_exe() {
+        Some(exe) => format_test_exe_for_shell(exe),
+        None => "python".to_string(),
+    })
+}
+
+/// Host process environment with the leaf Python directory prepended to `PATH` ahead of
+/// `%LOCALAPPDATA%\Microsoft\WindowsApps`.
+///
+/// `--root`-fenced commands in wyldsh intentionally block `export PATH=...` inside shell scripts
+/// (`is_blocked_root_env_var`), so `--root`-fenced session tests pass this host `env` instead of
+/// injecting `export PATH=...` into the fenced command.
+#[cfg(test)]
+pub(crate) fn test_python_host_env() -> HashMap<OsString, OsString> {
+    let base = cached_process_env();
+    let Some(dir) = resolved_test_python_exe().and_then(|exe| Path::new(exe).parent()) else {
+        return base;
+    };
+    prepend_dir_to_env_path(&base, dir)
+}
+
+#[cfg(test)]
+fn prepend_dir_to_env_path(
+    env: &HashMap<OsString, OsString>,
+    dir: &Path,
+) -> HashMap<OsString, OsString> {
+    let mut changed = env.clone();
+    let key = env
+        .keys()
+        .find(|k| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| OsString::from("PATH"));
+    let mut new_path = dir.as_os_str().to_os_string();
+    if let Some(existing) = changed.get(&key) {
+        if !existing.is_empty() {
+            new_path.push(";");
+            new_path.push(existing);
+        }
+    }
+    changed.insert(key, new_path);
+    changed
+}
+
+#[cfg(test)]
+fn format_test_exe_for_shell(exe: &str) -> String {
+    let posix = exe.replace('\\', "/");
+    if posix.contains([' ', '\t', '\'', '"', '(', ')', '&', ';', '$']) {
+        format!("'{}'", posix.replace('\'', "'\\''"))
+    } else {
+        posix
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -7088,6 +7205,107 @@ mod tests {
         assert!(
             !argv.is_empty() && !argv[0].is_empty(),
             "expected non-empty argv[0], got cmdline={cmdline:?}"
+        );
+    }
+
+    #[test]
+    fn format_test_exe_for_shell_handles_spaces_and_backslashes() {
+        assert_eq!(
+            format_test_exe_for_shell(r"C:\Python312\python.exe"),
+            "C:/Python312/python.exe"
+        );
+        assert_eq!(
+            format_test_exe_for_shell(r"C:\Program Files\Python 3.12\python.exe"),
+            "'C:/Program Files/Python 3.12/python.exe'"
+        );
+        let mut env = HashMap::new();
+        env.insert(
+            OsString::from("Path"),
+            OsString::from(r"C:\Windows\System32"),
+        );
+        let updated = prepend_dir_to_env_path(&env, Path::new(r"C:\Program Files\Python 3.12"));
+        assert_eq!(
+            updated.get(OsStr::new("Path")).and_then(|v| v.to_str()),
+            Some(r"C:\Program Files\Python 3.12;C:\Windows\System32")
+        );
+    }
+
+    #[test]
+    fn unix_tools_first_prepends_msys_dir_with_and_without_refreshed_registry_path() {
+        let _guard = PATH_REFRESH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("wyldsh_msys_path_{}", std::process::id()));
+        let msys_bin = base.join("usr_bin");
+        let reg_bin = base.join("reg_bin");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&msys_bin).unwrap();
+        std::fs::create_dir_all(&reg_bin).unwrap();
+        let awk_exe = msys_bin.join("gawk.exe");
+        let non_msys_exe = reg_bin.join("gawk.exe");
+        std::fs::write(&awk_exe, b"MZ").unwrap();
+        std::fs::write(&non_msys_exe, b"MZ").unwrap();
+        std::fs::write(msys_bin.join("msys-2.0.dll"), b"MZ").unwrap();
+
+        let global_env = cached_process_env();
+        let global_path = global_env
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+
+        // Non-MSYS executable (no sibling msys-2.0.dll) returns None.
+        assert!(unix_tools_first(&non_msys_exe, &global_env).is_none());
+
+        let decode_path = |env: &HashMap<OsString, OsString>| -> String {
+            let block = build_env_block_cached(env);
+            let decoded = String::from_utf16_lossy(&block);
+            decoded
+                .split('\0')
+                .find(|entry| entry.len() >= 5 && entry[..5].eq_ignore_ascii_case("PATH="))
+                .map(|entry| entry[5..].to_string())
+                .unwrap_or_default()
+        };
+
+        let refreshed_lock = REFRESHED_PATH.get_or_init(|| parking_lot::RwLock::new(None));
+        *refreshed_lock.write() = None;
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+
+        let no_refresh_env = unix_tools_first(&awk_exe, &global_env).expect("msys awk env");
+        let no_refresh_path = decode_path(&no_refresh_env);
+
+        let mut merged_dirs: Vec<PathBuf> = std::env::split_paths(&global_path).collect();
+        merged_dirs.push(reg_bin.clone());
+        let merged_path = std::env::join_paths(&merged_dirs).unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        *refreshed_lock.write() = Some(merged_path);
+        LAST_PATH_REFRESH_MS.store(now_ms, Ordering::Relaxed);
+
+        let with_refresh_env = unix_tools_first(&awk_exe, &global_env).expect("msys awk reg env");
+        let with_refresh_path = decode_path(&with_refresh_env);
+
+        *refreshed_lock.write() = None;
+        LAST_PATH_REFRESH_MS.store(0, Ordering::Relaxed);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let msys_prefix = format!("{};", msys_bin.to_string_lossy()).to_ascii_lowercase();
+        let reg_lc = reg_bin.to_string_lossy().to_ascii_lowercase();
+        assert!(
+            no_refresh_path.to_ascii_lowercase().starts_with(&msys_prefix),
+            "expected MSYS usr/bin first without registry refresh: {no_refresh_path}"
+        );
+        assert!(
+            with_refresh_path
+                .to_ascii_lowercase()
+                .starts_with(&msys_prefix),
+            "expected MSYS usr/bin first even with refreshed Registry PATH: {with_refresh_path}"
+        );
+        assert!(
+            with_refresh_path.to_ascii_lowercase().contains(&reg_lc),
+            "expected refreshed Registry PATH entry to be preserved: {with_refresh_path}"
         );
     }
 }

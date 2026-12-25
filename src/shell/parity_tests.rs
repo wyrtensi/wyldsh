@@ -578,6 +578,42 @@ f
 async fn programs_match_bash() {
     let cases = [
         (
+            r#"printf 'aa\nab\nbb\n' >f; grep '\(a\)\1' f; grep -E '(.)\1' f; grep -cE -e '(b)\1' f; egrep '(a)\1' <f; grep -F '\1' f; echo $?"#,
+            r#"aa
+aa
+bb
+1
+aa
+1
+"#,
+            0,
+        ),
+        (
+            r#"echo abcdefg | fold -b3; echo; echo abcdefg | fold -4; echo; echo 'ab cd ef' | fold -sb4"#,
+            r#"abc
+def
+g
+
+abcd
+efg
+
+ab 
+cd 
+ef
+"#,
+            0,
+        ),
+        (
+            r#"mkdir -p p/q; cd p/q; echo "${PWD##*/}"; x=${PWD%/*}; echo "${x##*/}"; y=${PWD//\//|}; echo "${y##*|}"; [[ ${PWD#*/} != "$PWD" ]]; echo $?; cd ..; echo "${OLDPWD##*/}""#,
+            r#"q
+p
+q
+0
+q
+"#,
+            0,
+        ),
+        (
             r#"grep() { echo own; }; echo abc >f; egrep 'a|x' f; fgrep z f; echo $?; echo a.b | fgrep .; grep; type grep | head -1"#,
             r#"abc
 1
@@ -636,6 +672,25 @@ hi
 0
 a
 b
+"#,
+            0,
+        ),
+        (
+            r#"printf 'b\na\n' | awk '{print | "sort"}'; awk 'BEGIN{system("printf \"d\\nc\\n\" | sort | head -n 1"); "basename a/b" | getline x; print x}'; perl -e 'print `basename c/d`'"#,
+            r#"a
+b
+c
+b
+d
+"#,
+            0,
+        ),
+        (
+            r#"printf 'x\ny\n' >f; awk -f /dev/stdin f <<< '{print NR, $0}'; echo '{print $0 "!"}' | awk -f - f"#,
+            r#"1 x
+2 y
+x!
+y!
 "#,
             0,
         ),
