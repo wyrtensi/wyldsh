@@ -676,7 +676,7 @@ b
             0,
         ),
         (
-            r#"printf 'b\na\n' | awk '{print | "sort"}'; awk 'BEGIN{system("printf \"d\\nc\\n\" | sort | head -n 1"); "basename a/b" | getline x; print x}'; perl -e 'print `basename c/d`'"#,
+            r#"printf 'b\na\n' | awk '{print | "sort"}'; awk 'BEGIN{system("printf \"d\\nc\\n\" | sort | head -n 1"); "basename a/b" | getline x; print x}'; perl -e 'binmode STDOUT; my $x = `basename c/d`; $x =~ s/\r\n/\n/g; print $x'"#,
             r#"a
 b
 c
