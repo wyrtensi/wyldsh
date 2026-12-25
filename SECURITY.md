@@ -34,17 +34,19 @@
 
 ## Verifying Releases & SmartScreen
 
-Release binaries compile on GitHub Actions via [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt`. Because they are not Authenticode-signed, SmartScreen may prompt once — verify the checksum or build locally with `--locked`:
+Release binaries compile on GitHub Actions via [`.github/workflows/release.yml`](.github/workflows/release.yml) with `SHA256SUMS.txt` and GitHub build provenance attestations (`actions/attest-build-provenance@v2`). Because they are not Authenticode-signed, SmartScreen may prompt once — verify the checksum and attestation or build locally with `--locked`:
 
 ```powershell
 Get-FileHash .\wyldsh-windows-x86_64.exe -Algorithm SHA256
+# Optional: verify GitHub build provenance attestation
+gh attestation verify .\wyldsh-windows-x86_64.exe --repo wyrtensi/wyldsh
 # or build locally:
 cargo test --locked; cargo build --release --locked
 ```
 
 ### Antivirus / Behavioral Heuristics (False Positives)
 
-Unsigned Windows executables that launch child processes suspended (`CREATE_SUSPENDED`), attach them to a Win32 Job Object (`KILL_ON_JOB_CLOSE`), and inspect surviving child PIDs during cleanup (`src/runner_win.rs`) can occasionally trigger heuristic warnings in strict behavioral AV monitors. Verify the `SHA256SUMS.txt` digest or build directly from source with `cargo build --release --locked`.
+Unsigned Windows executables that launch child processes suspended (`CREATE_SUSPENDED`), attach them to a Win32 Job Object (`KILL_ON_JOB_CLOSE`), and inspect surviving child PIDs during cleanup (`src/runner_win.rs`) can occasionally trigger heuristic warnings in strict behavioral AV monitors. Verify the `SHA256SUMS.txt` digest and GitHub build provenance attestation, or build directly from source with `cargo build --release --locked`.
 
 ---
 
