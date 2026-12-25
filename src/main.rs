@@ -1072,7 +1072,7 @@ impl WyldshMcp {
             .unwrap_or_else(|| self.default_batch_cap_for_jobs(&budget_client, &jobs));
         if jobs.is_empty() {
             let msg = output::cap_strict_envelope(
-                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".to_string(),
+                "run_batch: provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".to_string(),
                 budget,
             );
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
@@ -1326,12 +1326,316 @@ impl WyldshMcp {
     }
 }
 
+fn describe_json_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => format!("boolean `{b}`"),
+        serde_json::Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                format!("integer `{n}`")
+            } else {
+                format!("number `{n}`")
+            }
+        }
+        serde_json::Value::String(_) => "string".to_string(),
+        serde_json::Value::Array(_) => "array".to_string(),
+        serde_json::Value::Object(_) => "object".to_string(),
+    }
+}
+
+fn format_job_id_for_label(id: &str) -> std::borrow::Cow<'_, str> {
+    const MAX_ID_CHARS: usize = 64;
+    match id.char_indices().nth(MAX_ID_CHARS) {
+        Some((byte_idx, _)) => std::borrow::Cow::Owned(format!("{}...", &id[..byte_idx])),
+        None => std::borrow::Cow::Borrowed(id),
+    }
+}
+
+fn check_opt_str(obj: &rmcp::model::JsonObject, field: &str, prefix: &str) -> Option<String> {
+    let val = obj.get(field)?;
+    if val.is_null() || val.is_string() {
+        None
+    } else {
+        Some(format!(
+            "{prefix}: parameter `{field}` must be a string (got {})",
+            describe_json_value(val)
+        ))
+    }
+}
+
+fn check_opt_bool(obj: &rmcp::model::JsonObject, field: &str, prefix: &str) -> Option<String> {
+    let val = obj.get(field)?;
+    if val.is_null() || val.is_boolean() {
+        None
+    } else {
+        Some(format!(
+            "{prefix}: parameter `{field}` must be a boolean (got {})",
+            describe_json_value(val)
+        ))
+    }
+}
+
+fn check_opt_u64(obj: &rmcp::model::JsonObject, field: &str, prefix: &str) -> Option<String> {
+    let val = obj.get(field)?;
+    if val.is_null() || val.as_u64().is_some() {
+        None
+    } else {
+        Some(format!(
+            "{prefix}: parameter `{field}` must be a non-negative integer (got {})",
+            describe_json_value(val)
+        ))
+    }
+}
+
+fn check_opt_usize(obj: &rmcp::model::JsonObject, field: &str, prefix: &str) -> Option<String> {
+    let val = obj.get(field)?;
+    if val.is_null()
+        || val
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .is_some()
+    {
+        None
+    } else {
+        Some(format!(
+            "{prefix}: parameter `{field}` must be a non-negative integer (got {})",
+            describe_json_value(val)
+        ))
+    }
+}
+
+fn check_opt_str_array(obj: &rmcp::model::JsonObject, field: &str, prefix: &str) -> Option<String> {
+    let val = obj.get(field)?;
+    if val.is_null() {
+        return None;
+    }
+    let Some(arr) = val.as_array() else {
+        return Some(format!(
+            "{prefix}: parameter `{field}` must be an array of strings (got {})",
+            describe_json_value(val)
+        ));
+    };
+    for (idx, item) in arr.iter().enumerate() {
+        if !item.is_string() {
+            return Some(format!(
+                "{prefix}: `{field}[{idx}]` must be a string (got {})",
+                describe_json_value(item)
+            ));
+        }
+    }
+    None
+}
+
+fn check_required_cmd(obj: &rmcp::model::JsonObject, prefix: &str) -> Option<String> {
+    match obj.get("cmd") {
+        None | Some(serde_json::Value::Null) => {
+            if let Some(syn) = ["command", "script", "shell"]
+                .into_iter()
+                .find(|k| obj.contains_key(*k))
+            {
+                Some(format!(
+                    "{prefix}: missing required parameter `cmd` (string; got `{syn}` instead)"
+                ))
+            } else {
+                Some(format!("{prefix}: missing required parameter `cmd` (string)"))
+            }
+        }
+        Some(val) if val.is_string() => None,
+        Some(val) => Some(format!(
+            "{prefix}: parameter `cmd` must be a string (got {})",
+            describe_json_value(val)
+        )),
+    }
+}
+
+/// Validates MCP tool arguments before `rmcp`'s generic serde deserialization (#273).
+///
+/// Returning actionable messages here names the tool, parameter path, common synonyms
+/// (`command`/`script`/`shell` instead of `cmd`), and 0-based `jobs[i]` index/id without adding
+/// `anyOf`/`oneOf` keywords to `tools/list` schemas (which strict validators reject per #209).
+/// Explicit `null` values on optional fields remain accepted as omitted.
+fn validate_tool_call_args(
+    tool_name: &str,
+    arguments: Option<&rmcp::model::JsonObject>,
+) -> Option<String> {
+    let empty = rmcp::model::JsonObject::new();
+    let obj = arguments.unwrap_or(&empty);
+    match tool_name {
+        "run" => {
+            if let Some(err) = check_required_cmd(obj, "run") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_str(obj, "cwd", "run") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_u64(obj, "timeout_ms", "run") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_bool(obj, "compact", "run") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_usize(obj, "max_output_bytes", "run") {
+                return Some(err);
+            }
+            None
+        }
+        "run_batch" => {
+            if let Some(err) = check_opt_str_array(obj, "cmds", "run_batch") {
+                return Some(err);
+            }
+            if let Some(jobs_val) = obj.get("jobs") {
+                if !jobs_val.is_null() {
+                    let Some(jobs_arr) = jobs_val.as_array() else {
+                        return Some(format!(
+                            "run_batch: parameter `jobs` must be an array of job objects (got {})",
+                            describe_json_value(jobs_val)
+                        ));
+                    };
+                    for (idx, item) in jobs_arr.iter().enumerate() {
+                        let Some(job_obj) = item.as_object() else {
+                            return Some(format!(
+                                "run_batch: jobs[{idx}] must be an object (got {})",
+                                describe_json_value(item)
+                            ));
+                        };
+                        let label = match job_obj
+                            .get("id")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(id) => format!(
+                                "run_batch: jobs[{idx}] (id \"{}\")",
+                                format_job_id_for_label(id)
+                            ),
+                            None => format!("run_batch: jobs[{idx}]"),
+                        };
+                        if let Some(err) = check_required_cmd(job_obj, &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_opt_str(job_obj, "id", &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_opt_str(job_obj, "cwd", &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_opt_u64(job_obj, "timeout_ms", &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_opt_str_array(job_obj, "after", &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_opt_str_array(job_obj, "after_any", &label) {
+                            return Some(err);
+                        }
+                        if let Some(err) = check_opt_usize(job_obj, "reserve_output_bytes", &label)
+                        {
+                            return Some(err);
+                        }
+                    }
+                }
+            }
+            if let Some(err) = check_opt_str(obj, "cwd", "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_u64(obj, "timeout_ms", "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_usize(obj, "max_concurrency", "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_usize(obj, "max_output_bytes", "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_bool(obj, "compact", "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_opt_bool(obj, "fail_fast", "run_batch") {
+                return Some(err);
+            }
+            None
+        }
+        "session" => {
+            match obj.get("action") {
+                None | Some(serde_json::Value::Null) => {
+                    return Some(
+                        "session: missing required parameter `action` (start, read, write, restart, kill, or list)"
+                            .to_string(),
+                    );
+                }
+                Some(val) if !val.is_string() => {
+                    return Some(format!(
+                        "session: parameter `action` must be a string (got {})",
+                        describe_json_value(val)
+                    ));
+                }
+                _ => {}
+            }
+            for field in ["id", "cmd", "cwd", "input", "wait_for", "match", "exclude"] {
+                if let Some(err) = check_opt_str(obj, field, "session") {
+                    return Some(err);
+                }
+            }
+            for field in ["wait_ms", "timeout_ms"] {
+                if let Some(err) = check_opt_u64(obj, field, "session") {
+                    return Some(err);
+                }
+            }
+            if let Some(err) = check_opt_bool(obj, "peek", "session") {
+                return Some(err);
+            }
+            for field in ["tail_lines", "max_output_bytes"] {
+                if let Some(err) = check_opt_usize(obj, field, "session") {
+                    return Some(err);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for WyldshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Windows POSIX/Bash scripts: for/if/while/until/case, functions, heredocs, arrays, diff <(...), pipefail; PowerShell cmdlets & ps: via warm pool; ls omits total. Parallel: run_batch (cwd+cmds or jobs DAG). Over 2 min: session start, read wait_for=@exit timeout_ms<=170000. Built-ins: rg --counts, fd --max-results N, outline, slice file#symbol, fetch, @N spills.",
         )
+    }
+
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        let budget_client = self.budget_client_for(&context);
+        let err_budget = match self.session_cap(&budget_client, None) {
+            0 => output::ANTIGRAVITY_RUN_MTU_BYTES,
+            b => b.min(output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES),
+        };
+        // Validate before `rmcp` deserializes `Parameters<T>` so agents get tool- and job-scoped
+        // errors instead of raw serde messages (#273).
+        if let Some(msg) = validate_tool_call_args(&request.name, request.arguments.as_ref()) {
+            let msg = output::cap_strict_envelope(msg, err_budget);
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]).into());
+        }
+        let tool_name = request.name.clone();
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        let res = self.tool_router.call(tcc).await?;
+        // Safety net: if any future parameter still trips serde deserialization, keep the tool name.
+        if let rmcp::model::CallToolResponse::Complete(mut result) = res {
+            if result.is_error == Some(true) {
+                if let Some(ContentBlock::Text(text)) = result.content.first_mut() {
+                    if text.text.starts_with("failed to deserialize parameters:") {
+                        text.text = output::cap_strict_envelope(
+                            format!("{tool_name}: {}", text.text),
+                            err_budget,
+                        );
+                    }
+                }
+            }
+            return Ok(result.into());
+        }
+        Ok(res)
     }
 
     async fn initialize(
@@ -4195,5 +4499,129 @@ mod tests {
             .unwrap()
             .id
             .is_none());
+    }
+
+    #[test]
+    fn validate_tool_call_args_reports_tool_field_and_job_index_issue273() {
+        use serde_json::json;
+        let check = |tool: &str, val: serde_json::Value| {
+            let map = val.as_object().cloned();
+            validate_tool_call_args(tool, map.as_ref())
+        };
+
+        // run: missing cmd, synonym key, wrong type
+        assert_eq!(
+            check("run", json!({})).as_deref(),
+            Some("run: missing required parameter `cmd` (string)")
+        );
+        assert_eq!(
+            check("run", json!({"command": "echo hi"})).as_deref(),
+            Some("run: missing required parameter `cmd` (string; got `command` instead)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": 123})).as_deref(),
+            Some("run: parameter `cmd` must be a string (got integer `123`)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": "echo hi", "timeout_ms": -5})).as_deref(),
+            Some("run: parameter `timeout_ms` must be a non-negative integer (got integer `-5`)")
+        );
+        assert!(check(
+            "run",
+            json!({"cmd": "echo hi", "cwd": null, "timeout_ms": null, "compact": null, "max_output_bytes": null})
+        )
+        .is_none());
+
+        // run_batch: missing cmd on job[2] with id "c", missing cmd without id, bad cmds element
+        assert_eq!(
+            check(
+                "run_batch",
+                json!({"jobs": [{"id": "a", "cmd": "echo ok"}, {"id": "b", "cmd": "echo ok"}, {"id": "c"}]})
+            )
+            .as_deref(),
+            Some("run_batch: jobs[2] (id \"c\"): missing required parameter `cmd` (string)")
+        );
+        assert_eq!(
+            check("run_batch", json!({"jobs": [{"command": "echo ok"}]})).as_deref(),
+            Some("run_batch: jobs[0]: missing required parameter `cmd` (string; got `command` instead)")
+        );
+        assert_eq!(
+            check("run_batch", json!({"cmds": ["echo ok", 42]})).as_deref(),
+            Some("run_batch: `cmds[1]` must be a string (got integer `42`)")
+        );
+        assert!(check(
+            "run_batch",
+            json!({"cmds": null, "jobs": [{"cmd": "echo ok", "id": null, "after": null}]})
+        )
+        .is_none());
+
+        // Oversized jobs[i].id is truncated cleanly to <= 64 chars + "..." so wire budget cannot blow up
+        let huge_id = "x".repeat(12_000);
+        let huge_err = check("run_batch", json!({"jobs": [{"id": huge_id}]})).unwrap();
+        let expected_prefix = format!("run_batch: jobs[0] (id \"{}...\"): missing required parameter `cmd` (string)", "x".repeat(64));
+        assert_eq!(huge_err, expected_prefix);
+
+        // session: missing action (with wyldsh `restart`), wrong action type, wyldsh extra params
+        assert_eq!(
+            check("session", json!({})).as_deref(),
+            Some("session: missing required parameter `action` (start, read, write, restart, kill, or list)")
+        );
+        assert_eq!(
+            check("session", json!({"action": 1})).as_deref(),
+            Some("session: parameter `action` must be a string (got integer `1`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "id": "s1", "match": 42})).as_deref(),
+            Some("session: parameter `match` must be a string (got integer `42`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "id": "s1", "exclude": true})).as_deref(),
+            Some("session: parameter `exclude` must be a string (got boolean `true`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "id": "s1", "peek": "yes"})).as_deref(),
+            Some("session: parameter `peek` must be a boolean (got string)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "id": "s1", "tail_lines": -1})).as_deref(),
+            Some("session: parameter `tail_lines` must be a non-negative integer (got integer `-1`)")
+        );
+        assert!(check(
+            "session",
+            json!({"action": "list", "id": null, "match": null, "exclude": null, "peek": null, "tail_lines": null})
+        )
+        .is_none());
+    }
+
+    #[tokio::test]
+    async fn mcp_call_tool_returns_actionable_validation_errors_over_jsonrpc() {
+        let messages = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"antigravity","version":"1"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"command":"echo hi"}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":[]}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session","arguments":{}}}"#,
+        ];
+        let (responses, _) = run_mcp_client_attribution_test("validation_errors_273", &messages).await;
+        let run_resp = responses.iter().find(|r| r["id"] == 2).unwrap();
+        assert_eq!(run_resp["result"]["isError"], true);
+        assert_eq!(
+            run_resp["result"]["content"][0]["text"].as_str(),
+            Some("run: missing required parameter `cmd` (string; got `command` instead)")
+        );
+        let batch_resp = responses.iter().find(|r| r["id"] == 3).unwrap();
+        assert_eq!(batch_resp["result"]["isError"], true);
+        assert!(
+            batch_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("run_batch: provide `cmds` or `jobs` (must not be empty)")
+        );
+        let sess_resp = responses.iter().find(|r| r["id"] == 4).unwrap();
+        assert_eq!(sess_resp["result"]["isError"], true);
+        assert_eq!(
+            sess_resp["result"]["content"][0]["text"].as_str(),
+            Some("session: missing required parameter `action` (start, read, write, restart, kill, or list)")
+        );
     }
 }
