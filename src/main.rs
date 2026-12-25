@@ -1256,9 +1256,11 @@ impl WyldshMcp {
                     sessions.kill_cap(id, Some(session_cap))
                 }
                 "list" => sessions.list_cap(Some(session_cap)),
-                other => Err(format!(
-                    "unknown session action '{other}' (expected start, read, write, kill, list, or restart)"
-                )),
+                other => Err(session_action_hint(other).unwrap_or_else(|| {
+                    format!(
+                        "unknown session action '{other}' (expected start, read, write, kill, list, or restart)"
+                    )
+                })),
             }
         })
         .await;
@@ -1473,6 +1475,25 @@ const COMMON_TYPO_SYNONYMS: &[(&str, &str, &str)] = &[
     ("working_directory", "cwd", ""),
 ];
 
+const SESSION_TYPO_SYNONYMS: &[(&str, &str, &str)] = &[
+    ("session_id", "id", ""),
+    ("command", "cmd", ""),
+    ("script", "cmd", ""),
+    ("wait", "wait_ms", " in milliseconds"),
+];
+
+fn session_action_hint(action: &str) -> Option<String> {
+    match action {
+        "wait" | "poll" => Some(format!(
+            "session: unknown action `{action}` — use `action: \"read\"` with `id` (from `start` or `list`), `wait_for: \"@exit\"` (or `wait_ms`), and `timeout_ms` (up to 170000); valid actions: start, read, write, kill, list, restart"
+        )),
+        "stop" | "close" | "terminate" => Some(format!(
+            "session: unknown action `{action}` — use `action: \"kill\"` with `id`; valid actions: start, read, write, kill, list, restart"
+        )),
+        _ => None,
+    }
+}
+
 fn check_opt_str_array_with_object_hint(
     obj: &rmcp::model::JsonObject,
     field: &str,
@@ -1643,23 +1664,44 @@ fn validate_tool_call_args(
             None
         }
         "session" => {
-            match obj.get("action") {
+            let action_str = match obj.get("action") {
                 None | Some(serde_json::Value::Null) => {
                     return Some(
                         "session: missing required parameter `action` (start, read, write, restart, kill, or list)"
                             .to_string(),
                     );
                 }
-                Some(val) if !val.is_string() => {
-                    return Some(format!(
-                        "session: parameter `action` must be a string (got {})",
-                        describe_json_value(val)
-                    ));
-                }
-                _ => {}
+                Some(val) => match val.as_str() {
+                    Some(s) => s,
+                    None => {
+                        return Some(format!(
+                            "session: parameter `action` must be a string (got {})",
+                            describe_json_value(val)
+                        ));
+                    }
+                },
+            };
+            if let Some(err) = session_action_hint(action_str) {
+                return Some(err);
             }
             if let Some(err) = check_typo_synonyms(obj, "session", COMMON_TYPO_SYNONYMS) {
                 return Some(err);
+            }
+            if let Some(err) = check_typo_synonyms(obj, "session", SESSION_TYPO_SYNONYMS) {
+                return Some(err);
+            }
+            if obj.get("name").is_some_and(|v| !v.is_null()) {
+                if action_str == "start" {
+                    return Some(
+                        "session: unknown parameter `name` (session IDs like `s1` are auto-assigned by `start`; omit `name` and use the returned `id`)"
+                            .to_string(),
+                    );
+                } else if obj.get("id").is_none_or(serde_json::Value::is_null) {
+                    return Some(
+                        "session: unknown parameter `name` (use `id`, e.g. from `start` or `list`)"
+                            .to_string(),
+                    );
+                }
             }
             for field in ["id", "cmd", "cwd", "input", "wait_for", "match", "exclude"] {
                 if let Some(err) = check_opt_str(obj, field, "session") {
@@ -4664,6 +4706,39 @@ mod tests {
             check("session", json!({"action": "start", "cmd": "echo ok", "dir": "."})).as_deref(),
             Some("session: unknown parameter `dir` (use `cwd`)")
         );
+        assert_eq!(
+            check("session", json!({"action": "wait", "name": "verify", "timeout": 170})).as_deref(),
+            Some("session: unknown action `wait` — use `action: \"read\"` with `id` (from `start` or `list`), `wait_for: \"@exit\"` (or `wait_ms`), and `timeout_ms` (up to 170000); valid actions: start, read, write, kill, list, restart")
+        );
+        assert_eq!(
+            check("session", json!({"action": "poll", "id": "s1"})).as_deref(),
+            Some("session: unknown action `poll` — use `action: \"read\"` with `id` (from `start` or `list`), `wait_for: \"@exit\"` (or `wait_ms`), and `timeout_ms` (up to 170000); valid actions: start, read, write, kill, list, restart")
+        );
+        assert_eq!(
+            check("session", json!({"action": "stop", "id": "s1"})).as_deref(),
+            Some("session: unknown action `stop` — use `action: \"kill\"` with `id`; valid actions: start, read, write, kill, list, restart")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "name": "verify"})).as_deref(),
+            Some("session: unknown parameter `name` (use `id`, e.g. from `start` or `list`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "start", "name": "verify", "cmd": "echo ok"})).as_deref(),
+            Some("session: unknown parameter `name` (session IDs like `s1` are auto-assigned by `start`; omit `name` and use the returned `id`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "session_id": "s1"})).as_deref(),
+            Some("session: unknown parameter `session_id` (use `id`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "start", "command": "echo ok"})).as_deref(),
+            Some("session: unknown parameter `command` (use `cmd`)")
+        );
+        assert_eq!(
+            check("session", json!({"action": "read", "id": "s1", "wait": 500})).as_deref(),
+            Some("session: unknown parameter `wait` (use `wait_ms` in milliseconds)")
+        );
+        assert!(check("session", json!({"action": "read", "id": "s1", "name": null})).is_none());
         assert!(check(
             "run_batch",
             json!({"cmds": null, "jobs": [{"cmd": "echo ok", "id": null, "after": null}]})
