@@ -4148,11 +4148,30 @@ pub(crate) const FOLD_SPECS: &[FlagSpec] = &[
 pub(crate) fn parse_fold(args: &[String]) -> Result<crate::args::ParsedArgs, String> {
     let mut words = Vec::with_capacity(args.len() + 1);
     let mut args = args.iter();
+    let mut expect_width_val = false;
     while let Some(arg) = args.next() {
+        if expect_width_val {
+            words.push(arg.clone());
+            expect_width_val = false;
+            continue;
+        }
         if arg == "--" {
             words.push(arg.clone());
             words.extend(args.by_ref().cloned());
             break;
+        }
+        if arg == "--width"
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg.len() > 1
+                && arg.ends_with('w')
+                && arg[1..arg.len() - 1]
+                    .bytes()
+                    .all(|b| matches!(b, b'b' | b's')))
+        {
+            words.push(arg.clone());
+            expect_width_val = true;
+            continue;
         }
         let split = arg.strip_prefix('-').and_then(|rest| {
             let at = rest.find(|c| !matches!(c, 'b' | 's'))?;
@@ -11079,5 +11098,22 @@ mod tests {
         assert!(ps_unsupported_flag_reason(&["-o".into(), "pid".into()]).is_some());
         assert!(ps_unsupported_flag_reason(&["-ef".into()]).is_none());
         assert!(ps_unsupported_flag_reason(&["aux".into()]).is_none());
+    }
+
+    #[test]
+    fn parse_fold_preserves_raw_width_value_after_w_flag() {
+        let err = parse_fold(&["-w".into(), "-3".into()]).unwrap_err();
+        assert!(
+            err.contains("'-3'") && !err.contains("'-w3'"),
+            "expected raw '-3' in error, got: {err}"
+        );
+        let err_long = parse_fold(&["--width".into(), "-3".into()]).unwrap_err();
+        assert!(
+            err_long.contains("'-3'") && !err_long.contains("'-w3'"),
+            "expected raw '-3' in error, got: {err_long}"
+        );
+        let parsed = parse_fold(&["-sb3".into()]).expect("obsolete -sb3 form");
+        assert!(parsed.has("spaces") && parsed.has("bytes"));
+        assert_eq!(parsed.last_usize("width"), Some(3));
     }
 }

@@ -5693,24 +5693,64 @@ fn replace_pattern(
     out
 }
 
-/// `${PWD##*/}` and similar: the folder is stored with `\`, so an operator that looks for `/` gets
-/// it with `/`. `None` when that finds nothing either.
+/// `${PWD##*/}` and similar: the folder is stored with `\`, so an operator whose pattern looks
+/// for `/` is tried against the `/`-normalized path first. Expands `op` at most once so
+/// side-effecting expansions (`$(...)`, `${x:=...}`) are never evaluated twice.
 fn transform_folder(
     val: &str,
     op: &str,
     frame: &mut PlanFrame,
     sink: &mut OutputBuf,
 ) -> Result<Option<String>, String> {
-    let looks_for_slash = match op.as_bytes().first() {
-        Some(b'#' | b'%') => op.contains('/'),
-        Some(b'/') => op.contains("\\/"),
-        _ => false,
-    };
-    if !looks_for_slash || !val.contains('\\') {
+    if !val.contains('\\') {
         return Ok(None);
     }
-    let slashed = val.replace('\\', "/");
-    Ok(transform_value(&slashed, op, frame, sink)?.filter(|new| *new != slashed))
+    match op.as_bytes().first() {
+        Some(b'/') => {
+            let (mode, rest) = match op.as_bytes().get(1) {
+                Some(b'/') => ('g', &op[2..]),
+                Some(b'#') => ('#', &op[2..]),
+                Some(b'%') => ('%', &op[2..]),
+                _ => ('1', &op[1..]),
+            };
+            let (pat_raw, rep_raw) = split_unquoted(rest, b'/');
+            if !pat_raw.contains('/') {
+                return Ok(None);
+            }
+            let pat = expand_word_to_quoted_pattern(pat_raw, frame, sink)?;
+            let rep = expand_word_to_quoted_pattern(rep_raw.unwrap_or(""), frame, sink)?;
+            let slashed = val.replace('\\', "/");
+            let on_slashed = replace_pattern(&slashed, &pat, &rep, mode, frame);
+            if on_slashed != slashed {
+                Ok(Some(on_slashed))
+            } else {
+                Ok(Some(replace_pattern(val, &pat, &rep, mode, frame)))
+            }
+        }
+        Some(&first @ (b'#' | b'%')) => {
+            let doubled = op.as_bytes().get(1) == Some(&first);
+            let pat_raw = &op[if doubled { 2 } else { 1 }..];
+            if !pat_raw.contains('/') {
+                return Ok(None);
+            }
+            let pat = expand_word_to_quoted_pattern(pat_raw, frame, sink)?;
+            let apply = |s: &str| {
+                if first == b'#' {
+                    strip_prefix_glob(s, &pat, doubled)
+                } else {
+                    strip_suffix_glob(s, &pat, doubled)
+                }
+            };
+            let slashed = val.replace('\\', "/");
+            let on_slashed = apply(&slashed);
+            if on_slashed != slashed {
+                Ok(Some(on_slashed))
+            } else {
+                Ok(Some(apply(val)))
+            }
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Applies an operator that turns one value into another; `None` when `op` is not one.
@@ -16737,6 +16777,46 @@ mod tests {
             "--jsonc".into(),
             ".".into()
         ]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn transform_folder_checks_pattern_only_and_evaluates_expansions_once() {
+        let dir = spaced_dir("pwd_transform");
+        let cwd = dir.to_string_lossy().into_owned();
+        // 1. Replacement containing `\/` must not normalize `\` in `PWD` when pattern has no `/`.
+        let r1 = crate::shell::run_command(r#"echo "${PWD/nomatch/\/}""#, Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "{}", r1.stderr);
+        assert!(
+            r1.stdout.trim_end().contains('\\'),
+            "backslashes in PWD should remain untouched when pattern lacks `/`: {:?}",
+            r1.stdout
+        );
+
+        // 2. Quoted `"/"` in pattern matches path separators in `PWD`.
+        let r2 = crate::shell::run_command(r#"echo "${PWD//"/"/|}""#, Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "{}", r2.stderr);
+        assert!(
+            r2.stdout.trim_end().contains('|') && !r2.stdout.trim_end().contains('\\'),
+            "quoted `/` pattern should replace separators in PWD: {:?}",
+            r2.stdout
+        );
+
+        // 3. Non-matching slash pattern evaluates side-effecting expansion only once.
+        let r3 = crate::shell::run_command(
+            r#"n=0; _="${PWD#no_such_dir/$((n+=1))/}"; echo "$n""#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.exit_code, 0, "{}", r3.stderr);
+        assert_eq!(r3.stdout.trim(), "1", "expected single evaluation, got: {:?}", r3.stdout);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -604,6 +604,9 @@ const MASKED_LINE: &str = ".";
 
 fn mask_heredocs<'a>(lines: &[&'a str]) -> Vec<&'a str> {
     let mut out = lines.to_vec();
+    // Maps `(delimiter, strip_tabs)` to the earliest `from` index whose scan reached EOF without
+    // a match, so repeated unmatched delimiters skip in O(1) instead of rescanning to EOF.
+    let mut unmatched_from: HashMap<(String, bool), usize> = HashMap::new();
     let mut idx = 0;
     while idx < lines.len() {
         let first = idx + 1;
@@ -611,18 +614,51 @@ fn mask_heredocs<'a>(lines: &[&'a str]) -> Vec<&'a str> {
         let end = heredoc_delimiters(lines[idx])
             .into_iter()
             .try_fold(first, |from, (delimiter, strip_tabs)| {
+                let key = (delimiter, strip_tabs);
+                if unmatched_from
+                    .get(&key)
+                    .is_some_and(|&earliest| from >= earliest)
+                {
+                    return None;
+                }
                 let at = lines[from..].iter().position(|line| {
                     let line = line.trim_end_matches('\r');
-                    let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
-                    line == delimiter
-                })?;
-                Some(from + at + 1)
+                    let line = if key.1 {
+                        line.trim_start_matches('\t')
+                    } else {
+                        line
+                    };
+                    line == key.0
+                });
+                match at {
+                    Some(at) => Some(from + at + 1),
+                    None => {
+                        unmatched_from
+                            .entry(key)
+                            .and_modify(|e| *e = (*e).min(from))
+                            .or_insert(from);
+                        None
+                    }
+                }
             })
             .unwrap_or(first);
         out[first..end].fill(MASKED_LINE);
         idx = end;
     }
     out
+}
+
+#[derive(Clone, Copy)]
+enum ShellHeredocFrame {
+    /// Inside `$(...)`; restores `parent_double` at the matching `)`.
+    CmdSubst { parent_double: bool },
+    /// Inside `$((...))` or `((...))`; `<<` is a bitwise shift, not a heredoc.
+    Arith {
+        parent_double: bool,
+        inner_parens: usize,
+    },
+    /// Regular `(...)` grouping outside arithmetic.
+    Paren,
 }
 
 /// Delimiters of the heredocs opened on `line`, each with whether it is the `<<-` form.
@@ -633,16 +669,98 @@ fn heredoc_delimiters(line: &str) -> Vec<(String, bool)> {
     }
     let bytes = line.as_bytes();
     let (mut in_single, mut in_double) = (false, false);
+    let mut stack: Vec<ShellHeredocFrame> = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        if in_single {
+            if bytes[i] == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ShellHeredocFrame::Arith {
+            parent_double,
+            inner_parens,
+        }) = stack.last_mut()
+        {
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'(' => *inner_parens += 1,
+                b')' => {
+                    if *inner_parens > 0 {
+                        *inner_parens -= 1;
+                    } else {
+                        let restore_double = *parent_double;
+                        stack.pop();
+                        in_double = restore_double;
+                        if bytes.get(i + 1) == Some(&b')') {
+                            i += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            match bytes[i] {
+                b'\\' => i += 1,
+                b'"' => in_double = false,
+                b'$' if bytes[i..].starts_with(b"$((") => {
+                    stack.push(ShellHeredocFrame::Arith {
+                        parent_double: true,
+                        inner_parens: 0,
+                    });
+                    in_double = false;
+                    i += 2;
+                }
+                // `"$(cat <<EOF` starts a command with its own quotes; `)` restores `in_double`.
+                b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                    stack.push(ShellHeredocFrame::CmdSubst {
+                        parent_double: true,
+                    });
+                    in_double = false;
+                    i += 1;
+                }
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
         match bytes[i] {
-            b'\'' if !in_double => in_single = !in_single,
-            _ if in_single => {}
+            b'\'' => in_single = true,
             b'\\' => i += 1,
-            b'"' => in_double = !in_double,
-            // `"$(cat <<EOF` starts a command, with its own quotes, inside the string.
-            b'$' if bytes.get(i + 1) == Some(&b'(') => in_double = false,
-            _ if in_double => {}
+            b'"' => in_double = true,
+            b'$' if bytes[i..].starts_with(b"$((") => {
+                stack.push(ShellHeredocFrame::Arith {
+                    parent_double: false,
+                    inner_parens: 0,
+                });
+                i += 2;
+            }
+            b'$' if bytes.get(i + 1) == Some(&b'(') => {
+                stack.push(ShellHeredocFrame::CmdSubst {
+                    parent_double: false,
+                });
+                i += 1;
+            }
+            b'(' if bytes.get(i + 1) == Some(&b'(') => {
+                stack.push(ShellHeredocFrame::Arith {
+                    parent_double: false,
+                    inner_parens: 0,
+                });
+                i += 1;
+            }
+            b'(' => stack.push(ShellHeredocFrame::Paren),
+            b')' => match stack.pop() {
+                Some(
+                    ShellHeredocFrame::CmdSubst { parent_double }
+                    | ShellHeredocFrame::Arith { parent_double, .. },
+                ) => in_double = parent_double,
+                Some(ShellHeredocFrame::Paren) | None => {}
+            },
             b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
             b'<' if bytes[i..].starts_with(b"<<<") => i += 2,
             b'<' if bytes[i..].starts_with(b"<<") => {
@@ -1887,6 +2005,9 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
     let rust = ext == "rs";
     let go = ext == "go";
     let csharp = ext == "cs";
+    let shell = matches!(ext, "sh" | "bash" | "zsh");
+    let ps = matches!(ext, "ps1" | "psm1");
+    let hash_comment = shell || ps;
     let mut depth: i32 = 0;
     let mut parens: i32 = 0;
     // A `{` outside all parentheses has opened: its matching `}` ends the declaration.
@@ -1940,11 +2061,20 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                 continue;
             }
             match bytes[i] {
-                b'/' if bytes.get(i + 1) == Some(&b'/') => break,
-                b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                b'/' if !hash_comment && bytes.get(i + 1) == Some(&b'/') => break,
+                b'/' if !hash_comment && bytes.get(i + 1) == Some(&b'*') => {
                     in_block_comment = true;
                     i += 1;
                 }
+                b'#' if hash_comment
+                    && (i == 0
+                        || bytes[i - 1].is_ascii_whitespace()
+                        || matches!(bytes[i - 1], b';' | b'|' | b'&' | b'(' | b')')) =>
+                {
+                    break;
+                }
+                b'\\' if shell => i += 1,
+                b'`' if ps => i += 1,
                 b'/' if js => {
                     if let Some(end) = js_regex_end(bytes, i) {
                         i = end;
@@ -1969,13 +2099,47 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                 quote @ (b'"' | b'\'') => {
                     // A `'` is a string only where it cannot be a Rust lifetime or an apostrophe.
                     let opens = quote == b'"'
+                        || hash_comment
                         || (bytes.get(i + 1) == Some(&b'\\') && bytes.get(i + 3) == Some(&b'\''))
                         || bytes.get(i + 2) == Some(&b'\'')
                         || (js && (i == 0 || !is_ident_char(bytes[i - 1])));
                     if opens {
                         let mut j = i + 1;
-                        while j < bytes.len() && bytes[j] != quote {
-                            j += if bytes[j] == b'\\' { 2 } else { 1 };
+                        if hash_comment && quote == b'\'' {
+                            let ansi_c = shell && i > 0 && bytes[i - 1] == b'$';
+                            while j < bytes.len() {
+                                if ansi_c && bytes[j] == b'\\' {
+                                    j += 2;
+                                    continue;
+                                }
+                                if bytes[j] == b'\'' {
+                                    if ps && bytes.get(j + 1) == Some(&b'\'') {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        } else if ps && quote == b'"' {
+                            while j < bytes.len() {
+                                if bytes[j] == b'`' {
+                                    j += 2;
+                                    continue;
+                                }
+                                if bytes[j] == b'"' {
+                                    if bytes.get(j + 1) == Some(&b'"') {
+                                        j += 2;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                                j += 1;
+                            }
+                        } else {
+                            while j < bytes.len() && bytes[j] != quote {
+                                j += if bytes[j] == b'\\' { 2 } else { 1 };
+                            }
                         }
                         // An unclosed quote runs to the end of its line, except a lone
                         // JS apostrophe, which is text.
@@ -2199,19 +2363,10 @@ fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usi
             continue;
         }
         let names = extract_decl_names(ext, line);
-        let span_end = |ext: &str| {
-            if ext == "py" {
-                find_python_span_end(lines, idx)
-            } else if ext == "toml" {
-                find_toml_span_end(lines, idx)
-            } else {
-                find_brace_span_end(ext, lines, idx)
-            }
-        };
         if names.iter().any(|n| n == symbol) {
-            exact.push((idx + 1, span_end(ext)));
+            exact.push(code_span(ext, lines, idx));
         } else if is_ps && names.iter().any(|n| n.eq_ignore_ascii_case(symbol)) {
-            fallback_ci.push((idx + 1, span_end(ext)));
+            fallback_ci.push(code_span(ext, lines, idx));
         }
     }
 
@@ -2413,6 +2568,14 @@ fn member_decl_name<'a>(ext: &str, lines: &[&'a str], idx: usize) -> Option<&'a 
 
 /// Names declared on one line at any nesting depth.
 fn nested_decl_names(ext: &str, lines: &[&str], idx: usize) -> Vec<String> {
+    if ext == "toml" {
+        let raw = lines[idx].trim_end_matches('\r');
+        return if is_outline_line(ext, raw) {
+            extract_decl_names(ext, raw)
+        } else {
+            Vec::new()
+        };
+    }
     let line = lines[idx].trim();
     let c_like = matches!(ext, "c" | "cpp" | "cc" | "h" | "hpp");
     let mut names = Vec::new();
@@ -2427,7 +2590,10 @@ fn nested_decl_names(ext: &str, lines: &[&str], idx: usize) -> Vec<String> {
     if listed {
         names = extract_decl_names(ext, line);
     }
-    if !matches!(ext, "rs" | "py" | "pyi" | "go" | "lua" | "luau") {
+    if !matches!(
+        ext,
+        "rs" | "py" | "pyi" | "go" | "lua" | "luau" | "toml" | "sh" | "bash" | "zsh" | "ps1" | "psm1"
+    ) {
         if let Some(name) = member_decl_name(ext, lines, idx) {
             if !names.iter().any(|n| n == name) {
                 names.push(name.to_string());
@@ -2441,6 +2607,8 @@ fn nested_decl_names(ext: &str, lines: &[&str], idx: usize) -> Vec<String> {
 fn code_span(ext: &str, lines: &[&str], idx: usize) -> (usize, usize) {
     let end = if matches!(ext, "py" | "pyi") {
         find_python_span_end(lines, idx)
+    } else if ext == "toml" {
+        find_toml_span_end(lines, idx)
     } else {
         find_brace_span_end(ext, lines, idx)
     };
@@ -2460,7 +2628,7 @@ fn nested_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> 
 fn resolve_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {
     let lines = &*mask_text_blocks(ext, lines);
     let spans = find_symbol_spans(ext, lines, symbol);
-    if !spans.is_empty() || is_markdown_ext(ext) {
+    if !spans.is_empty() || is_markdown_ext(ext) || ext == "toml" {
         return spans;
     }
     let spans = nested_spans(ext, lines, symbol);
@@ -5114,7 +5282,7 @@ fi
         // TOML (.toml): `[table]` and `[[array_of_tables]]` headers, excluding indented/inline arrays
         let toml = "\
 [package] # metadata
-name = \"fastsh\"
+name = \"wyldsh\"
 features = [
     [\"a\", \"b\"],
 ]
@@ -5123,7 +5291,7 @@ features = [
 serde = \"1\"
 
 [[bin]]
-name = \"fastsh\"
+name = \"wyldsh\"
 path = \"src/main.rs\"
 ";
         assert!(is_outline_line("toml", "[package] # metadata"));
@@ -5174,6 +5342,130 @@ path = \"src/main.rs\"
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice_brace_span_handles_shell_and_powershell_lexing() {
+        // Shell: `/*` globs, `#` comments containing `}`, single-quoted `}`, unquoted `//` URLs,
+        // and `${#arr[@]}` must not confuse `find_brace_span_end`.
+        let sh = "\
+build_clean() {
+    rm -rf build/*
+    # comment with }
+    echo 'closing }'
+    echo https://example.com/${#arr[@]}
+}
+after_fn() {
+    echo ok
+}
+";
+        check_symbols("sh", sh, &[("build_clean", &[(1, 6)]), ("after_fn", &[(7, 9)])]);
+
+        // PowerShell: `/*` globs, backtick escapes (not `\`), `"C:\temp\"`, `'closing }'`,
+        // doubled `''`, and `# comment }` must not confuse `find_brace_span_end`.
+        let ps = "\
+Function Deploy-App {
+    Remove-Item dist/*
+    $p = \"C:\\temp\\\"
+    $s = 'closing } ''still'''
+    # comment with }
+    Write-Host $p $s
+}
+Function After-App {
+    return 1
+}
+";
+        check_symbols(
+            "ps1",
+            ps,
+            &[("Deploy-App", &[(1, 7)]), ("After-App", &[(8, 10)])],
+        );
+    }
+
+    #[test]
+    fn toml_missing_symbol_reports_accurate_ranges_and_skips_indented_arrays() {
+        let toml = "\
+[package]
+name = \"wyldsh\"
+tags = [
+    [\"only-one\"],
+]
+
+[dependencies]
+serde = \"1\"
+";
+        let lines: Vec<&str> = toml.lines().collect();
+        // Indented single-element array must never resolve as a TOML table.
+        assert!(resolve_symbol_spans("toml", &lines, "only-one").is_empty());
+        assert!(resolve_symbol_spans("toml", &lines, "\"only-one\"").is_empty());
+
+        let msg = missing_symbol_message("Cargo.toml", "toml", &lines, "missing");
+        assert!(
+            msg.contains("package L1-L5"),
+            "expected accurate [package] range, got: {msg}"
+        );
+        assert!(
+            msg.contains("dependencies L7-L8"),
+            "expected accurate [dependencies] range, got: {msg}"
+        );
+        assert!(
+            !msg.contains("only-one"),
+            "indented array element leaked into TOML missing symbol suggestions: {msg}"
+        );
+    }
+
+    #[test]
+    fn heredoc_masking_handles_arithmetic_shifts_cmd_subst_quotes_and_unmatched_cache() {
+        let listed = |text: &str| -> Vec<usize> {
+            let lines: Vec<&str> = text.lines().collect();
+            let code = mask_text_blocks("sh", &lines);
+            assert_eq!(code.len(), lines.len());
+            (1..=code.len())
+                .filter(|n| is_outline_line("sh", code[n - 1]))
+                .collect()
+        };
+
+        // `((1<<n))` and `$(( flags << 1 ))` followed by lines `n` / `1` are bitwise shifts, not heredocs.
+        assert_eq!(
+            listed("((1<<n))\nreal_a() {\n}\nn\n"),
+            [2],
+            "((1<<n)) must not open a heredoc closed by later line `n`"
+        );
+        assert_eq!(
+            listed("x=$(( (flags << 1) | 2 ))\nreal_b() {\n}\n1\n"),
+            [2],
+            "$((...<<...)) must not open a heredoc closed by later line `1`"
+        );
+
+        // `"$(foo)"` restores enclosing double-quote state after `)`:
+        // - real heredoc after `"$(foo)" &&` IS masked
+        assert_eq!(
+            listed("x=\"$(foo)\" && cat <<EOF\nfake() {\n}\nEOF\nreal() {\n}\n"),
+            [5],
+            "heredoc after \"$(foo)\" must be masked"
+        );
+        // - quoted `"<<EOF"` after `"$(foo)"` is NOT a heredoc
+        assert_eq!(
+            listed("echo \"$(foo)\" \"<<EOF\"\nreal() {\n}\nEOF\n"),
+            [2],
+            "quoted \"<<EOF\" after \"$(foo)\" must not mask following function"
+        );
+
+        // Multi-heredoc line where second delimiter appears before first: unmatched cache is keyed
+        // by earliest `from`, so a subsequent `cat <<B` still finds `B` earlier in the file.
+        assert_eq!(
+            listed("a <<A 3<<B\ncat <<B\nfake() {\n}\nB\nreal() {\n}\nA\n"),
+            [6],
+            "unmatched-from cache must remain sound when earlier delimiter matched later"
+        );
+
+        // Many unmatched `<<MISSING` lines stay O(N) via the unmatched-delimiter cache.
+        let mut big = String::new();
+        for _ in 0..400 {
+            big.push_str("cat <<MISSING\n");
+        }
+        big.push_str("real() {\n}\n");
+        assert_eq!(listed(&big), [401]);
     }
 
     #[tokio::test]

@@ -3986,7 +3986,7 @@ fn unix_tools_first(
         return None;
     }
     let tools = program.parent()?;
-    if !tools.join("msys-2.0.dll").is_file() {
+    if tools.as_os_str().is_empty() || !tools.join("msys-2.0.dll").is_file() {
         return None;
     }
     let mut changed = env.clone();
@@ -4000,11 +4000,24 @@ fn unix_tools_first(
     let base_path = refreshed_path_override_for_env(env)
         .or_else(|| changed.get(&key).cloned())
         .unwrap_or_default();
-    let mut dirs = tools.as_os_str().to_os_string();
-    if !base_path.is_empty() {
-        dirs.push(";");
-        dirs.push(&base_path);
-    }
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .to_ascii_lowercase()
+    };
+    let already_first = std::env::split_paths(&base_path)
+        .next()
+        .is_some_and(|first| norm(&first) == norm(tools));
+    let dirs = if already_first {
+        base_path
+    } else {
+        let mut dirs = tools.as_os_str().to_os_string();
+        if !base_path.is_empty() {
+            dirs.push(";");
+            dirs.push(&base_path);
+        }
+        dirs
+    };
     changed.insert(key, dirs);
     Some(changed)
 }
@@ -7254,8 +7267,9 @@ mod tests {
             .map(|(_, v)| v.clone())
             .unwrap_or_default();
 
-        // Non-MSYS executable (no sibling msys-2.0.dll) returns None.
+        // Non-MSYS executable (no sibling msys-2.0.dll) and pathless relative names return None.
         assert!(unix_tools_first(&non_msys_exe, &global_env).is_none());
+        assert!(unix_tools_first(Path::new("awk.exe"), &global_env).is_none());
 
         let decode_path = |env: &HashMap<OsString, OsString>| -> String {
             let block = build_env_block_cached(env);
@@ -7273,6 +7287,10 @@ mod tests {
 
         let no_refresh_env = unix_tools_first(&awk_exe, &global_env).expect("msys awk env");
         let no_refresh_path = decode_path(&no_refresh_env);
+        // Calling again when `tools` is already first in PATH must not duplicate the prefix.
+        let dedup_env = unix_tools_first(&awk_exe, &no_refresh_env).expect("dedup msys awk env");
+        let dedup_path = decode_path(&dedup_env);
+        assert_eq!(dedup_path, no_refresh_path, "msys dir should not be double-prepended");
 
         let mut merged_dirs: Vec<PathBuf> = std::env::split_paths(&global_path).collect();
         merged_dirs.push(reg_bin.clone());
