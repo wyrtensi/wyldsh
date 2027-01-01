@@ -1,7 +1,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
-use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -13,7 +12,6 @@ use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
-use crate::encoding::PipeReaderAdapter;
 use crate::shell::search::{FileTypes, WalkConfig, WorkspaceWalk};
 use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
 use crate::slice_symbol::{parse_slice_target, SliceSelectors, SliceTarget};
@@ -3114,18 +3112,20 @@ pub(crate) fn run_slice_sync_with_stdin(
         };
         let file_str = target.file;
         let read = if matches!(file_str, "-" | "/dev/stdin") {
-            stdin_cache
+            let cached = stdin_cache
                 .get_or_insert_with(|| match stdin_reader.take() {
                     Some(reader) => {
-                        let mut buf = Vec::new();
-                        PipeReaderAdapter(reader)
-                            .read_to_end(&mut buf)
-                            .map(|_| Arc::new(buf))
+                        crate::shell::read_stdin(&reader, ctx, crate::shell::LINE_RECORD)
+                            .map(Arc::new)
                             .map_err(|e| e.to_string())
                     }
                     None => Err("no stdin available".to_string()),
                 })
-                .clone()
+                .clone();
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                return (124, String::new(), String::new());
+            }
+            cached
         } else if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
             Ok(Arc::new(Vec::new()))
@@ -6031,6 +6031,18 @@ baz() {
         assert_eq!(code, 1);
         assert!(out.is_empty());
         assert!(err.contains("no stdin available"), "stderr: {err}");
+
+        // Aborted context stops stdin reading and exits 124.
+        let abort_ctx = test_ctx();
+        abort_ctx.stats.abort_flag.store(true, Ordering::Relaxed);
+        let (reader, mut writer) = deno_task_shell::pipe();
+        let writer_thread = std::thread::spawn(move || {
+            let _ = writer.write_all(b"a\nb\nc\n");
+        });
+        let (code, out, err) =
+            run_slice_sync_with_stdin(&["/dev/stdin:1-2".into()], &base, &abort_ctx, Some(reader));
+        writer_thread.join().unwrap();
+        assert_eq!((code, out.as_str(), err.as_str()), (124, "", ""));
 
         let _ = fs::remove_dir_all(&base);
     }

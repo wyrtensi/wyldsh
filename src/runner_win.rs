@@ -1822,7 +1822,10 @@ mod msys_args {
         let tool = program.file_stem().unwrap_or_default();
         let is = |name: &str| tool.eq_ignore_ascii_case(name);
         // The operands of ssh/scp/sftp/wsl belong to a POSIX environment.
-        if ["ssh", "scp", "sftp", "wsl", "wslconfig"].iter().any(|t| is(t)) {
+        if ["ssh", "scp", "sftp", "wsl", "wslconfig", "wslg"]
+            .iter()
+            .any(|t| is(t))
+        {
             return mapped;
         }
         let script = is_posix_shell(program)

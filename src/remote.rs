@@ -304,8 +304,8 @@ pub fn is_wsl_tool(cmd_name: &str, exe: &Path) -> bool {
         .and_then(OsStr::to_str)
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    matches!(cmd_stem.as_str(), "wsl" | "wslconfig")
-        || matches!(exe_stem.as_str(), "wsl" | "wslconfig")
+    matches!(cmd_stem.as_str(), "wsl" | "wslconfig" | "wslg")
+        || matches!(exe_stem.as_str(), "wsl" | "wslconfig" | "wslg")
         || is_wsl_bash_launcher(exe)
 }
 
@@ -320,7 +320,7 @@ pub fn is_ssh_family_tool(cmd_name: &str, exe: &Path) -> bool {
         || matches!(exe_stem.as_str(), "ssh" | "scp" | "sftp")
 }
 
-/// Returns `true` when `exe` is a WSL launcher binary (`wsl.exe`, `wslconfig.exe`, or the
+/// Returns `true` when `exe` is a WSL launcher binary (`wsl.exe`, `wslconfig.exe`, `wslg.exe`, or the
 /// System32/WindowsApps `bash.exe` launcher) that emits UTF-16LE diagnostics unless `WSL_UTF8=1`.
 pub fn is_wsl_executable(exe: &Path) -> bool {
     let exe_stem = exe
@@ -328,7 +328,7 @@ pub fn is_wsl_executable(exe: &Path) -> bool {
         .and_then(OsStr::to_str)
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
-    matches!(exe_stem.as_str(), "wsl" | "wslconfig") || is_wsl_bash_launcher(exe)
+    matches!(exe_stem.as_str(), "wsl" | "wslconfig" | "wslg") || is_wsl_bash_launcher(exe)
 }
 
 /// Which native OpenSSH command-line tool a command/executable refers to.
@@ -1673,5 +1673,13 @@ mod tests {
                 .into_owned();
             assert!(wslenv.contains("FILE_prev/p"), "got WSLENV={wslenv}");
         }
+    }
+
+    #[test]
+    fn is_wsl_tool_and_executable_include_wslg() {
+        let wslg = Path::new(r"C:\Windows\System32\wslg.exe");
+        assert!(is_wsl_tool("wslg", wslg));
+        assert!(is_wsl_tool("wslg.exe", Path::new("wslg.exe")));
+        assert!(is_wsl_executable(wslg));
     }
 }

@@ -442,6 +442,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     | "md5sum"
                     | "wsl"
                     | "wslconfig"
+                    | "wslg"
                     | "ssh"
                     | "scp"
                     | "sftp"
@@ -476,7 +477,8 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                 | "basename"
                 | "dirname"
                 | "wsl"
-                | "wslconfig" => CmdRole::LiteralArgs,
+                | "wslconfig"
+                | "wslg" => CmdRole::LiteralArgs,
                 "ssh" => CmdRole::Ssh(crate::remote::OpenSshArgTracker::new(
                     crate::remote::OpenSshKind::Ssh,
                 )),

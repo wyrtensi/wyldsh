@@ -867,6 +867,20 @@ fn decode_bytes_with_system_fallback_and_encoding(
 
     let err_offset = match std::str::from_utf8(bytes) {
         Ok(valid) => {
+            if matches!(pref, FallbackPreference::Unset)
+                && memchr::memchr(0, valid.as_bytes()).is_some()
+            {
+                if let Some(decoded) = try_decode_bomless_utf16le_lines(bytes) {
+                    return (
+                        DecodedText {
+                            text: decoded,
+                            invalid_sequences: 0,
+                            is_binary: false,
+                        },
+                        SourceEncoding::Utf16Le { bom: false },
+                    );
+                }
+            }
             return (
                 DecodedText {
                     text: valid.to_string(),
@@ -3087,6 +3101,16 @@ mod tests {
         };
 
         let wsl_ascii = encode_u16le("  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n");
+        let (dec_ascii_enc, src_enc) = decode_bytes_with_system_fallback_and_encoding(
+            &wsl_ascii,
+            FallbackPreference::Unset,
+            None,
+        );
+        assert_eq!(src_enc, SourceEncoding::Utf16Le { bom: false });
+        assert_eq!(
+            dec_ascii_enc.text,
+            "  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n"
+        );
         let dec_ascii = decode_vec_smart(wsl_ascii, FallbackPreference::Unset, true);
         assert_eq!(
             dec_ascii.text,

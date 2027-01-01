@@ -1319,7 +1319,7 @@ pub(crate) fn parse_seq_args(args: &[String]) -> Result<SeqPlan, String> {
     let count = if span < 0 { 0 } else { span / step.abs() + 1 };
     if count > MAX_SEQ_COUNT as i128 {
         return Err(format!(
-            "seq: more than {MAX_SEQ_COUNT} numbers are not supported by fastsh"
+            "seq: more than {MAX_SEQ_COUNT} numbers are not supported by wyldsh"
         ));
     }
     Ok(SeqPlan {
@@ -4096,6 +4096,13 @@ pub(crate) fn run_time_sync(
         } else {
             cmd_idx = idx;
             break;
+        }
+    }
+    for (k, _) in &assigns {
+        if ctx.root.is_some() && crate::shell::is_blocked_root_env_var(k) {
+            let msg = format!("[blocked by --root: cannot set {k} under --root]\n");
+            pipe_bytes(stdout, stderr, b"", msg.as_bytes());
+            return 1;
         }
     }
     let start = Instant::now();
@@ -8686,7 +8693,7 @@ fn awk_format(fmt: &str, values: &[AwkVal]) -> Result<String, String> {
                 let max = if part == '.' { MAX_FMT_WIDTH } else { MAX_AWK_WIDTH };
                 if size.unsigned_abs() as usize > max {
                     return Err(format!(
-                        "awk: printf: the width or precision {size} is over fastsh's limit of {max}"
+                        "awk: printf: the width or precision {size} is over wyldsh's limit of {max}"
                     ));
                 }
                 size.to_string()
@@ -11208,5 +11215,32 @@ mod tests {
         let parsed = parse_fold(&["-sb3".into()]).expect("obsolete -sb3 form");
         assert!(parsed.has("spaces") && parsed.has("bytes"));
         assert_eq!(parsed.last_usize("width"), Some(3));
+    }
+
+    #[tokio::test]
+    async fn time_blocks_root_protected_env_vars_under_root() {
+        let dir = std::env::temp_dir().join(format!("wyldsh_time_root_env_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for (var, val) in [
+            ("PATH", r"C:\outside"),
+            ("PATHEXT", ".EXE"),
+            ("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            ("PWD", r"C:\outside"),
+        ] {
+            let cmd = format!("time {var}='{val}' echo ok");
+            let r = crate::shell::run_command_with_root(&cmd, Some(&cwd), None, Some(&dir))
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 1, "expected block for {var}: stdout={} stderr={}", r.stdout, r.stderr);
+            assert!(
+                r.stderr.contains(&format!("[blocked by --root: cannot set {var} under --root]")),
+                "unexpected stderr for {var}: {}",
+                r.stderr
+            );
+            assert!(r.stdout.is_empty(), "command must not run for {var}: {}", r.stdout);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
