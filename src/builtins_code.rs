@@ -1,18 +1,22 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
+use crate::encoding::PipeReaderAdapter;
 use crate::shell::search::{FileTypes, WalkConfig, WorkspaceWalk};
 use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
+use crate::slice_symbol::{parse_slice_target, SliceSelectors, SliceTarget};
 use crate::trigram_index::TrigramQuery;
 use crate::workspace_cache;
 
@@ -1136,6 +1140,7 @@ pub(crate) fn run_outline_sync(
                 standard_filters: true,
                 hidden: false,
                 no_ignore: false,
+                follow_links: false,
                 max_depth: None,
                 globs: &[],
                 types: &no_types,
@@ -1623,10 +1628,12 @@ impl ShellCommand for SliceCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let stdin_opt = crate::shell::stdin_is_connected(&context.stdin)
+                .then_some(context.stdin);
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                let (c, out, err) = run_slice_sync(&args, &cwd, &ctx);
+                let (c, out, err) = run_slice_sync_with_stdin(&args, &cwd, &ctx, stdin_opt);
                 if !out.is_empty() {
                     let _ = stdout.write_all(out.as_bytes());
                 }
@@ -1641,6 +1648,157 @@ impl ShellCommand for SliceCommand {
         }
         .boxed_local()
     }
+}
+
+/// Parses one standalone decimal unsigned integer (ASCII digits only).
+fn parse_pure_uint(s: &str) -> Option<usize> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Parses one standalone range segment (`start-end`, `start:end`, `start-`, `start:`, or `line`).
+fn parse_standalone_range_seg(seg: &str, default_ctx: usize) -> Option<(usize, usize)> {
+    if let Some((a, b)) = seg.split_once('-').or_else(|| seg.split_once(':')) {
+        let s = parse_pure_uint(a)?.max(1);
+        let e = if b.trim().is_empty() {
+            s.saturating_add(50)
+        } else {
+            parse_pure_uint(b)?.max(s)
+        };
+        Some((s, e))
+    } else {
+        let center = parse_pure_uint(seg)?.max(1);
+        Some((
+            center.saturating_sub(default_ctx).max(1),
+            center.saturating_add(default_ctx),
+        ))
+    }
+}
+
+/// Parses one or more comma-separated standalone line ranges (`1-200`, `1:250`, `1-10,20-30`, `42`).
+fn parse_standalone_range_list(s: &str, default_ctx: usize) -> Option<Vec<(usize, usize)>> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for seg in s.split(',') {
+        ranges.push(parse_standalone_range_seg(seg, default_ctx)?);
+    }
+    Some(ranges)
+}
+
+/// Like `parse_standalone_range_list`, but requires an explicit `-` or `:` range separator so a
+/// bare filename isn't misread as a range-before-file selector.
+fn parse_explicit_range_arg(s: &str, default_ctx: usize) -> Option<Vec<(usize, usize)>> {
+    if !s.contains(['-', ':']) {
+        return None;
+    }
+    parse_standalone_range_list(s, default_ctx)
+}
+
+/// Parses positional `slice` arguments, accepting canonical `file:start-end` / `file#symbol`
+/// specs alongside common multi-token forms:
+/// - `file start end` (e.g. `slice src/main.rs 1 120`)
+/// - `file start-end` / `file start:end` / `file line` (e.g. `slice src/main.rs 1-200`)
+/// - `range file` / `start end file` (e.g. `slice -n 1-30 src/main.rs`)
+fn parse_slice_args<'a>(
+    specs: &'a [String],
+    default_ctx: usize,
+) -> Vec<Result<(SliceTarget<'a>, &'a str), &'a str>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < specs.len() {
+        // Range-first: `<start-end | start:end> <file>` (e.g. `slice -n 1-30 path/to/file`).
+        // Checked before `parse_slice_target` so `1:30 path/to/file` isn't misread as file `1` line `30`.
+        if i + 1 < specs.len() {
+            if let Some(ranges) = parse_explicit_range_arg(&specs[i], default_ctx) {
+                if parse_slice_target(&specs[i + 1], default_ctx).is_none()
+                    && parse_explicit_range_arg(&specs[i + 1], default_ctx).is_none()
+                {
+                    let file = specs[i + 1].as_str();
+                    out.push(Ok((
+                        SliceTarget {
+                            file,
+                            selectors: SliceSelectors::Ranges(ranges),
+                        },
+                        file,
+                    )));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        // Range-first with two numbers: `<start> <end> <file>` (e.g. `slice -n 1 30 path/to/file`).
+        if i + 2 < specs.len() {
+            if let (Some(a), Some(b)) = (parse_pure_uint(&specs[i]), parse_pure_uint(&specs[i + 1]))
+            {
+                if parse_slice_target(&specs[i + 2], default_ctx).is_none()
+                    && parse_pure_uint(&specs[i + 2]).is_none()
+                    && parse_explicit_range_arg(&specs[i + 2], default_ctx).is_none()
+                {
+                    let s = a.max(1);
+                    let e = b.max(s);
+                    let file = specs[i + 2].as_str();
+                    out.push(Ok((
+                        SliceTarget {
+                            file,
+                            selectors: SliceSelectors::Ranges(vec![(s, e)]),
+                        },
+                        file,
+                    )));
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        // Canonical single-token spec: `file:start-end[,...]`, `file:line`, `file#symbol[,sym2]`.
+        if let Some(target) = parse_slice_target(&specs[i], default_ctx) {
+            out.push(Ok((target, specs[i].as_str())));
+            i += 1;
+            continue;
+        }
+        // File-first with two numbers: `<file> <start> <end>` (e.g. `slice path/to/file 1 120`).
+        if i + 2 < specs.len() {
+            if let (Some(a), Some(b)) = (
+                parse_pure_uint(&specs[i + 1]),
+                parse_pure_uint(&specs[i + 2]),
+            ) {
+                let s = a.max(1);
+                let e = b.max(s);
+                let file = specs[i].as_str();
+                out.push(Ok((
+                    SliceTarget {
+                        file,
+                        selectors: SliceSelectors::Ranges(vec![(s, e)]),
+                    },
+                    file,
+                )));
+                i += 3;
+                continue;
+            }
+        }
+        // File-first with range token: `<file> <start-end | start:end | line>`.
+        if i + 1 < specs.len() {
+            if let Some(ranges) = parse_standalone_range_list(&specs[i + 1], default_ctx) {
+                let file = specs[i].as_str();
+                out.push(Ok((
+                    SliceTarget {
+                        file,
+                        selectors: SliceSelectors::Ranges(ranges),
+                    },
+                    file,
+                )));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(Err(specs[i].as_str()));
+        i += 1;
+    }
+    out
 }
 
 /// One `start-end`, `start-` (50 lines on) or `line` (± `default_ctx`) selector, as 1-based
@@ -2001,6 +2159,11 @@ fn js_regex_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// Braces inside strings and comments do not count. A block inside parentheses (a destructured
 /// parameter, a callback argument) is not the body of the declaration.
 fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
+    brace_span(ext, lines, start_idx).0
+}
+
+// The second value distinguishes a completed body from a prototype or EOF.
+fn brace_span(ext: &str, lines: &[&str], start_idx: usize) -> (usize, bool) {
     let js = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
     let rust = ext == "rs";
     let go = ext == "go";
@@ -2179,7 +2342,7 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                 b')' => {
                     parens -= 1;
                     if shell_subshell_body && parens <= 0 && depth == 0 {
-                        return idx + 1;
+                        return (idx + 1, true);
                     }
                     if parens <= 0
                         && depth == 0
@@ -2190,7 +2353,7 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                             .get(idx + 1)
                             .is_some_and(|next| next.trim_start().starts_with('{'))
                     {
-                        return idx + 1;
+                        return (idx + 1, false);
                     }
                 }
                 b'{' => {
@@ -2209,17 +2372,94 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                     } else if saw_body || saw_inner {
                         depth -= 1;
                         if depth <= 0 && saw_body && parens <= 0 {
-                            return idx + 1;
+                            return (idx + 1, true);
                         }
                     }
                 }
-                b';' if depth == 0 && parens <= 0 => return idx + 1,
+                b';' if depth == 0 && parens <= 0 => return (idx + 1, false),
                 _ => {}
             }
             i += 1;
         }
     }
-    lines.len()
+    (lines.len(), false)
+}
+
+fn scan_python_line(raw: &str, in_triple: &mut Option<&[u8; 3]>, paren_depth: &mut i32) {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        if let Some(delim) = *in_triple {
+            if bytes[i..].starts_with(delim) {
+                *in_triple = None;
+                i += 3;
+            } else if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_sq {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                if bytes[i] == b'\'' {
+                    in_sq = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_dq {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                if bytes[i] == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *in_triple = Some(b"\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *in_triple = Some(b"'''");
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'(' | b'[' | b'{' => *paren_depth += 1,
+            b')' | b']' | b'}' => *paren_depth = (*paren_depth - 1).max(0),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Ignore apparent declarations inside docstrings and continued expressions.
+pub(crate) fn python_statement_starts(lines: &[&str]) -> Vec<bool> {
+    let mut in_triple = None;
+    let mut parens = 0;
+    lines
+        .iter()
+        .map(|line| {
+            let start = in_triple.is_none() && parens == 0;
+            scan_python_line(line, &mut in_triple, &mut parens);
+            start
+        })
+        .collect()
 }
 
 fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
@@ -2228,70 +2468,7 @@ fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
     let mut in_triple: Option<&[u8; 3]> = None;
     let mut paren_depth: i32 = 0;
 
-    let scan_line_state = |raw: &str, in_triple: &mut Option<&[u8; 3]>, paren_depth: &mut i32| {
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        let mut in_sq = false;
-        let mut in_dq = false;
-        while i < bytes.len() {
-            if let Some(delim) = *in_triple {
-                if bytes[i..].starts_with(delim) {
-                    *in_triple = None;
-                    i += 3;
-                } else if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_sq {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\'' {
-                        in_sq = false;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            if in_dq {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if bytes[i] == b'"' {
-                        in_dq = false;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'#' {
-                break;
-            }
-            if bytes[i..].starts_with(b"\"\"\"") {
-                *in_triple = Some(b"\"\"\"");
-                i += 3;
-                continue;
-            }
-            if bytes[i..].starts_with(b"'''") {
-                *in_triple = Some(b"'''");
-                i += 3;
-                continue;
-            }
-            match bytes[i] {
-                b'\'' => in_sq = true,
-                b'"' => in_dq = true,
-                b'(' | b'[' | b'{' => *paren_depth += 1,
-                b')' | b']' | b'}' => *paren_depth = (*paren_depth - 1).max(0),
-                _ => {}
-            }
-            i += 1;
-        }
-    };
-
-    scan_line_state(lines[start_idx], &mut in_triple, &mut paren_depth);
+    scan_python_line(lines[start_idx], &mut in_triple, &mut paren_depth);
     for (idx, raw) in lines.iter().enumerate().skip(start_idx + 1) {
         let trimmed = raw.trim();
         if in_triple.is_none() && paren_depth == 0 && !trimmed.is_empty() && !trimmed.starts_with('#')
@@ -2304,7 +2481,7 @@ fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
         if !trimmed.is_empty() {
             last_non_blank = idx;
         }
-        scan_line_state(raw, &mut in_triple, &mut paren_depth);
+        scan_python_line(raw, &mut in_triple, &mut paren_depth);
     }
     last_non_blank + 1
 }
@@ -2645,6 +2822,71 @@ fn code_span(ext: &str, lines: &[&str], idx: usize) -> (usize, usize) {
     (idx + 1, end)
 }
 
+/// A candidate function starting at idx, using the same extent rules as
+/// symbol slices. Unlike a slice, never extend an unclosed brace to EOF.
+pub(crate) fn function_end(
+    ext: &str,
+    lines: &[&str],
+    idx: usize,
+    budget: &mut usize,
+) -> Option<usize> {
+    let line = lines[idx].trim();
+    if line.is_empty() {
+        return None;
+    }
+    let function = match ext {
+        "py" | "pyi" => line.starts_with("def ") || line.starts_with("async def "),
+        "rs" => {
+            strip_rust_visibility(line)
+                .split_whitespace()
+                .find(|w| {
+                    !w.starts_with('"')
+                        && !matches!(*w, "async" | "const" | "unsafe" | "extern")
+                })
+                == Some("fn")
+        }
+        "go" => line.starts_with("func "),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            let decl = line.strip_prefix("export ").unwrap_or(line);
+            let default = decl.starts_with("default ");
+            let decl = decl.strip_prefix("default ").unwrap_or(decl);
+            let decl = decl.strip_prefix("async ").unwrap_or(decl);
+            let binding = ["const ", "let ", "var "]
+                .iter()
+                .any(|kw| decl.starts_with(kw));
+            let named = |s: &str| s.starts_with("function ") || s.starts_with("function*");
+            // Look at the final arrow, not a callback type in the parameter list.
+            let arrow = decl
+                .rsplit_once("=>")
+                .is_some_and(|(_, tail)| tail.trim_start().starts_with('{'));
+            let expression = binding
+                && decl.split_once('=').is_some_and(|(_, rhs)| {
+                    let rhs = rhs.trim_start();
+                    let rhs = rhs.strip_prefix("async ").unwrap_or(rhs);
+                    named(rhs) || rhs.starts_with("function(")
+                });
+            named(decl)
+                || expression
+                || ((binding || default) && arrow)
+                || ((!decl.contains("=>") || arrow) && member_decl_name(ext, lines, idx).is_some())
+        }
+        "c" | "cpp" | "cc" | "h" | "hpp" | "cs" | "java" => {
+            line.contains('(') && member_decl_name(ext, lines, idx).is_some()
+        }
+        _ => false,
+    };
+    if !function {
+        return None;
+    }
+    let (end, complete) = if matches!(ext, "py" | "pyi") {
+        (find_python_span_end(lines, idx), true)
+    } else {
+        brace_span(ext, lines, idx)
+    };
+    *budget = budget.saturating_sub(end - idx);
+    complete.then_some(end)
+}
+
 fn nested_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {
     (0..lines.len())
         .filter(|&i| lines[i].contains(symbol))
@@ -2804,6 +3046,7 @@ fn missing_symbol_message(file: &str, ext: &str, lines: &[&str], symbol: &str) -
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
+    FlagSpec::flag("line_number", Some('n'), Some("line-number")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
@@ -2811,6 +3054,15 @@ pub(crate) fn run_slice_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
+) -> (i32, String, String) {
+    run_slice_sync_with_stdin(args, cwd, ctx, None)
+}
+
+pub(crate) fn run_slice_sync_with_stdin(
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("slice", SLICE_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -2821,8 +3073,8 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end[,start-end...] | file:line | file#symbol[,sym2]> [...]",
-                "View line ranges (several comma-separated ranges per file) or symbol bodies from one or more files.",
+                "[OPTIONS] <file:start-end[,start-end...] | file:line | file#symbol[,sym2] | file start-end | file start end> [...]",
+                "View line ranges (several comma-separated ranges per file) or symbol bodies from one or more files (or /dev/stdin / -).",
                 SLICE_SPECS,
             ),
             String::new(),
@@ -2836,7 +3088,7 @@ pub(crate) fn run_slice_sync(
         return (
             1,
             String::new(),
-            "slice: usage: slice <file:start-end[,start-end...] | file:line | file#symbol[,sym2]> [...]\n"
+            "slice: usage: slice <file:start-end[,start-end...] | file:line | file#symbol[,sym2] | file start-end | file start end> [...]\n"
                 .to_string(),
         );
     }
@@ -2844,20 +3096,38 @@ pub(crate) fn run_slice_sync(
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
+    let mut stdin_reader = stdin;
+    let mut stdin_cache: Option<Result<Arc<Vec<u8>>, String>> = None;
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
-    for raw in &specs {
-        let Some(target) = crate::slice_symbol::parse_slice_target(raw, context) else {
-            err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end, file:start-end,start-end, file:line, or file#symbol)\n"
-            ));
-            code = 1;
-            continue;
+    for parsed_target in parse_slice_args(&specs, context) {
+        let (target, raw) = match parsed_target {
+            Ok(pair) => pair,
+            Err(raw) => {
+                err.push_str(&format!(
+                    "slice: invalid spec '{raw}' (expected file:start-end, file:start-end,start-end, file:line, file#symbol, file start-end, or file start end)\n"
+                ));
+                code = 1;
+                continue;
+            }
         };
         let file_str = target.file;
-        let read = if crate::shell::fence::is_null_device(file_str) {
+        let read = if matches!(file_str, "-" | "/dev/stdin") {
+            stdin_cache
+                .get_or_insert_with(|| match stdin_reader.take() {
+                    Some(reader) => {
+                        let mut buf = Vec::new();
+                        PipeReaderAdapter(reader)
+                            .read_to_end(&mut buf)
+                            .map(|_| Arc::new(buf))
+                            .map_err(|e| e.to_string())
+                    }
+                    None => Err("no stdin available".to_string()),
+                })
+                .clone()
+        } else if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
-            Ok(std::sync::Arc::new(Vec::new()))
+            Ok(Arc::new(Vec::new()))
         } else {
             let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -2867,7 +3137,9 @@ pub(crate) fn run_slice_sync(
                     continue;
                 }
             };
-            workspace_cache::global().read_file_verified(&full)
+            workspace_cache::global()
+                .read_file_verified(&full)
+                .map_err(|e| e.to_string())
         };
         match read {
             Ok(bytes) => {
@@ -2877,7 +3149,7 @@ pub(crate) fn run_slice_sync(
                 let text = decoded.text;
                 let lines: Vec<&str> = text.lines().collect();
                 match target.selectors {
-                    crate::slice_symbol::SliceSelectors::Ranges(ranges) => {
+                    SliceSelectors::Ranges(ranges) => {
                         // The file is read and decoded once; every range is its own headed section,
                         // in the order given.
                         for (start_l, end_l) in ranges {
@@ -2908,7 +3180,7 @@ pub(crate) fn run_slice_sync(
                             }
                         }
                     }
-                    crate::slice_symbol::SliceSelectors::Symbols(syms) => {
+                    SliceSelectors::Symbols(syms) => {
                         let ext = Path::new(file_str)
                             .extension()
                             .and_then(|e| e.to_str())
@@ -5644,5 +5916,121 @@ baz() {
         assert_eq!(resolve_symbol_spans("sh", &sh_masked, "foo"), vec![(1, 5)]);
         assert_eq!(resolve_symbol_spans("sh", &sh_masked, "bar"), vec![(6, 8)]);
         assert_eq!(resolve_symbol_spans("sh", &sh_masked, "baz"), vec![(9, 11)]);
+    }
+
+    #[test]
+    fn slice_accepts_separate_line_range_syntaxes_and_dash_n() {
+        let base = std::env::temp_dir().join(format!("wyldsh_slice_flex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let body: String = (1..=20).map(|n| format!("line{n}\n")).collect();
+        fs::write(base.join("f.txt"), &body).unwrap();
+        fs::write(base.join("g.txt"), "g1\ng2\ng3\ng4\n").unwrap();
+        let ctx = test_ctx();
+        let run = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            run_slice_sync(&owned, &base, &ctx)
+        };
+
+        let expected_1_3 = "==> f.txt:1-3 (of 20) <==\n1: line1\n2: line2\n3: line3\n";
+
+        // 1. slice <file> <start> <end>
+        let (code, out, err) = run(&["f.txt", "1", "3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // 2. slice <file> <start-end>
+        let (code, out, err) = run(&["f.txt", "1-3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // 3. slice <file> <start:end>
+        let (code, out, err) = run(&["f.txt", "1:3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // 4. slice -n <range> <file> (dash, colon, and two-number variants)
+        let (code, out, err) = run(&["-n", "1-3", "f.txt"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+        let (code, out, err) = run(&["-n", "1:3", "f.txt"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+        let (code, out, err) = run(&["-n", "1", "3", "f.txt"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // -n alongside canonical form and comma-separated separate ranges
+        let (code, out, err) = run(&["-n", "f.txt:1-3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+        let (code, out, err) = run(&["f.txt", "1-2,19:20"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "==> f.txt:1-2 (of 20) <==\n1: line1\n2: line2\n\n\
+             ==> f.txt:19-20 (of 20) <==\n19: line19\n20: line20\n"
+        );
+
+        // Single line argument uses -C context, and multiple targets can mix forms
+        let (code, out, err) = run(&["-C", "0", "f.txt", "5", "g.txt", "2", "3"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "==> f.txt:5-5 (of 20) <==\n5: line5\n\n\
+             ==> g.txt:2-3 (of 4) <==\n2: g2\n3: g3\n"
+        );
+
+        // Bare file without any range is still rejected cleanly
+        let (code, _, err) = run(&["f.txt"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("slice: invalid spec 'f.txt'"), "{err}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_reads_dev_stdin_and_dash_when_piped_issue315() {
+        let base = std::env::temp_dir().join(format!("wyldsh_slice_stdin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = test_ctx();
+        let run_piped = |input: &[u8], args: &[&str]| {
+            let (reader, mut writer) = deno_task_shell::pipe();
+            let data = input.to_vec();
+            let writer_thread = std::thread::spawn(move || {
+                let _ = writer.write_all(&data);
+            });
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            let res = run_slice_sync_with_stdin(&owned, &base, &ctx, Some(reader));
+            writer_thread.join().unwrap();
+            res
+        };
+
+        // /dev/stdin with canonical range.
+        let (code, out, err) = run_piped(b"a\nb\nc\nd\ne\n", &["/dev/stdin:2-4"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert_eq!(out, "==> /dev/stdin:2-4 (of 5) <==\n2: b\n3: c\n4: d\n");
+
+        // Separate range and repeated selector reusing cached stdin buffer across /dev/stdin and `-`.
+        let (code, out, err) =
+            run_piped(b"l1\nl2\nl3\nl4\n", &["/dev/stdin", "1", "2", "-", "4-4"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert_eq!(
+            out,
+            "==> /dev/stdin:1-2 (of 4) <==\n1: l1\n2: l2\n\n\
+             ==> -:4-4 (of 4) <==\n4: l4\n"
+        );
+
+        // Canonical `-:range` works after `--`.
+        let (code, out, err) = run_piped(b"l1\nl2\nl3\nl4\n", &["--", "-:4-4"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert_eq!(out, "==> -:4-4 (of 4) <==\n4: l4\n");
+
+        // Range-first `-n` syntax with `/dev/stdin`.
+        let (code, out, err) = run_piped(b"x1\nx2\nx3\n", &["-n", "2-3", "/dev/stdin"]);
+        assert_eq!(code, 0, "stderr: {err}");
+        assert_eq!(out, "==> /dev/stdin:2-3 (of 3) <==\n2: x2\n3: x3\n");
+
+        // Without piped stdin, /dev/stdin fails cleanly instead of hitting the filesystem.
+        let (code, out, err) = run_slice_sync(&["/dev/stdin:1-2".into()], &base, &ctx);
+        assert_eq!(code, 1);
+        assert!(out.is_empty());
+        assert!(err.contains("no stdin available"), "stderr: {err}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
