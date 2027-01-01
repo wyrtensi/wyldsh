@@ -9,11 +9,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures::future::join_all;
+mod flight;
+mod prefetch;
+mod rank;
+mod schedule;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
 use htmd::{Element, HtmlToMarkdown};
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION};
+use reqwest::header::{
+    HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION, PROXY_AUTHENTICATE,
+};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -185,8 +190,8 @@ fn is_fake_ip_candidate(ip: IpAddr) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Default)]
-struct ProxyConfig {
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
+pub(crate) struct ProxyConfig {
     http_proxy: Option<String>,
     https_proxy: Option<String>,
     all_proxy: Option<String>,
@@ -195,6 +200,8 @@ struct ProxyConfig {
     /// The proxies above that the command itself set (`HTTP_PROXY=... fetch ...`) and that are not
     /// among the user's own settings. Nobody vouched for them, so they are checked like any page.
     set_by_command: Vec<String>,
+    /// No proxy is set above, but Windows uses a PAC script to choose one. wyldsh does not read it.
+    only_pac: bool,
 }
 
 // Preserve blank entries until after choosing the source. Clearing a setting
@@ -322,107 +329,59 @@ fn parse_wininet_proxy_server(raw: &str) -> (Option<String>, Option<String>, Opt
     (http_p, https_p, socks_p)
 }
 
+#[derive(Default)]
 struct WinInetProxy {
     http: Option<String>,
     https: Option<String>,
     all: Option<String>,
     overrides: Vec<String>,
+    /// Whether a PAC script chooses the proxy. "Automatically detect settings" does not count: it is
+    /// on by default, also on networks without a proxy.
+    pac_script: bool,
 }
 
+/// Asks Windows which proxy settings it uses. The registry key of the user is not enough: a policy
+/// can replace those settings with the ones of the machine.
 #[cfg(windows)]
-fn read_wininet_proxy() -> Option<WinInetProxy> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null_mut;
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+fn read_wininet_proxy() -> WinInetProxy {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpGetIEProxyConfigForCurrentUser, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
     };
-
-    fn wide_z(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    let mut found = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    // SAFETY: `found` is a valid place for the answer.
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut found) } == 0 {
+        return WinInetProxy::default();
     }
-
-    let subkey = wide_z(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let enable_val = wide_z("ProxyEnable");
-    let mut enabled: u32 = 0;
-    let mut enabled_len: u32 = std::mem::size_of::<u32>() as u32;
-    let st = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            enable_val.as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&mut enabled as *mut u32).cast::<c_void>(),
-            &mut enabled_len,
-        )
-    };
-    if st != 0 || enabled == 0 {
-        return None;
-    }
-
-    let read_sz = |name: &str| -> Option<String> {
-        let val_w = wide_z(name);
-        let mut bytes_len: u32 = 0;
-        let st1 = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                null_mut(),
-                &mut bytes_len,
-            )
-        };
-        if st1 != 0 || !(2..=64 * 1024).contains(&bytes_len) {
+    let take = |text: *mut u16| {
+        if text.is_null() {
             return None;
         }
-        let mut buf: Vec<u16> = vec![0u16; (bytes_len as usize).div_ceil(2)];
-        let st2 = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                buf.as_mut_ptr().cast::<c_void>(),
-                &mut bytes_len,
-            )
+        // SAFETY: Windows returned `text`. It ends with a zero, and the caller must free it.
+        let value = unsafe {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            GlobalFree(text.cast());
+            value
         };
-        if st2 != 0 {
-            return None;
-        }
-        let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-        (!s.is_empty()).then_some(s)
+        nonblank(Some(value))
     };
-
-    let server = read_sz("ProxyServer")?;
-    let (http_p, https_p, all_p) = parse_wininet_proxy_server(&server);
-    let overrides = read_sz("ProxyOverride")
-        .map(|s| {
-            s.split([';', ','])
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(WinInetProxy {
-        http: http_p,
-        https: https_p,
-        all: all_p,
-        overrides,
-    })
+    let (server, bypass, script) =
+        (take(found.lpszProxy), take(found.lpszProxyBypass), take(found.lpszAutoConfigUrl));
+    let (http, https, all) = parse_wininet_proxy_server(&server.unwrap_or_default());
+    let overrides = bypass
+        .unwrap_or_default()
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect();
+    WinInetProxy { http, https, all, overrides, pac_script: script.is_some() }
 }
 
 #[cfg(not(windows))]
-fn read_wininet_proxy() -> Option<WinInetProxy> {
-    None
+fn read_wininet_proxy() -> WinInetProxy {
+    WinInetProxy::default()
 }
 
 type SettingLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
@@ -443,14 +402,7 @@ fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfi
 fn proxy_config_from(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
     let mut cfg = proxy_settings(&|key| explicit_setting(env, &[key]), &registry_setting);
     if cfg.http_proxy.is_none() && cfg.https_proxy.is_none() && cfg.all_proxy.is_none() {
-        if let Some(wp) = read_wininet_proxy() {
-            cfg.http_proxy = wp.http;
-            cfg.https_proxy = wp.https;
-            cfg.all_proxy = wp.all;
-            if cfg.no_proxy.is_empty() {
-                cfg.no_proxy = wp.overrides;
-            }
-        }
+        cfg.use_windows_settings(read_wininet_proxy());
     }
     cfg
 }
@@ -492,7 +444,27 @@ fn proxy_settings(explicit: &SettingLookup<'_>, registry: &SettingLookup<'_>) ->
             .map(|s| parse_cidr_list(&s))
             .unwrap_or_default(),
         set_by_command: Vec::new(),
+        only_pac: false,
     }
+}
+
+/// Whether all of `text` matches `pattern`, in which `*` stands for any text. A command chooses both
+/// and can make them very long, so this takes one pass and no memory.
+fn matches_wildcards(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(mut rest) = parts.next().and_then(|start| text.strip_prefix(start)) else {
+        return false;
+    };
+    let Some(end) = parts.next_back() else {
+        return rest.is_empty();
+    };
+    for part in parts {
+        let Some(at) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[at + part.len()..];
+    }
+    rest.ends_with(end)
 }
 
 fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, port: u16) -> bool {
@@ -537,6 +509,10 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
     if pat.is_empty() {
         return false;
     }
+    // Windows bypass lists hold rules such as `10.*`.
+    if pat.contains('*') {
+        return matches_wildcards(pattern, host_lower);
+    }
     if host_lower == pat {
         return true;
     }
@@ -546,6 +522,16 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
 }
 
 impl ProxyConfig {
+    fn use_windows_settings(&mut self, wp: WinInetProxy) {
+        self.http_proxy = wp.http;
+        self.https_proxy = wp.https;
+        self.all_proxy = wp.all;
+        if self.no_proxy.is_empty() {
+            self.no_proxy = wp.overrides;
+        }
+        self.only_pac = wp.pac_script && self.proxies().next().is_none();
+    }
+
     fn proxies(&self) -> impl Iterator<Item = &String> {
         [&self.http_proxy, &self.https_proxy, &self.all_proxy]
             .into_iter()
@@ -561,17 +547,35 @@ impl ProxyConfig {
             .to_ascii_lowercase();
         let host_ip = clean_host.parse::<IpAddr>().ok();
         let port = url.port_or_known_default().unwrap_or(80);
-        if self
-            .no_proxy
-            .iter()
-            .any(|rule| matches_no_proxy_rule(rule, &clean_host, host_ip, port))
-        {
+        let bypassed = if is_loopback_origin(url) {
+            // To a proxy elsewhere, `localhost` is its own machine, not this PC. As in Windows, only
+            // this rule sends it such a request, for example to record it in a debugging proxy.
+            !self
+                .no_proxy
+                .iter()
+                .any(|rule| rule.eq_ignore_ascii_case("<-loopback>"))
+        } else {
+            self.no_proxy
+                .iter()
+                .any(|rule| matches_no_proxy_rule(rule, &clean_host, host_ip, port))
+        };
+        if bypassed {
             return None;
         }
         match url.scheme() {
             "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
             "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
             _ => None,
+        }
+    }
+
+    /// What to add to the message when a direct connection to `url` fails, which is what happens on
+    /// a network that lets only its proxy out.
+    fn pac_hint(&self, url: &Url) -> &'static str {
+        if self.only_pac && !is_loopback_origin(url) {
+            " (hint: Windows uses a PAC script to choose the proxy. wyldsh does not read PAC scripts. If this URL needs a proxy, set HTTP_PROXY/HTTPS_PROXY to its address in Windows or where wyldsh is started)"
+        } else {
+            ""
         }
     }
 }
@@ -1746,13 +1750,13 @@ async fn validate_hop_and_route(
     let (parsed, route) = validate_hop_sync(url_str, policy, proxy_cfg)?;
     if let Some(HopRoute::Proxy(proxy)) = &route {
         if proxy_cfg.set_by_command.contains(proxy) {
-            check_command_proxy(proxy, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
+            check_command_proxy(proxy, &parsed, policy, proxy_cfg).await?;
         }
     }
     if let Some(route) = route {
         return Ok((parsed, route));
     }
-    check_resolved_host(&parsed, policy, &proxy_cfg.allow_cidrs, false).await?;
+    check_resolved_host(&parsed, policy, proxy_cfg, false).await?;
     Ok((parsed, HopRoute::Direct))
 }
 
@@ -1762,13 +1766,13 @@ async fn check_command_proxy(
     proxy: &str,
     target: &Url,
     policy: SsrfPolicy,
-    allow_cidrs: &[IpCidr],
+    proxy_cfg: &ProxyConfig,
 ) -> Result<(), String> {
     let parsed = Url::parse(proxy).map_err(|e| format!("fetch: invalid proxy URL: {e}"))?;
     let host = parsed.host_str().unwrap_or_default();
     let named = !is_disallowed_hostname(host, SsrfPolicy::LoopbackOnly);
     if !named
-        || check_resolved_host(&parsed, SsrfPolicy::LoopbackOnly, allow_cidrs, false)
+        || check_resolved_host(&parsed, SsrfPolicy::LoopbackOnly, proxy_cfg, false)
             .await
             .is_err()
     {
@@ -1776,7 +1780,7 @@ async fn check_command_proxy(
             "[blocked by SSRF guard: the command set a proxy on a private address ('{host}'); set HTTP_PROXY/HTTPS_PROXY in Windows or where wyldsh is started, or allow the address with WYLDSH_SSRF_ALLOW_CIDRS]"
         ));
     }
-    check_resolved_host(target, policy, allow_cidrs, true).await
+    check_resolved_host(target, policy, proxy_cfg, true).await
 }
 
 /// Looks the host up and refuses it when any of its addresses is not allowed. `through_proxy`: the
@@ -1785,7 +1789,7 @@ async fn check_command_proxy(
 async fn check_resolved_host(
     parsed: &Url,
     policy: SsrfPolicy,
-    allow_cidrs: &[IpCidr],
+    proxy_cfg: &ProxyConfig,
     through_proxy: bool,
 ) -> Result<(), String> {
     let host_str = parsed.host_str().unwrap_or_default();
@@ -1795,8 +1799,9 @@ async fn check_resolved_host(
         Ok(found) => found.collect(),
         Err(_) if through_proxy => return Ok(()),
         Err(e) => {
+            let hint = proxy_cfg.pac_hint(parsed);
             return Err(format!(
-                "[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}]"
+                "[blocked by SSRF guard: DNS lookup failed for '{host_str}': {e}{hint}]"
             ))
         }
     };
@@ -1809,7 +1814,7 @@ async fn check_resolved_host(
         if through_proxy && is_fake_ip_candidate(addr.ip()) {
             continue;
         }
-        if !is_ip_allowed_with_allowlist(addr.ip(), policy, allow_cidrs) {
+        if !is_ip_allowed_with_allowlist(addr.ip(), policy, &proxy_cfg.allow_cidrs) {
             let hint = if is_fake_ip_candidate(addr.ip()) {
                 " (hint: if using a TUN/fake-IP proxy, set HTTP_PROXY/HTTPS_PROXY or WYLDSH_SSRF_ALLOW_CIDRS=198.18.0.0/15)"
             } else {
@@ -1852,12 +1857,17 @@ fn client_for_hop(
 }
 
 /// Validates a strict public URL (honoring live env + WinINET proxies & `WYLDSH_SSRF_ALLOW_CIDRS`)
-/// and returns the matching `reqwest::Client`. Used by `websearch` providers and `wyldsh update`.
+/// and returns the matching `reqwest::Client`, with the settings `send_hint` needs. Used by
+/// `wyldsh update`.
 pub(crate) async fn client_for_strict_url(
     url_str: &str,
     env: Option<&HashMap<OsString, OsString>>,
-) -> Result<(Url, Client), String> {
-    client_for_url_with_policy(url_str, SsrfPolicy::Strict, env).await
+) -> Result<(Client, ProxyConfig), String> {
+    let rt = web_runtime()?;
+    let proxy_cfg = resolve_proxy_config(env);
+    let (_, route) = validate_hop_and_route(url_str, SsrfPolicy::Strict, &proxy_cfg).await?;
+    let client = client_for_hop(rt, SsrfPolicy::Strict, &route, &proxy_cfg)?;
+    Ok((client, proxy_cfg))
 }
 
 pub(crate) async fn client_for_url_with_policy(
@@ -1884,7 +1894,7 @@ pub(crate) async fn validate_and_route_url(
     if let Some(route) = route_opt {
         if let HopRoute::Proxy(ref proxy) = route {
             if proxy_cfg.set_by_command.contains(proxy) {
-                check_command_proxy(proxy, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
+                check_command_proxy(proxy, &parsed, policy, &proxy_cfg).await?;
             }
         }
         let pinned = match &route {
@@ -2157,6 +2167,94 @@ fn page_tag(mut tag: String, tokens: Option<&str>) -> String {
     tag
 }
 
+/// What to add to the message when a request gets no answer: reqwest only says "error sending
+/// request".
+pub(crate) fn send_hint(e: &reqwest::Error, proxy_cfg: &ProxyConfig) -> String {
+    let Some(url) = e.url() else {
+        return String::new();
+    };
+    let proxy = proxy_cfg.proxy_for_url(url);
+    // Only the address: the URL of a proxy can hold a login.
+    let via = proxy.map_or_else(String::new, |proxy| {
+        let address = proxy
+            .trim_end_matches('/')
+            .rsplit(['@', '/'])
+            .next()
+            .unwrap_or_default();
+        format!(" through proxy {address}")
+    });
+    // After the connection is made, a server can put words of its own into the error.
+    if !e.is_connect() {
+        return via;
+    }
+    // How the proxy answered the CONNECT of an HTTPS request is a private error type of hyper-util.
+    // Only its text identifies it, and the headers that name the accepted logins are lost.
+    let cause = std::iter::successors(std::error::Error::source(e), |cause| cause.source()).last();
+    let reason = match cause.map(ToString::to_string).unwrap_or_default().as_str() {
+        "tunnel error: proxy authorization required" => {
+            format!(
+                " — HTTP 407: {}",
+                proxy_login_hint(&HeaderMap::new(), proxy.unwrap_or_default())
+            )
+        }
+        "tunnel error: unsuccessful" => {
+            " — the proxy refused to connect to this host, or could not reach it".into()
+        }
+        // Connecting has its own time limit, shorter than the one for the request.
+        _ if e.is_timeout() => {
+            let limit = DEFAULT_CONNECT_TIMEOUT_MS;
+            format!(
+                ": timed out after {limit}ms while connecting{}",
+                proxy_cfg.pac_hint(url)
+            )
+        }
+        cause => format!(": {cause}{}", proxy_cfg.pac_hint(url)),
+    };
+    format!("{via}{reason}")
+}
+
+/// What to do about the proxy at the URL `proxy`, which wants a login. `headers` name the logins
+/// that it accepts.
+fn proxy_login_hint(headers: &HeaderMap, proxy: &str) -> String {
+    let offers: Vec<&str> = headers
+        .get_all(PROXY_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|offer| offer.split_whitespace().next())
+        .collect();
+    // Repeat only names from this list: the header is text from the network.
+    let logins: Vec<&str> = ["Negotiate", "NTLM", "Kerberos", "Digest", "Basic"]
+        .into_iter()
+        .filter(|login| offers.iter().any(|offer| offer.eq_ignore_ascii_case(login)))
+        .collect();
+    let accepts = if logins.is_empty() {
+        String::new()
+    } else {
+        format!(" (it accepts {})", logins.join(", "))
+    };
+    let problem = if proxy.contains('@') {
+        "refused the login in the proxy URL"
+    } else {
+        "requires a login"
+    };
+    format!("the proxy {problem}{accepts}. wyldsh can send only a Basic login, from the proxy URL. Any other type needs a proxy on this PC that adds the login, with HTTP_PROXY/HTTPS_PROXY set to it")
+}
+
+/// What to add to the message when the answer to a request is an error.
+fn answer_hint(resp: &reqwest::Response, proxy_cfg: &ProxyConfig) -> String {
+    // Without a proxy, and inside the tunnel of an HTTPS request, a 407 is from the server.
+    let proxy = proxy_cfg
+        .proxy_for_url(resp.url())
+        .filter(|_| resp.url().scheme() == "http");
+    match proxy {
+        Some(proxy) if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            proxy_login_hint(resp.headers(), proxy)
+        }
+        _ => http_hint(resp.status(), resp.headers()),
+    }
+}
+
 fn http_hint(status: StatusCode, headers: &HeaderMap) -> String {
     match status.as_u16() {
         401 => "authentication required; check credentials in an authorized client".into(),
@@ -2387,9 +2485,35 @@ async fn fetch_url_internal(
     // run first. The DNS SSRF check runs later, inside the timeout budget,
     // and only on a cache miss: a fresh cached body was fully validated when
     // it was fetched, so a warm hit works even if DNS is broken.
-    if let Err(msg) = validate_hop_sync(&opts.url, initial_policy, &proxy_cfg) {
-        return fail_fetch(start, msg, 2, "web · blocked");
-    }
+    let initial_url = match validate_hop_sync(&opts.url, initial_policy, &proxy_cfg) {
+        Ok((url, _)) => url,
+        Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
+    };
+
+    // A waiter must still use its own cache policy, filters and SSRF checks.
+    // Never merge explicit refreshes, writes or URLs with credentials.
+    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
+    let lookup_timed_out_msg = |url: &Url| {
+        let hint = proxy_cfg.pac_hint(url);
+        format!("fetch: {}: timed out after {}ms{hint}", opts.url, timeout.as_millis())
+    };
+    let flight = (!opts.fresh && opts.out_file.is_none() && hide_logins(&opts.url) == opts.url)
+        .then(|| flight::Flight::register(&opts.url, opts.raw, initial_policy, &proxy_cfg));
+    let _permit = if let Some(flight) = &flight {
+        match tokio::time::timeout(timeout, flight.enter()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                return fail_fetch(
+                    start,
+                    lookup_timed_out_msg(&initial_url),
+                    124,
+                    "web · timed out",
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
@@ -2451,19 +2575,18 @@ async fn fetch_url_internal(
         }
     }
 
-    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
-    let deadline = Instant::now() + timeout;
-    let (initial_url, mut cur_route) = {
+    let deadline = start + timeout;
+    let mut cur_route = {
         let rem = deadline.saturating_duration_since(Instant::now());
         match tokio::time::timeout(rem, validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg))
             .await
         {
-            Ok(Ok(v)) => v,
+            Ok(Ok((_, route))) => route,
             Ok(Err(msg)) => return fail_fetch(start, msg, 2, "web · blocked"),
             Err(_) => {
                 return fail_fetch(
                     start,
-                    format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis()),
+                    lookup_timed_out_msg(&initial_url),
                     124,
                     "web · timed out",
                 );
@@ -2502,16 +2625,16 @@ async fn fetch_url_internal(
         let r = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                let reason = if e.is_timeout() {
-                    format!("timed out after {}ms", timeout.as_millis())
-                } else if e.is_connect() {
+                let reason = if e.is_connect() {
                     format!("connection failed: {e}")
+                } else if e.is_timeout() {
+                    format!("timed out after {}ms", timeout.as_millis())
                 } else {
                     e.to_string()
                 };
                 return fail_fetch(
                     start,
-                    format!("fetch: {}: {reason}", opts.url),
+                    format!("fetch: {}: {reason}{}", opts.url, send_hint(&e, &proxy_cfg)),
                     if e.is_timeout() { 124 } else { 1 },
                     if e.is_timeout() { "web · timed out" } else { "web · error" },
                 );
@@ -2644,7 +2767,7 @@ async fn fetch_url_internal(
         .and_then(extract_content_type_charset);
 
     if !status.is_success() {
-        let hint = http_hint(status, resp.headers());
+        let hint = answer_hint(&resp, &proxy_cfg);
         let error = if hint.is_empty() {
             format!("fetch: HTTP {} for {}", status.as_u16(), opts.url)
         } else {
@@ -4486,6 +4609,9 @@ pub struct SearchOptions {
     pub query: String,
     pub limit: usize,
     pub fetch_count: usize,
+    pub first: Option<usize>,
+    pub prefetch: usize,
+    pub rank: bool,
     pub max_chars: Option<usize>,
     pub fresh: bool,
     pub timeout_ms: Option<u64>,
@@ -4664,12 +4790,16 @@ pub async fn run_websearch_with_env(
     }
 
     if opts.fetch_count == 0 {
+        let warming = prefetch::start(&hits, &opts, env);
         let mut out = String::from("[untrusted web results]\n");
         for (idx, hit) in hits.iter().enumerate() {
             let title = collapse_whitespace_single_line(&hit.title);
             let url = collapse_whitespace_single_line(&hit.url);
             let snip = collapse_whitespace_single_line(&hit.snippet);
             out.push_str(&format!("{}. {} | {} | {}\n", idx + 1, title, url, snip));
+        }
+        if opts.prefetch > 0 {
+            out.push_str(&format!("[prefetch: scheduled {warming} background requests]\n"));
         }
         return SearchOutcome {
             stdout: out,
@@ -4698,8 +4828,8 @@ pub async fn run_websearch_with_env(
                 query: Some(opts.query.clone()),
                 timeout_ms: opts.timeout_ms,
                 out_file: None,
-            llms: false,
-            no_rewrite: false,
+                llms: false,
+                no_rewrite: false,
             },
             false,
             false,
@@ -4707,9 +4837,23 @@ pub async fn run_websearch_with_env(
             Some(env),
         )
     });
-    let fetched = join_all(futs).await;
-
-    assemble_websearch_outcome(provider.name(), &hits[..n_fetch], &fetched)
+    let mut pages = schedule::collect_pages(futs, opts.first).await;
+    if opts.rank {
+        rank::reorder(&hits, &mut pages, &opts.query);
+    }
+    let skipped = n_fetch - pages.len();
+    let (selected, fetched): (Vec<_>, Vec<_>) = pages
+        .into_iter()
+        .map(|(index, page)| (hits[index].clone(), page))
+        .unzip();
+    let mut outcome = assemble_websearch_outcome(provider.name(), &selected, &fetched);
+    if skipped > 0 {
+        outcome.stdout.push_str(&format!(
+            "\n[partial: stopped early, {skipped} pending pages omitted]\n"
+        ));
+        outcome.web_tag.push_str(&format!(" · {skipped} omitted"));
+    }
+    outcome
 }
 
 async fn query_provider(
@@ -4728,13 +4872,13 @@ async fn query_provider(
                 return Err("SOCKS proxy is not supported; use an HTTP/HTTPS proxy".into());
             }
             if proxy_cfg.set_by_command.iter().any(|p| p == p_uri) {
-                check_command_proxy(p_uri, &parsed, policy, &proxy_cfg.allow_cidrs).await?;
+                check_command_proxy(p_uri, &parsed, policy, &proxy_cfg).await?;
             }
             return get_or_build_proxy_client(rt, p_uri);
         }
         client_for_hop(rt, policy, &HopRoute::Direct, &proxy_cfg)
     };
-    let resp = match provider {
+    let request = match provider {
         SearchProvider::Brave(key) => client_for(
             "https://api.search.brave.com/res/v1/web/search",
             SsrfPolicy::Strict,
@@ -4743,11 +4887,7 @@ async fn query_provider(
         .get("https://api.search.brave.com/res/v1/web/search")
         .query(&[("q", query), ("count", &limit.to_string())])
         .header("X-Subscription-Token", key)
-        .header(ACCEPT, "application/json")
-        .timeout(timeout)
-        .send()
-        .await
-        .map_err(|e| e.without_url().to_string())?,
+        .header(ACCEPT, "application/json"),
         SearchProvider::Tavily(key) => {
             client_for("https://api.tavily.com/search", SsrfPolicy::Strict)
                 .await?
@@ -4758,10 +4898,6 @@ async fn query_provider(
                     "max_results": limit,
                     "search_depth": "basic"
                 }))
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?
         }
         SearchProvider::Exa(key) => client_for("https://api.exa.ai/search", SsrfPolicy::Strict)
             .await?
@@ -4771,11 +4907,7 @@ async fn query_provider(
                 "query": query,
                 "numResults": limit,
                 "contents": { "highlights": { "numSentences": 2 } }
-            }))
-            .timeout(timeout)
-            .send()
-            .await
-            .map_err(|e| e.without_url().to_string())?,
+            })),
         SearchProvider::Searxng(base) => {
             let url = format!("{}/search", base.trim_end_matches('/'));
             let (parsed, route) =
@@ -4787,10 +4919,6 @@ async fn query_provider(
                 .get(parsed)
                 .query(&[("q", query), ("format", "json")])
                 .header(ACCEPT, "application/json")
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?
         }
         SearchProvider::Keenable(key) => {
             let body = serde_json::json!({ "query": query, "max_results": limit });
@@ -4804,17 +4932,16 @@ async fn query_provider(
                 Some(key) => client.post(endpoint).header("X-API-Key", key),
                 None => client.post(endpoint).header("X-Keenable-Title", "wyldsh"),
             };
-            req.header(ACCEPT, "application/json")
-                .json(&body)
-                .timeout(timeout)
-                .send()
-                .await
-                .map_err(|e| e.without_url().to_string())?
+            req.header(ACCEPT, "application/json").json(&body)
         }
     };
+    let resp = request.timeout(timeout).send().await.map_err(|e| {
+        let hint = send_hint(&e, &proxy_cfg);
+        format!("{}{hint}", e.without_url())
+    })?;
 
     if !resp.status().is_success() {
-        let hint = http_hint(resp.status(), resp.headers());
+        let hint = answer_hint(&resp, &proxy_cfg);
         return Err(format!("HTTP {} {hint}", resp.status().as_u16())
             .trim_end()
             .to_owned());
@@ -7136,6 +7263,15 @@ MIT
         }
         assert!(route("http://127.0.0.1:7890", true).await.is_ok());
 
+        let cfg = ProxyConfig {
+            http_proxy: Some("http://10.0.0.1:3128".into()),
+            no_proxy: vec!["<-loopback>".into()],
+            set_by_command: vec!["http://10.0.0.1:3128".into()],
+            ..Default::default()
+        };
+        let this_pc = validate_hop_and_route("http://localhost:3000/", SsrfPolicy::LoopbackOnly, &cfg).await;
+        assert!(this_pc.err().unwrap().contains("private address"));
+
         let env = HashMap::from([("HTTPS_PROXY".into(), "http://10.0.0.1:3128".into())]);
         assert_eq!(
             resolve_proxy_config(Some(&env)).set_by_command,
@@ -7310,5 +7446,317 @@ MIT
         for ext in [".txt", ".meta.json", ".display.txt", ".struct.json"] {
             let _ = fs::remove_file(rt.cache_dir.join(format!("{key}{ext}")));
         }
+    }
+
+    fn sidecar_opts(url: &str) -> FetchOptions {
+        FetchOptions {
+            url: url.into(),
+            ..Default::default()
+        }
+    }
+
+    /// Answers every request with `answer`. Returns its port and the number of its connections.
+    async fn counting_server(ip: &str, answer: String) -> (u16, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(format!("{ip}:0")).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                let _ = sock.read(&mut [0u8; 1024]).await;
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, connections)
+    }
+
+    fn page_with(text: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+    }
+
+    fn redirect_to(url: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    fn proxy_env(port: u16, no_proxy: &str) -> HashMap<OsString, OsString> {
+        let proxy = format!("http://127.0.0.1:{port}");
+        HashMap::from([("HTTP_PROXY".into(), proxy.into()), ("NO_PROXY".into(), no_proxy.into())])
+    }
+
+    async fn fetch_with_proxy(url: &str, allow_local: bool, port: u16, no_proxy: &str) -> FetchResult {
+        let opts = FetchOptions { fresh: true, ..sidecar_opts(url) };
+        fetch_url_internal(opts, allow_local, true, None, Some(&proxy_env(port, no_proxy))).await
+    }
+
+    #[tokio::test]
+    async fn a_server_on_this_pc_is_read_without_the_proxy() {
+        let (proxy, asked) = counting_server("127.0.0.1", page_with("from the proxy")).await;
+        for (host, ip) in [
+            ("localhost", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.8.9.10", "127.8.9.10"),
+            ("[::1]", "[::1]"),
+        ] {
+            let (port, _) = counting_server(ip, page_with("from this PC")).await;
+            let url = format!("http://{host}:{port}/");
+            let page = fetch_with_proxy(&url, true, proxy, "").await;
+            assert!(page.stdout.contains("from this PC"), "{url}: {page:?}");
+            assert_eq!(asked.swap(0, Ordering::Relaxed), 0, "{url} reached the proxy");
+
+            let page = fetch_with_proxy(&url, true, proxy, "<-loopback>").await;
+            assert!(page.stdout.contains("from the proxy"), "{url}: {page:?}");
+            assert_eq!(asked.swap(0, Ordering::Relaxed), 1, "{url} did not reach the proxy");
+        }
+
+        let (port, _) = counting_server("127.0.0.1", page_with("{\"results\": []}")).await;
+        let provider = SearchProvider::Searxng(format!("http://localhost:{port}"));
+        let env = proxy_env(proxy, "");
+        let found = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(3), &env).await;
+        assert!(found.is_ok_and(|hits| hits.is_empty()), "the search server on this PC was not asked");
+
+        // Other addresses still go through the proxy, also when a page on this PC redirects to them.
+        let (port, _) = counting_server("127.0.0.1", redirect_to("http://1.1.1.1/")).await;
+        for url in ["http://1.1.1.1/", &format!("http://localhost:{port}/")] {
+            let page = fetch_with_proxy(url, true, proxy, "").await;
+            assert!(page.stdout.contains("from the proxy"), "{url}: {page:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_loopback_rule_sends_requests_for_this_pc_to_the_proxy() {
+        let proxied = |rules: &str, url: &str| {
+            let cfg = ProxyConfig {
+                all_proxy: Some("http://proxy:3128".into()),
+                no_proxy: rules.split(';').map(str::to_string).collect(),
+                ..Default::default()
+            };
+            cfg.proxy_for_url(&Url::parse(url).unwrap()).is_some()
+        };
+        for url in [
+            "http://localhost:3000/",
+            "https://LOCALHOST./",
+            "http://app.localhost/",
+            "https://127.0.0.1/",
+            "http://127.255.255.254/",
+            "http://[::1]/",
+        ] {
+            for rules in ["", "<local>", "corp.example"] {
+                assert!(!proxied(rules, url), "{url} with {rules:?}");
+            }
+            for rules in ["<-loopback>", "<-Loopback>;<local>", "<local>;<-loopback>"] {
+                assert!(proxied(rules, url), "{url} with {rules:?}");
+            }
+        }
+        for url in ["http://localhost.example/", "http://128.0.0.1/", "https://[::2]/"] {
+            for rules in ["", "<-loopback>"] {
+                assert!(proxied(rules, url), "{url} with {rules:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_does_not_let_other_pages_reach_this_pc() {
+        let (port, reached) = counting_server("127.0.0.1", page_with("SECRET")).await;
+        for host in ["localhost", "app.localhost", "127.0.0.1", "127.8.9.10", "[::1]"] {
+            let url = format!("http://{host}:{port}/");
+            let (proxy, asked) = counting_server("127.0.0.1", redirect_to(&url)).await;
+            for no_proxy in ["", "<-loopback>"] {
+                let redirected = fetch_with_proxy("http://1.1.1.1/", true, proxy, no_proxy).await;
+                assert_eq!(asked.swap(0, Ordering::Relaxed), 1, "{url}");
+                let search = fetch_with_proxy(&url, false, proxy, no_proxy).await;
+                assert_eq!(asked.swap(0, Ordering::Relaxed), 0, "{url}");
+                for page in [redirected, search] {
+                    assert_eq!(page.exit_code, 2, "{url}: {page:?}");
+                    assert!(page.stderr.contains("blocked by SSRF guard"), "{url}: {page:?}");
+                }
+            }
+        }
+        assert_eq!(reached.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_pac_script_counts_only_when_windows_has_no_manual_proxy() {
+        for (server, pac_script, only_pac) in [
+            ("", true, true),
+            ("", false, false),
+            ("proxy:8080", true, false),
+            ("https=proxy:8080", true, false),
+            ("socks=proxy:1080", true, false),
+        ] {
+            let (http, https, all) = parse_wininet_proxy_server(server);
+            let mut cfg = ProxyConfig::default();
+            cfg.use_windows_settings(WinInetProxy { http, https, all, pac_script, ..Default::default() });
+            assert_eq!(cfg.only_pac, only_pac, "{server}");
+        }
+    }
+
+    /// Answers every connection with `answer`, then waits until the other side closes it.
+    async fn server_that_sends(answer: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock.read(&mut [0u8; 1024]).await;
+                let _ = sock.write_all(&answer).await;
+                while sock.read(&mut [0u8; 1024]).await.is_ok_and(|n| n > 0) {}
+            }
+        });
+        address
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_wants_a_login_is_named() {
+        let refusal = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nProxy-Authenticate: ntlm, Basic realm=\"read this\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let address = server_that_sends(refusal.into()).await;
+        for (login, problem) in [("", "requires a login"), ("bob:canary@", "refused the login in the proxy URL")] {
+            let proxy = OsString::from(format!("http://{login}{address}"));
+            let env = HashMap::from(["HTTP_PROXY", "HTTPS_PROXY"].map(|key| (key.into(), proxy.clone())));
+
+            let mut messages = Vec::new();
+            for url in ["http://1.1.1.1/", "https://1.1.1.1/"] {
+                let opts = FetchOptions { fresh: true, ..sidecar_opts(url) };
+                messages.push(fetch_url_internal(opts, true, true, None, Some(&env)).await.stderr);
+            }
+            assert!(messages[0].contains("Negotiate, NTLM, Basic"), "{}", messages[0]);
+            for server in ["http://1.1.1.1", "https://1.1.1.1"] {
+                let provider = SearchProvider::Searxng(server.into());
+                let found = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(3), &env).await;
+                messages.push(found.unwrap_err());
+            }
+            for message in messages {
+                assert!(message.contains("HTTP 407") && message.contains("HTTP_PROXY/HTTPS_PROXY"), "{message}");
+                assert!(message.contains(&format!("the proxy {problem}")), "{message}");
+                assert!(!message.contains("canary") && !message.contains("read this"), "{message}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_cannot_pose_as_a_proxy_that_wants_a_login() {
+        let server = server_that_sends(b"HTTP/1.1 407 Give me your password\r\nContent-Length: 0\r\n\r\n".into()).await;
+        let env = HashMap::from([("NO_PROXY".into(), "*".into())]);
+        let page = fetch_url_internal(sidecar_opts(&format!("http://{server}/")), true, true, None, Some(&env)).await;
+        assert!(page.stderr.contains("HTTP 407") && !page.stderr.contains("proxy"), "{}", page.stderr);
+
+        // An HTTP/2 server can put a text of its own into the error: SETTINGS, then GOAWAY.
+        let text = b"tunnel error: proxy authorization required";
+        let mut frames = vec![0, 0, 0, 4, 0, 0, 0, 0, 0];
+        frames.extend([0, 0, 8 + text.len() as u8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 11]);
+        frames.extend(text);
+        let server = server_that_sends(frames).await;
+        let client = Client::builder().no_proxy().http2_prior_knowledge().build().unwrap();
+        let e = client.get(format!("http://{server}/")).send().await.unwrap_err();
+        assert!(format!("{e:?}").contains("proxy authorization required"), "{e:?}");
+        assert_eq!(send_hint(&e, &ProxyConfig::default()), "");
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_does_not_connect_to_the_host_is_named() {
+        let proxy = server_that_sends(b"HTTP/1.1 403 Blocked by policy\r\n\r\n".into()).await;
+        let env = HashMap::from([("HTTPS_PROXY".into(), format!("http://bob:canary@{proxy}").into())]);
+        let page = fetch_url_internal(sidecar_opts("https://1.1.1.1/"), true, true, None, Some(&env)).await;
+        assert!(page.stderr.contains(&format!(" through proxy {proxy} — the proxy refused")), "{}", page.stderr);
+        assert!(!page.stderr.contains("canary"), "{}", page.stderr);
+        assert_eq!(page.exit_code, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_says_why() {
+        let server = server_that_sends(b"this is not TLS".into()).await;
+        let env = HashMap::from([("NO_PROXY".into(), "*".into())]);
+        let page = fetch_url_internal(sidecar_opts(&format!("https://{server}/")), true, true, None, Some(&env)).await;
+        assert!(page.stderr.contains("(os error ") && !page.stderr.contains("proxy"), "{}", page.stderr);
+
+        // A '#' in the password ends the address early: wyldsh looks for a host with the name of the user.
+        let proxy = format!("http://{}:12#canary@127.0.0.1:9", unresolvable_host());
+        let env = HashMap::from([("HTTPS_PROXY".into(), proxy.into())]);
+        let page = fetch_url_internal(sidecar_opts("https://1.1.1.1/"), true, true, None, Some(&env)).await;
+        assert!(!page.stderr.contains("canary") && !page.stderr.contains(":12"), "{}", page.stderr);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_takes_too_long_names_its_own_time_limit() {
+        // The proxy accepts the connection, but never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let env = HashMap::from([("HTTPS_PROXY".into(), format!("http://{proxy}").into())]);
+        let fetch = async |timeout_ms, message: &str| {
+            // `fresh: true` ensures both probes reach the proxy concurrently instead of
+            // coalescing on `flight::Flight` (PR #303).
+            let opts = FetchOptions { fresh: true, timeout_ms: Some(timeout_ms), ..sidecar_opts("https://1.1.1.1/") };
+            let page = fetch_url_internal(opts, true, true, None, Some(&env)).await;
+            assert!(page.stderr.contains(message), "{}", page.stderr);
+            assert_eq!(page.exit_code, 124);
+        };
+        let connecting = format!(" through proxy {proxy}: timed out after 3000ms while connecting");
+        let request = format!("timed out after 200ms through proxy {proxy}");
+        let provider = SearchProvider::Searxng("https://1.1.1.1".into());
+        let search = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(8), &env);
+        let (_, _, found) = tokio::join!(fetch(DEFAULT_TOTAL_TIMEOUT_MS, &connecting), fetch(200, &request), search);
+        let message = found.unwrap_err();
+        assert!(message.contains(&connecting), "{message}");
+    }
+
+    /// Windows refuses a label of more than 63 characters by itself, so no DNS server is asked.
+    fn unresolvable_host() -> String {
+        format!("{}.example", "x".repeat(64))
+    }
+
+    #[tokio::test]
+    async fn a_direct_request_that_cannot_connect_names_the_pac_script() {
+        let unresolvable = format!("https://{}/", unresolvable_host());
+        for only_pac in [true, false] {
+            let cfg = ProxyConfig { only_pac, ..Default::default() };
+            let lookup = validate_hop_and_route(&unresolvable, SsrfPolicy::Strict, &cfg).await.err().unwrap();
+            assert_eq!(lookup.contains("PAC script"), only_pac, "{lookup}");
+            for url in [&unresolvable, "https://0.0.0.0/"] {
+                let e = web_runtime().unwrap().strict_client.get(url).send().await.unwrap_err();
+                assert_eq!(send_hint(&e, &cfg).contains("HTTPS_PROXY"), only_pac, "{e:?}");
+            }
+        }
+        let cfg = ProxyConfig { only_pac: true, ..Default::default() };
+        for local in ["http://localhost:3000/", "http://127.0.0.1:3000/", "http://[::1]:3000/"] {
+            assert_eq!(cfg.pac_hint(&Url::parse(local).unwrap()), "", "{local}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_wildcard_bypass_rule_skips_the_proxy_but_not_the_address_check() {
+        for (rule, host, bypassed) in [
+            ("10.*", "10.1.2.3", true),
+            ("10.*", "110.1.2.3", false),
+            ("192.168.*", "192.168.7.7", true),
+            ("192.168.*", "192.169.7.7", false),
+            ("10.*:80", "10.1.2.3", true),
+            ("10.*:8080", "10.1.2.3", false),
+            ("*.corp.*", "wiki.corp.example", true),
+            ("*.corp.example", "corp.example", true),
+            ("10.*.5", "10.1.2.5", true),
+            ("10.*.5", "10.5", false),
+        ] {
+            assert_eq!(matches_no_proxy_rule(rule, host, host.parse().ok(), 80), bypassed, "{rule} {host}");
+        }
+        // A command chooses both, and can make them this long.
+        for (letters, bypassed) in [(100_000, true), (99_999, false)] {
+            let (rule, host) = ("*a".repeat(100_000), "a".repeat(letters));
+            assert_eq!(matches_no_proxy_rule(&rule, &host, None, 80), bypassed);
+        }
+
+        let mut cfg = ProxyConfig {
+            http_proxy: Some("http://localhost:7890".into()),
+            no_proxy: vec!["10.*".into(), "x*".into()],
+            ..Default::default()
+        };
+        for (host, refusal) in [("10.1.2.3".into(), "is not allowed"), (unresolvable_host(), "DNS lookup failed")] {
+            let url = format!("http://{host}/");
+            let refused = validate_hop_and_route(&url, SsrfPolicy::LoopbackOnly, &cfg).await.err().unwrap();
+            assert!(refused.contains(refusal), "{refused}");
+        }
+        cfg.allow_cidrs = parse_cidr_list("10.0.0.0/8");
+        let allowed = validate_hop_and_route("http://10.1.2.3/", SsrfPolicy::LoopbackOnly, &cfg).await;
+        assert!(matches!(allowed, Ok((_, HopRoute::Direct))));
     }
 }

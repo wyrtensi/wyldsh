@@ -338,10 +338,10 @@ pub(crate) fn run_cut_sync(
         pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
         return 0;
     }
+    // `-d ''` is a NUL, as in GNU cut.
     let delim = parsed
         .last_str("delimiter")
-        .and_then(|v| v.chars().next())
-        .unwrap_or('\t');
+        .map_or('\t', |v| v.chars().next().unwrap_or('\0'));
     let only_delimited = parsed.has("only_delimited");
     let complement = parsed.has("complement");
     let mode = parsed.last_of(&["fields", "chars", "bytes"]);
@@ -893,68 +893,64 @@ impl ShellCommand for XargsCommand {
     }
 }
 
+/// The arguments in the input of `xargs`, and the error that ended the list early. With `-I`
+/// (`line_mode`) each line is one argument.
 fn split_xargs_items(
     bytes: &[u8],
     null_sep: bool,
     line_mode: bool,
     ctx: &ExecCtx,
-) -> Vec<String> {
+) -> (Vec<String>, Option<&'static str>) {
     let pref = ctx.fallback_preference();
     if null_sep {
-        return bytes
+        // The last NUL ends an argument, it does not start another one.
+        let list = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+        if bytes.is_empty() {
+            return (Vec::new(), None);
+        }
+        let items = list
             .split(|&b| b == 0)
-            .filter(|seg| !seg.is_empty())
             .map(|seg| {
                 let dec = crate::encoding::decode_bytes_smart(seg, pref, true);
                 ctx.record_lossy_replacements(dec.invalid_sequences);
                 dec.text
             })
             .collect();
+        return (items, None);
     }
     let dec = crate::encoding::decode_bytes_smart(bytes, pref, true);
     ctx.record_lossy_replacements(dec.invalid_sequences);
-    let raw = dec.text;
-    if line_mode {
-        return raw
-            .lines()
-            .map(|l| l.trim_end_matches('\r'))
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.to_string())
-            .collect();
-    }
     let mut items = Vec::new();
-    let mut cur = String::new();
+    // `Some("")` is an empty argument that was quoted, `None` is no argument.
+    let mut cur: Option<String> = None;
     let mut quote: Option<char> = None;
-    let mut chars = raw.chars().peekable();
+    let mut chars = dec.text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else if ch == '\\' && q == '"' {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            } else {
-                cur.push(ch);
+        match (quote, ch) {
+            (Some(q), _) if ch == q => quote = None,
+            (Some(_), '\n') => break,
+            (Some(_), _) => cur.get_or_insert_default().push(ch),
+            (None, '\r') if matches!(chars.peek(), None | Some('\n')) => {}
+            (None, '\n') => items.extend(cur.take()),
+            (None, ' ' | '\t') if !line_mode => items.extend(cur.take()),
+            (None, ' ' | '\t') if cur.is_none() => {}
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                cur.get_or_insert_default();
             }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                items.push(std::mem::take(&mut cur));
-            }
-        } else if ch == '\\' {
-            if let Some(n) = chars.next() {
-                cur.push(n);
-            }
-        } else {
-            cur.push(ch);
+            (None, '\\') => cur.get_or_insert_default().extend(chars.next()),
+            (None, _) => cur.get_or_insert_default().push(ch),
         }
     }
-    if !cur.is_empty() {
-        items.push(cur);
-    }
-    items
+    let error = match quote {
+        Some('"') => "xargs: unmatched double quote; use -0 for names with quotes",
+        Some(_) => "xargs: unmatched single quote; use -0 for names with quotes",
+        None => {
+            items.extend(cur);
+            return (items, None);
+        }
+    };
+    (items, Some(error))
 }
 
 /// The exit code of `xargs` after a command that ended with `code`.
@@ -1072,7 +1068,15 @@ pub(crate) fn run_xargs_sync(
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return 124;
     }
-    let mut items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    let (mut items, input_error) =
+        split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    if let Some(e) = input_error {
+        let _ = stderr.write_line(e);
+        // As with GNU xargs, the arguments before the error are still used.
+        if items.is_empty() {
+            return 1;
+        }
+    }
     // An argument cannot hold a NUL, so it ends there, as with the real `xargs`.
     for item in &mut items {
         item.truncate(item.find('\0').unwrap_or(item.len()));
@@ -1130,7 +1134,7 @@ pub(crate) fn run_xargs_sync(
             .collect()
     };
 
-    let mut overall_code = 0;
+    let mut overall_code = i32::from(input_error.is_some());
     if max_procs <= 1 || invocations.len() <= 1 {
         for (inv_cmd, inv_args) in invocations {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1233,7 +1237,8 @@ pub(crate) struct SeqPlan {
     scale: u32,
     decimals: usize,
     separator: String,
-    equal_width: bool,
+    /// Shorter numbers get zeros in front up to this width.
+    width: usize,
 }
 
 /// More numbers than any script reads; the limit keeps a typo from filling the memory.
@@ -1298,6 +1303,14 @@ pub(crate) fn parse_seq_args(args: &[String]) -> Result<SeqPlan, String> {
         Ok(if s.starts_with('-') { -value } else { value })
     };
     let decimals = decimals_of(first).max(decimals_of(step));
+    // `-w` goes by FIRST and LAST as they are written, also when LAST is never reached.
+    let written = |s: &str| {
+        let s = s.strip_prefix('+').unwrap_or(s);
+        let whole = s.split_once('.').map_or(s, |(whole, _)| whole);
+        let missing_zero = usize::from(matches!(whole, "" | "-"));
+        whole.len() + missing_zero + if decimals > 0 { decimals + 1 } else { 0 }
+    };
+    let width = if equal_width { written(first).max(written(last)) } else { 0 };
     let (first, step, last) = (parse(first)?, parse(step)?, parse(last)?);
     if step == 0 {
         return Err("seq: invalid Zero increment value: '0'".to_string());
@@ -1316,7 +1329,7 @@ pub(crate) fn parse_seq_args(args: &[String]) -> Result<SeqPlan, String> {
         scale: scale as u32,
         decimals,
         separator,
-        equal_width,
+        width,
     })
 }
 
@@ -1338,8 +1351,7 @@ pub(crate) fn run_seq_sync(args: &[String]) -> (i32, String, String) {
     if plan.count == 0 {
         return (0, String::new(), String::new());
     }
-    let end = plan.first + plan.step * (plan.count as i128 - 1);
-    let width = show(plan.first).len().max(show(end).len());
+    let width = plan.width;
     let mut out = String::new();
     for n in 0..plan.count {
         if n > 0 {
@@ -1347,8 +1359,7 @@ pub(crate) fn run_seq_sync(args: &[String]) -> (i32, String, String) {
         }
         let text = show(plan.first + plan.step * n as i128);
         match text.strip_prefix('-') {
-            _ if !plan.equal_width => out.push_str(&text),
-            Some(digits) => out.push_str(&format!("-{digits:0>w$}", w = width - 1)),
+            Some(digits) => out.push_str(&format!("-{digits:0>w$}", w = width.saturating_sub(1))),
             None => out.push_str(&format!("{text:0>width$}")),
         }
     }
@@ -4024,6 +4035,19 @@ const TIME_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+pub(crate) fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, value) = word.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((name, value))
+}
+
 pub(crate) fn run_time_sync(
     args: &[String],
     cwd: &Path,
@@ -4064,8 +4088,38 @@ pub(crate) fn run_time_sync(
         pipe_bytes(stdout, stderr, b"", b"time: missing command\n");
         return 2;
     }
+    let mut assigns = Vec::new();
+    let mut cmd_idx = rest.len();
+    for (idx, word) in rest.iter().enumerate() {
+        if let Some((k, v)) = split_env_assignment(word) {
+            assigns.push((k, v));
+        } else {
+            cmd_idx = idx;
+            break;
+        }
+    }
     let start = Instant::now();
-    let out = dispatch_nested_raw("time", &rest[0], &rest[1..], cwd, env, ctx, stdin);
+    let out = if cmd_idx == rest.len() {
+        SubcommandOutput::default()
+    } else if assigns.is_empty() {
+        dispatch_nested_raw("time", &rest[cmd_idx], &rest[cmd_idx + 1..], cwd, env, ctx, stdin)
+    } else {
+        let mut env_map = env.clone();
+        for (k, v) in assigns {
+            env_map.retain(|ek, _| !ek.to_string_lossy().eq_ignore_ascii_case(k));
+            let v = crate::shell::to_native_env_value(k, v).into_owned();
+            env_map.insert(k.into(), v.into());
+        }
+        dispatch_nested_raw(
+            "time",
+            &rest[cmd_idx],
+            &rest[cmd_idx + 1..],
+            cwd,
+            &env_map,
+            ctx,
+            stdin,
+        )
+    };
     let elapsed = start.elapsed();
     let timing = if posix {
         format!("real {:.3}\nuser 0.000\nsys 0.000\n", elapsed.as_secs_f64())
@@ -6325,12 +6379,18 @@ impl AwkVm {
                 if count == 0 {
                     return Ok(AwkVal::Num(0.0));
                 }
+                // The result is a string, even when it looks like a number.
                 match target_dest {
-                    SubTarget::WholeLine => self.split_fields(&res),
+                    SubTarget::WholeLine | SubTarget::Field(0) => {
+                        self.split_fields(&res);
+                        if let Some(line) = self.fields.first_mut() {
+                            *line = AwkVal::Str(res);
+                        }
+                    }
                     SubTarget::Var(v) if v == "NF" => self.set_nf(&AwkVal::from_input(res))?,
-                    SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
-                    SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
-                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
+                    SubTarget::Var(v) => self.set_var(v, AwkVal::Str(res)),
+                    SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::Str(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::Str(res))?,
                     SubTarget::None => {}
                 }
                 Ok(AwkVal::Num(count as f64))
@@ -9772,6 +9832,39 @@ mod tests {
         assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);
         assert!(r_time_ext.used_external, "external cmd under time must set used_external");
         assert_eq!(r_time_ext.stdout.trim(), "ext_ok");
+
+        let r_time_env_builtin = crate::shell::run_command("time FOO=1 echo hi", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_env_builtin.exit_code, 0, "{}", r_time_env_builtin.stderr);
+        assert_eq!(r_time_env_builtin.stdout, "hi\n");
+        assert!(r_time_env_builtin.stderr.contains("real\t"), "{}", r_time_env_builtin.stderr);
+
+        let r_time_env_scoped =
+            crate::shell::run_command("time -p FOO=hello printenv FOO; echo \"after=[$FOO]\"", None, None)
+                .await
+                .unwrap();
+        assert_eq!(r_time_env_scoped.exit_code, 0, "{}", r_time_env_scoped.stderr);
+        assert_eq!(r_time_env_scoped.stdout, "hello\nafter=[]\n");
+        assert!(r_time_env_scoped.stderr.contains("real "), "{}", r_time_env_scoped.stderr);
+
+        let r_time_env_ext =
+            crate::shell::run_command("time FOO=world cmd /d /c echo %FOO%", None, None)
+                .await
+                .unwrap();
+        assert_eq!(r_time_env_ext.exit_code, 0, "{}", r_time_env_ext.stderr);
+        assert!(r_time_env_ext.used_external);
+        assert_eq!(r_time_env_ext.stdout.trim(), "world");
+
+        let r_time_env_only = crate::shell::run_command("time FOO=1", None, None).await.unwrap();
+        assert_eq!(r_time_env_only.exit_code, 0, "{}", r_time_env_only.stderr);
+        assert!(r_time_env_only.stdout.is_empty());
+        assert!(r_time_env_only.stderr.contains("real\t"), "{}", r_time_env_only.stderr);
+
+        let r_time_bad_assign = crate::shell::run_command("time =notvar", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_bad_assign.exit_code, 127);
 
         // 5. --help works on all five new built-ins
         for help_cmd in [
