@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -215,6 +216,8 @@ fn resolve_omp_agent_home(
     user_profile: &Path,
     pi_config_dir: Option<&str>,
     omp_profile: Option<&str>,
+    pi_profile: Option<&str>,
+    pi_coding_agent_dir: Option<&str>,
 ) -> PathBuf {
     let config_dir = pi_config_dir
         .map(str::trim)
@@ -228,7 +231,13 @@ fn resolve_omp_agent_home(
         })
         .unwrap_or(".omp");
 
-    let valid_profile = omp_profile.map(str::trim).filter(|p| {
+    // Check `OMP_PROFILE` first; fall back to `PI_PROFILE` only when `OMP_PROFILE` is unset/empty.
+    let active_profile = omp_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| pi_profile.map(str::trim).filter(|s| !s.is_empty()));
+
+    let valid_profile = active_profile.filter(|p| {
         if p.is_empty()
             || *p == "default"
             || *p == "."
@@ -251,7 +260,9 @@ fn resolve_omp_agent_home(
     let base = user_profile.join(config_dir);
     match valid_profile {
         Some(profile) => base.join("profiles").join(profile).join("agent"),
-        None => base.join("agent"),
+        None => pi_coding_agent_dir
+            .and_then(|v| expand_tilde_env(v, user_profile))
+            .unwrap_or_else(|| base.join("agent")),
     }
 }
 
@@ -379,16 +390,20 @@ impl HomePaths {
         let claude_config_dir_env = std::env::var("CLAUDE_CONFIG_DIR").ok();
         let (claude_json_dir, claude_config_dir) =
             resolve_claude_dirs(&user_profile, claude_config_dir_env.as_deref());
-        let pi_agent_home = std::env::var("PI_CODING_AGENT_DIR")
-            .ok()
-            .and_then(|v| expand_tilde_env(&v, &user_profile))
+        let pi_coding_agent_dir = std::env::var("PI_CODING_AGENT_DIR").ok();
+        let pi_agent_home = pi_coding_agent_dir
+            .as_deref()
+            .and_then(|v| expand_tilde_env(v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".pi").join("agent"));
         let pi_config_dir = std::env::var("PI_CONFIG_DIR").ok();
         let omp_profile = std::env::var("OMP_PROFILE").ok();
+        let pi_profile = std::env::var("PI_PROFILE").ok();
         let omp_agent_home = resolve_omp_agent_home(
             &user_profile,
             pi_config_dir.as_deref(),
             omp_profile.as_deref(),
+            pi_profile.as_deref(),
+            pi_coding_agent_dir.as_deref(),
         );
         let openclaw_home = resolve_openclaw_home(
             &user_profile,
@@ -680,19 +695,22 @@ fn render_antigravity_always_on_rule(
         "- Use `wyldsh` MCP ({ANTIGRAVITY_TOOL_ROUTE}) over `run_command` for search, files, git/build/test, warm PS (`Get-ChildItem`, `$env:`, `ps:`), and web `fetch`.\n"
     ));
     out.push_str(
-        "- Batch in `run_batch`; use `compact: true`, `max_output_bytes`, `outline`/`slice`/`rg --counts`. Prefer built-in `which` over `where`, `fetch` over `curl`/`iwr` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+        "- Args: `run{cmd,cwd?,timeout_ms?,compact?,max_output_bytes?}`, `run_batch{cmds?|jobs?,cwd?}`, `session{action,id?,cmd?,wait_for?}`.\n",
+    );
+    out.push_str(
+        "- `run_batch`, `compact: true`, `max_output_bytes`, `outline`/`slice`/`rg --counts`. Prefer built-in `which` over `where`, `fetch` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(&format!(
         "- Subagents/`/swarm`: `EnableMCPTools: true` (`TypeName: \"self\"`) + `call_mcp_tool` (`ServerName: \"wyldsh\"`); else {WYLDSH_CLI_FALLBACK}.\n"
     ));
     out.push_str(
-        "- Write normal Bash (loops, `[[ ]]`, heredocs) or warm PS; other scripts go to Git Bash/PS/cmd or `shell parse error`. On `unsupported flag`, set `WYLDSH_NO_BUILTIN=<tool>`. `ls` omits `total` header lines.\n",
+        "- Write normal Bash (loops, `[[ ]]`, heredocs) or warm PS; other scripts go to Git Bash/PS/cmd or `shell parse error`. `WYLDSH_NO_BUILTIN=<tool>` on `unsupported flag`. `ls` omits `total` header lines.\n",
     );
     out.push_str(
-        "- 180s host limit (175s auto-handover); for >2m work, `session` `start` then `read` (`@exit`).\n",
+        "- 180s host limit (175s handover); >2m work: `session` `start` then `read` (`@exit`).\n",
     );
     if include_allow_shell {
-        out.push_str("- For `run_command` (TTY/host env), add `# allow-shell`.\n");
+        out.push_str("- Add `# allow-shell` for `run_command` (TTY/host env).\n");
     }
     out.push_str(
         "- Load `/wyldsh` (`skills/wyldsh/SKILL.md`) for built-ins, DAG `run_batch`, `fetch` cache, `session`.\n",
@@ -1098,10 +1116,39 @@ struct BlockedCall<'a> {
     cwd: Option<&'a str>,
     /// The host runs this tool in PowerShell rather than Bash.
     powershell: bool,
+    /// The caller has no MCP tool access (e.g. an Antigravity swarm worker).
+    cli_only: bool,
+}
+
+struct RunTarget {
+    cmd: String,
+    /// `true` when `cmd` is the actual command text rather than a placeholder.
+    literal: bool,
+    cwd: Option<String>,
 }
 
 /// Longest command repeated back to the agent inside the suggested call.
 const MAX_ECHOED_CMD: usize = 600;
+
+/// Detects Antigravity swarm worker transcripts from line 1 only (never reads the full file).
+fn is_antigravity_swarm_transcript(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let first_line = text.split('\n').next().unwrap_or("");
+    let is_user_input = first_line.contains("\"type\":\"USER_INPUT\"")
+        || first_line.contains("\"type\": \"USER_INPUT\"");
+    let is_system_message = first_line.contains("\"type\":\"SYSTEM_MESSAGE\"")
+        || first_line.contains("\"type\": \"SYSTEM_MESSAGE\"");
+    !is_user_input
+        && is_system_message
+        && first_line.contains("Your assignment (recorded on the board as #")
+}
 
 fn deny_json(host: HookHost, call: &BlockedCall) -> String {
     let reason = deny_reason(host, call);
@@ -1120,13 +1167,25 @@ fn deny_json(host: HookHost, call: &BlockedCall) -> String {
 
 /// Concise denial: the exact `wyldsh` MCP call to make next, plus CLI/escape fallback.
 fn deny_reason(host: HookHost, call: &BlockedCall) -> String {
-    let Some(next) = equivalent_run_call(call) else {
+    let Some(target) = equivalent_run_target(call) else {
         return "Blocked by wyldsh hook. This script needs the native shell: send it again unchanged with `# allow-shell` on its own last line.".to_string();
     };
+    if host == HookHost::Antigravity && call.cli_only {
+        return match equivalent_cli_call(call, &target) {
+            Some(cli) => format!(
+                "Blocked by wyldsh hook (swarm worker has no MCP). Run `{cli}` (or `wyldsh batch --stdin` for multiple commands).\nFor `shell parse error` or a live terminal/window, send the command again with `# allow-shell` on its own last line."
+            ),
+            None => "Blocked by wyldsh hook (swarm worker has no MCP). Run via `wyldsh run` or `wyldsh batch --stdin` instead of raw shell.\nFor `shell parse error` or a live terminal/window, send the command again with `# allow-shell` on its own last line.".to_string(),
+        };
+    }
+    let next = format_run_target(&target);
+    if host == HookHost::Antigravity {
+        return format!(
+            "Blocked by wyldsh hook. Call `call_mcp_tool` with ServerName \"wyldsh\", ToolName \"run\", Arguments {next} (or `mcp_wyldsh_run`/`mcp_wyldsh_run_batch`).\nWithout MCP tools (subagent/swarm), use `wyldsh run` or `wyldsh batch --stdin`; for `shell parse error` or a live TTY/window, retry with `# allow-shell` on its own last line."
+        );
+    }
     let route = match host {
-        HookHost::Antigravity => format!(
-            "`call_mcp_tool` with ServerName \"wyldsh\", ToolName \"run\", Arguments {next} (or `mcp_wyldsh_run`/`mcp_wyldsh_run_batch` if listed; without MCP, {WYLDSH_CLI_FALLBACK})"
-        ),
+        HookHost::Antigravity => unreachable!(),
         HookHost::ClaudeCode => format!("`mcp__wyldsh__run` with {next}"),
         HookHost::Zcode => format!("the wyldsh `run` tool with {next}"),
     };
@@ -1135,9 +1194,19 @@ fn deny_reason(host: HookHost, call: &BlockedCall) -> String {
     )
 }
 
-/// JSON arguments of the `run` call that does the same work, or `None` when only the native
-/// shell can run it (an oversized multi-line PowerShell script).
-fn equivalent_run_call(call: &BlockedCall) -> Option<String> {
+fn format_run_target(target: &RunTarget) -> String {
+    let shown = if target.literal {
+        Value::String(target.cmd.clone()).to_string()
+    } else {
+        target.cmd.clone()
+    };
+    match target.cwd.as_deref() {
+        Some(dir) => format!("{{\"cmd\": {shown}, \"cwd\": {}}}", Value::String(dir.to_string())),
+        None => format!("{{\"cmd\": {shown}}}"),
+    }
+}
+
+fn equivalent_run_target(call: &BlockedCall) -> Option<RunTarget> {
     let whole = call.cmd.trim();
     let mut cwd = call.cwd.map(str::to_string);
     let mut cmd = whole;
@@ -1173,17 +1242,64 @@ fn equivalent_run_call(call: &BlockedCall) -> Option<String> {
     } else {
         cmd.to_string()
     };
-    let shown = if translated.len() <= MAX_ECHOED_CMD {
-        Value::String(translated).to_string()
+    let (cmd, literal) = if translated.len() <= MAX_ECHOED_CMD {
+        (translated, true)
     } else if moved_cd {
-        "<the same command text without the leading cd>".to_string()
+        ("<the same command text without the leading cd>".to_string(), false)
     } else {
-        "<the same command text>".to_string()
+        ("<the same command text>".to_string(), false)
     };
-    Some(match cwd.filter(|dir| !dir.trim().is_empty()) {
-        Some(dir) => format!("{{\"cmd\": {shown}, \"cwd\": {}}}", Value::String(dir)),
-        None => format!("{{\"cmd\": {shown}}}"),
+    Some(RunTarget {
+        cmd,
+        literal,
+        cwd: cwd.filter(|dir| !dir.trim().is_empty()),
     })
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Direct `wyldsh` CLI invocation for callers without MCP tools, guarded against the hook's own
+/// allow-list so every suggested command runs immediately without another block.
+fn equivalent_cli_call(call: &BlockedCall, target: &RunTarget) -> Option<String> {
+    if !target.literal {
+        return None;
+    }
+    let candidate = if !call.powershell {
+        match target.cwd.as_deref() {
+            Some(dir) => format!("wyldsh run --cwd {} {}", posix_quote(dir), posix_quote(&target.cmd)),
+            None => format!("wyldsh run {}", posix_quote(&target.cmd)),
+        }
+    } else if !target.cmd.contains(['"', '\r', '\n', '\0'])
+        && target
+            .cwd
+            .as_deref()
+            .is_none_or(|d| !d.contains(['\r', '\n', '\0']))
+    {
+        match target.cwd.as_deref() {
+            Some(dir) => format!(
+                "wyldsh run --cwd {} {}",
+                ps_single_quote(dir),
+                ps_single_quote(&target.cmd)
+            ),
+            None => format!("wyldsh run {}", ps_single_quote(&target.cmd)),
+        }
+    } else {
+        // Windows PowerShell 5.1 strips/mangles `"` in native-command argv, and
+        // clean-CLI checks reject newlines: pass JSON over stdin to `wyldsh batch --stdin`.
+        let payload = match target.cwd.as_deref() {
+            Some(dir) => json!([{ "cmd": target.cmd, "cwd": dir }]),
+            None => json!([target.cmd]),
+        };
+        let json_str = serde_json::to_string(&payload).ok()?;
+        format!("{} | wyldsh batch --stdin", ps_single_quote(&json_str))
+    };
+    if candidate.len() > MAX_ECHOED_CMD + 120 {
+        return None;
+    }
+    should_allow_native_shell_for_host(HookHost::Antigravity, &candidate, false)
+        .then_some(candidate)
 }
 
 fn posix_quote(s: &str) -> String {
@@ -1862,6 +1978,11 @@ fn evaluate_pre_tool_use_hook_with_homes(
         }
         _ => None,
     };
+    let cli_only = host == HookHost::Antigravity
+        && val
+            .get("transcriptPath")
+            .and_then(Value::as_str)
+            .is_some_and(|p| is_antigravity_swarm_transcript(Path::new(p)));
     let call = BlockedCall {
         cmd,
         cwd: own_cwd
@@ -1870,6 +1991,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
             .or(session_cwd.as_deref()),
         powershell: cfg!(windows) && host == HookHost::Antigravity
             || tool_name == Some("PowerShell"),
+        cli_only,
     };
     deny_json(host, &call)
 }
@@ -2563,6 +2685,26 @@ pub fn run_install_request(
                     _ => {}
                 }
             }
+            let agy_rule = agy_config_rule_path(homes);
+            let legacy_agy_wf = legacy_agy_workflow_path(homes);
+            let wrote_agy_rule = rules.iter().any(|r| match r {
+                RuleTarget::Standalone {
+                    path,
+                    detected: true,
+                    ..
+                } => path == &agy_rule,
+                _ => false,
+            }) && (dry_run || agy_rule.is_file());
+            if wrote_agy_rule && legacy_agy_wf.is_file() && is_legacy_agy_workflow_managed(&legacy_agy_wf) {
+                if dry_run {
+                    out.push_str(&format!("  ✔ would remove legacy {}\n", legacy_agy_wf.display()));
+                } else {
+                    match fs::remove_file(&legacy_agy_wf) {
+                        Ok(()) => out.push_str(&format!("  ✔ removed legacy {}\n", legacy_agy_wf.display())),
+                        Err(e) => out.push_str(&format!("  ✗ failed removing {}: {e}\n", legacy_agy_wf.display())),
+                    }
+                }
+            }
         }
 
         // A hook may only block the shell where it can see that wyldsh is registered, so with
@@ -2818,6 +2960,69 @@ fn registered_args(t: &AgentTarget) -> Result<Option<Vec<String>>, String> {
     }
 }
 
+fn legacy_agy_workflow_path(homes: &HomePaths) -> PathBuf {
+    homes
+        .user_profile
+        .join(".gemini")
+        .join("antigravity")
+        .join("global_workflows")
+        .join("wyldsh.md")
+}
+
+fn agy_config_rule_path(homes: &HomePaths) -> PathBuf {
+    homes
+        .user_profile
+        .join(".gemini")
+        .join("config")
+        .join("rules")
+        .join("wyldsh.md")
+}
+
+/// Returns true only when `global_workflows/wyldsh.md` appears to be generated/managed by wyldsh,
+/// so user-owned files with the same name are never deleted silently.
+fn is_legacy_agy_workflow_managed(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let text = strip_bom(&raw);
+    let trimmed = text.trim_start();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("# legacy wyldsh")
+        || lower.starts_with("# wyldsh")
+        || lower.starts_with("# fastsh")
+        || lower.starts_with("# legacy fastsh")
+    {
+        return true;
+    }
+    if lower.starts_with("---") && (lower.contains("trigger: always_on") || lower.contains("name: wyldsh"))
+        && lower.contains("wyldsh")
+    {
+        return true;
+    }
+    lower.contains("wyldsh")
+        && (lower.contains("mcp_wyldsh")
+            || lower.contains("call_mcp_tool")
+            || lower.contains("wyldsh mcp"))
+}
+
+pub(crate) fn doctor_warnings_in(homes: &HomePaths) -> Vec<String> {
+    let legacy = legacy_agy_workflow_path(homes);
+    let rule = agy_config_rule_path(homes);
+    if legacy.is_file() && rule.is_file() {
+        vec![format!(
+            "stale legacy Antigravity workflow {} duplicates {}; run `wyldsh install` (if wyldsh-managed) or remove it",
+            legacy.display(),
+            rule.display()
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn doctor_warnings() -> Vec<String> {
+    HomePaths::from_env().map_or_else(|_| Vec::new(), |homes| doctor_warnings_in(&homes))
+}
+
 /// Undoes what earlier wyldsh versions wrote and later clients choke on, touching nothing else.
 /// For `wyldsh update`, which replaces the program without running `install`.
 pub fn repair_known_bad_configs() -> Vec<String> {
@@ -3025,13 +3230,9 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             RuleTarget::MarkedBlock { path, .. } => has_marked_block(path, RULE_BLOCK_START),
         })
         .collect();
-    let legacy_agy_workflow = homes
-        .user_profile
-        .join(".gemini")
-        .join("antigravity")
-        .join("global_workflows")
-        .join("wyldsh.md");
+    let legacy_agy_workflow = legacy_agy_workflow_path(homes);
     if legacy_agy_workflow.is_file()
+        && is_legacy_agy_workflow_managed(&legacy_agy_workflow)
         && !active_rules.iter().any(|r| match r {
             RuleTarget::Standalone { path, .. } | RuleTarget::MarkedBlock { path, .. } => {
                 path == &legacy_agy_workflow
@@ -8052,29 +8253,68 @@ model:
     fn resolve_omp_agent_home_handles_profiles_and_rejects_traversal() {
         let up = Path::new(r"C:\Users\alice");
         assert_eq!(
-            resolve_omp_agent_home(up, None, None),
+            resolve_omp_agent_home(up, None, None, None, None),
             up.join(".omp").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, None, Some("work")),
+            resolve_omp_agent_home(up, None, Some("work"), None, None),
             up.join(".omp").join("profiles").join("work").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, None, Some("default")),
+            resolve_omp_agent_home(up, None, Some("default"), None, None),
             up.join(".omp").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, Some(".custom-omp"), Some("team_1.dev")),
+            resolve_omp_agent_home(up, Some(".custom-omp"), Some("team_1.dev"), None, None),
             up.join(".custom-omp").join("profiles").join("team_1.dev").join("agent")
         );
         // Rejects path traversal / invalid profile syntax cleanly
         assert_eq!(
-            resolve_omp_agent_home(up, Some("../evil"), Some("../evil")),
+            resolve_omp_agent_home(up, Some("../evil"), Some("../evil"), None, None),
             up.join(".omp").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, Some(r"a\b"), Some("bad.")),
+            resolve_omp_agent_home(up, Some(r"a\b"), Some("bad."), None, None),
             up.join(".omp").join("agent")
+        );
+        // PI_PROFILE fallback when OMP_PROFILE is unset or blank
+        assert_eq!(
+            resolve_omp_agent_home(up, None, None, Some("coding"), None),
+            up.join(".omp").join("profiles").join("coding").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("  "), Some("coding"), None),
+            up.join(".omp").join("profiles").join("coding").join("agent")
+        );
+        // OMP_PROFILE takes precedence over PI_PROFILE (including explicit "default")
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("omp"), Some("coding"), None),
+            up.join(".omp").join("profiles").join("omp").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("default"), Some("coding"), None),
+            up.join(".omp").join("agent")
+        );
+        // PI_CODING_AGENT_DIR overrides default profile (with ~ expansion), ignored for named profiles
+        assert_eq!(
+            resolve_omp_agent_home(up, None, None, None, Some("~/custom-agent")),
+            up.join("custom-agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("default"), None, Some(r"D:\omp-agent")),
+            PathBuf::from(r"D:\omp-agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("work"), None, Some(r"D:\omp-agent")),
+            up.join(".omp").join("profiles").join("work").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, None, Some("coding"), Some(r"D:\omp-agent")),
+            up.join(".omp").join("profiles").join("coding").join("agent")
+        );
+        assert_eq!(
+            resolve_omp_agent_home(up, None, Some("../evil"), None, Some("~/custom-agent")),
+            up.join("custom-agent")
         );
     }
 
@@ -8679,6 +8919,9 @@ model:
         assert!(agy_rule.contains("--stdin"), "{agy_rule}");
         assert!(agy_rule.contains("/wyldsh"), "{agy_rule}");
         assert!(agy_rule.contains("# allow-shell"), "{agy_rule}");
+        assert!(agy_rule.contains("Args: `run{"), "{agy_rule}");
+        assert!(agy_rule.contains("run_batch{"), "{agy_rule}");
+        assert!(agy_rule.contains("session{"), "{agy_rule}");
         assert!(
             agy_rule.len() < 1500,
             "always_on rule must stay lean for 20K budget (len={}): {agy_rule}",
@@ -8732,6 +8975,7 @@ model:
                 cmd: "rg foo src",
                 cwd: None,
                 powershell: true,
+                cli_only: false,
             },
         );
         assert!(deny.contains("mcp_wyldsh_run"), "{deny}");
@@ -9568,15 +9812,23 @@ model:
         fs::write(&legacy_wf, "# legacy wyldsh workflow").unwrap();
 
         let exe = std::env::current_exe().unwrap();
+        let dry_inst = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
+        assert!(dry_inst.contains("would remove legacy"), "{dry_inst}");
+        assert!(legacy_wf.is_file());
+
         let inst_out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
         let skill_dir = agy_cfg_dir.join("skills").join("wyldsh");
         let skill_file = skill_dir.join("SKILL.md");
         assert!(skill_file.is_file(), "SKILL.md should be installed: {inst_out}");
         assert!(inst_out.contains("SKILL.md"), "{inst_out}");
+        assert!(inst_out.contains("removed legacy"), "{inst_out}");
+        assert!(!legacy_wf.exists(), "managed legacy workflow should be removed on install");
         let skill_txt = fs::read_to_string(&skill_file).unwrap();
         assert!(skill_txt.starts_with("---\nname: wyldsh\n"), "{skill_txt}");
         assert!(skill_txt.contains("mcp_wyldsh_run_batch"), "{skill_txt}");
 
+        // Restore a managed legacy workflow to verify uninstall cleanup too.
+        fs::write(&legacy_wf, "# legacy wyldsh workflow").unwrap();
         let dry_uout = run_uninstall_with_paths(&homes, true).unwrap();
         assert!(dry_uout.contains("SKILL.md"), "{dry_uout}");
         assert!(dry_uout.contains("global_workflows"), "{dry_uout}");
@@ -9590,6 +9842,14 @@ model:
         assert!(!skill_dir.exists());
         assert!(agy_cfg_dir.join("skills").exists());
         assert!(!legacy_wf.exists());
+
+        // User-owned global_workflows/wyldsh.md without wyldsh markers must never be deleted.
+        fs::write(&legacy_wf, "# My personal notes\nDo not delete.\n").unwrap();
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(legacy_wf.is_file(), "user-owned workflow must survive install");
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(legacy_wf.is_file(), "user-owned workflow must survive uninstall");
+        let _ = fs::remove_file(&legacy_wf);
 
         fs::create_dir_all(&skill_dir).unwrap();
         fs::write(&skill_file, "---\nname: wyldsh\n---\n").unwrap();
@@ -9855,7 +10115,7 @@ console.log("GUARD_TRUTH_TABLE_OK");
         assert_eq!(yaml_single_quote("abc\x7fdef"), r#""abc\u007Fdef""#);
         assert_eq!(toml_string("abc\x7fdef"), r#""abc\u007Fdef""#);
         assert_eq!(
-            resolve_omp_agent_home(Path::new(r"C:\Users\alice"), Some("C:evil"), None),
+            resolve_omp_agent_home(Path::new(r"C:\Users\alice"), Some("C:evil"), None, None, None),
             PathBuf::from(r"C:\Users\alice\.omp\agent")
         );
 
@@ -9909,6 +10169,147 @@ console.log("GUARD_TRUTH_TABLE_OK");
             orig_cfg
         );
         assert!(agy_cfg_dir.join("rules").join("wyldsh.md").is_file());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn doctor_warnings_detects_stale_legacy_antigravity_workflow() {
+        let (base, homes) = temp_homes("doctor_legacy_wf");
+        assert!(doctor_warnings_in(&homes).is_empty());
+
+        let rule_dir = homes.user_profile.join(".gemini").join("config").join("rules");
+        fs::create_dir_all(&rule_dir).unwrap();
+        fs::write(rule_dir.join("wyldsh.md"), "# wyldsh\n").unwrap();
+        assert!(doctor_warnings_in(&homes).is_empty());
+
+        let wf_dir = homes
+            .user_profile
+            .join(".gemini")
+            .join("antigravity")
+            .join("global_workflows");
+        fs::create_dir_all(&wf_dir).unwrap();
+        fs::write(wf_dir.join("wyldsh.md"), "# legacy wyldsh workflow\n").unwrap();
+        let warnings = doctor_warnings_in(&homes);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("global_workflows"), "{warnings:?}");
+        assert!(warnings[0].contains("config"), "{warnings:?}");
+
+        fs::remove_file(rule_dir.join("wyldsh.md")).unwrap();
+        assert!(doctor_warnings_in(&homes).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_swarm_worker_denies_with_wyldsh_cli_fallback() {
+        let (base, homes) = temp_homes("swarm_cli_fallback");
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        fs::write(
+            agy_cfg_dir.join("mcp_config.json"),
+            r#"{"mcpServers":{"wyldsh":{"command":"wyldsh.exe"}}}"#,
+        )
+        .unwrap();
+        let swarm_transcript = base.join("swarm.jsonl");
+        fs::write(
+            &swarm_transcript,
+            concat!(
+                r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"Your assignment (recorded on the board as #29 for @worker):\nDo work."}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let user_transcript = base.join("user.jsonl");
+        fs::write(
+            &user_transcript,
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Your assignment (recorded on the board as #29 for @worker)"}"#,
+        )
+        .unwrap();
+        let invalid_transcript = base.join("invalid.jsonl");
+        fs::write(&invalid_transcript, "not json at all\n").unwrap();
+        let missing_transcript = base.join("missing.jsonl");
+
+        let eval = |cmd: &str, cwd: &str, transcript: &Path| -> Value {
+            let payload = json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": cmd, "Cwd": cwd }
+                },
+                "transcriptPath": transcript.to_string_lossy()
+            });
+            let out = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Antigravity,
+                &payload.to_string(),
+                Some(&homes),
+            );
+            serde_json::from_str(&out).unwrap()
+        };
+
+        let extract_tick = |reason: &str, prefix: &str| -> String {
+            let start = reason
+                .find(prefix)
+                .unwrap_or_else(|| panic!("{prefix} not in {reason}"))
+                + prefix.len();
+            let end = reason[start..].find('`').unwrap() + start;
+            reason[start..end].to_string()
+        };
+
+        let simple = eval("git status -sb", r"D:\repo", &swarm_transcript);
+        let reason = simple["reason"].as_str().unwrap();
+        assert_eq!(simple["decision"], "deny", "{simple}");
+        assert!(!reason.contains("call_mcp_tool"), "{reason}");
+        assert!(reason.lines().count() <= 2 && reason.len() < 1000, "{reason}");
+        let cli = extract_tick(reason, "Run `");
+        if cfg!(windows) {
+            assert_eq!(cli, r"wyldsh run --cwd 'D:\repo' 'git status -sb'", "{reason}");
+        }
+        assert!(should_allow_native_shell_for_host(HookHost::Antigravity, &cli, false), "{cli}");
+
+        let quoted = eval(r#"rg "hello world" src"#, r"D:\repo", &swarm_transcript);
+        let qreason = quoted["reason"].as_str().unwrap();
+        assert_eq!(quoted["decision"], "deny", "{quoted}");
+        assert!(!qreason.contains("call_mcp_tool"), "{qreason}");
+        assert!(qreason.lines().count() <= 2 && qreason.len() < 1000, "{qreason}");
+        let qcli = extract_tick(qreason, "Run `");
+        if cfg!(windows) {
+            assert_eq!(
+                qcli,
+                r#"'[{"cmd":"rg \"hello world\" src","cwd":"D:\\repo"}]' | wyldsh batch --stdin"#,
+                "{qreason}"
+            );
+        }
+        assert!(should_allow_native_shell_for_host(HookHost::Antigravity, &qcli, false), "{qcli}");
+
+        let squoted = eval("rg 'foo bar' src", r"D:\repo", &swarm_transcript);
+        let sreason = squoted["reason"].as_str().unwrap();
+        let scli = extract_tick(sreason, "Run `");
+        if cfg!(windows) {
+            assert_eq!(scli, r"wyldsh run --cwd 'D:\repo' 'rg ''foo bar'' src'", "{sreason}");
+        }
+        assert!(should_allow_native_shell_for_host(HookHost::Antigravity, &scli, false), "{scli}");
+
+        let long_cmd = format!("echo {}", "x".repeat(5000));
+        let long_res = eval(&long_cmd, r"D:\repo", &swarm_transcript);
+        let lreason = long_res["reason"].as_str().unwrap();
+        assert!(!lreason.contains("call_mcp_tool"), "{lreason}");
+        assert!(
+            lreason.contains("`wyldsh run`") && lreason.contains("`wyldsh batch --stdin`"),
+            "{lreason}"
+        );
+        assert!(lreason.contains("`# allow-shell`"), "{lreason}");
+        assert!(lreason.lines().count() <= 2 && lreason.len() < 1000, "{lreason}");
+
+        for path in [&user_transcript, &invalid_transcript, &missing_transcript] {
+            let res = eval("git status", r"D:\repo", path);
+            let r = res["reason"].as_str().unwrap();
+            assert_eq!(res["decision"], "deny", "{path:?}: {res}");
+            assert!(r.contains("call_mcp_tool"), "{path:?}: {r}");
+            assert!(
+                r.contains("`wyldsh run`") && r.contains("`wyldsh batch --stdin`"),
+                "{path:?}: {r}"
+            );
+            assert!(r.contains("`# allow-shell`"), "{path:?}: {r}");
+            assert!(r.lines().count() <= 2 && r.len() < 1000, "{path:?}: {r}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }
