@@ -235,6 +235,13 @@ impl Drop for Worker {
     }
 }
 
+fn worker_bootstrap() -> String {
+    format!(
+        "command -v bash >/dev/null 2>&1 && bash --noprofile --norc -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) ))' || exit 125\nexec bash --noprofile --norc -c {}",
+        posix_single_quote(WORKER)
+    )
+}
+
 impl Worker {
     fn healthy(&self) -> bool {
         self.last_use.elapsed() < IDLE
@@ -258,10 +265,7 @@ impl Worker {
                 ],
             );
         }
-        let bootstrap = format!(
-            "command -v bash >/dev/null 2>&1 || exit 125\nexec bash --noprofile --norc -c {}",
-            posix_single_quote(WORKER)
-        );
+        let bootstrap = worker_bootstrap();
         *args.last_mut().expect("remote bootstrap") = if ssh {
             format!("sh -c {}", posix_single_quote(&bootstrap)).into()
         } else {
@@ -674,5 +678,16 @@ mod tests {
         assert!(!reusable);
         assert_eq!(ready.exit_code, 255);
         assert_eq!(ready.stderr, b"Permission denied (publickey).\n");
+    }
+
+    #[test]
+    fn worker_bootstrap_requires_bash_4_4_or_exits_125() {
+        let script = worker_bootstrap();
+        assert!(
+            script.contains("BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4)"),
+            "missing Bash >= 4.4 guard: {script}"
+        );
+        assert!(script.contains("|| exit 125"), "missing exit 125 fallback: {script}");
+        assert!(script.contains("exec bash --noprofile --norc -c "), "{script}");
     }
 }

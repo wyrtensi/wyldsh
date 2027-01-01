@@ -228,6 +228,7 @@ fn build_walk(
     max_depth: Option<usize>,
     apply_default_noise: bool,
     threads: usize,
+    root_filter: Option<(ExecCtx, PathBuf)>,
 ) -> WalkBuilder {
     let mut wb = WalkBuilder::new(&roots[0]);
     for r in roots.iter().skip(1) {
@@ -243,10 +244,21 @@ fn build_walk(
         .follow_links(follow_links)
         .max_depth(max_depth)
         .threads(threads);
-    if apply_default_noise {
+    if apply_default_noise || root_filter.is_some() {
         let root_set: Vec<PathBuf> = roots.to_vec();
         wb.filter_entry(move |e| {
-            if e.depth() > 0 && e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            if let Some((ref filter_ctx, ref filter_cwd)) = root_filter {
+                if filter_ctx
+                    .resolve_path(filter_cwd, &e.path().to_string_lossy(), PathAccess::Read)
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            if apply_default_noise
+                && e.depth() > 0
+                && e.file_type().map(|t| t.is_dir()).unwrap_or(false)
+            {
                 let name = e.file_name().to_string_lossy();
                 if is_default_noise_dir(&name) && !root_set.iter().any(|r| r == e.path()) {
                     return false;
@@ -1296,6 +1308,8 @@ impl WorkspaceWalk {
             _ => None,
         };
 
+        let root_filter = (cfg.follow_links && ctx.root.is_some())
+            .then(|| (ctx.clone(), cfg.cwd.to_path_buf()));
         let mut wb = build_walk(
             cfg.roots,
             cfg.standard_filters,
@@ -1305,6 +1319,7 @@ impl WorkspaceWalk {
             cfg.max_depth,
             apply_default_noise,
             permit.threads(),
+            root_filter,
         );
         if let Some(ov_ref) = ov {
             wb.overrides(ov_ref.clone());
@@ -1401,13 +1416,24 @@ impl WorkspaceWalk {
                     if !include_root_dir && e.depth() == 0 && e.file_type().is_some_and(|t| t.is_dir()) {
                         return WalkState::Continue;
                     }
+                    let is_reparse_attr = e.metadata().is_ok_and(|m| {
+                        #[cfg(windows)]
+                        {
+                            (m.file_attributes() & 0x0400) != 0
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            let _ = m;
+                            false
+                        }
+                    });
                     if ctx.root.is_some()
-                        && e.path_is_symlink()
+                        && (cfg.follow_links || e.path_is_symlink() || is_reparse_attr)
                         && ctx
                             .resolve_path(cfg.cwd, &e.path().to_string_lossy(), PathAccess::Read)
                             .is_err()
                     {
-                        return WalkState::Continue;
+                        return WalkState::Skip;
                     }
                     let path = e.path();
                     let ft = e.file_type();
@@ -1415,19 +1441,7 @@ impl WorkspaceWalk {
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                     let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
                     if record_tree && ((is_d && e.depth() > 0) || is_l) {
-                        let is_reparse = is_l
-                            || e.path_is_symlink()
-                            || e.metadata().is_ok_and(|m| {
-                                #[cfg(windows)]
-                                {
-                                    (m.file_attributes() & 0x0400) != 0
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    let _ = m;
-                                    false
-                                }
-                            });
+                        let is_reparse = is_l || e.path_is_symlink() || is_reparse_attr;
                         if is_reparse {
                             saw_reparse_ref.store(true, Ordering::Relaxed);
                         }
@@ -2042,7 +2056,6 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("scope", None, Some("scope")),
     FlagSpec::str("diversity", None, Some("diversity")),
     FlagSpec::flag("files", None, Some("files")),
-    FlagSpec::flag("follow", Some('L'), Some("follow")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
     FlagSpec::flag("hidden", Some('.'), Some("hidden")),
@@ -4479,8 +4492,7 @@ fn run_rg_counts(
                     }
                 }
                 if let Err(err) = res {
-                    ws.local_errs
-                        .push(format!("rg: {}: {err}\n", entry.rel_path));
+                    ws.local_errs.push(format!("rg: {path}: {err}\n"));
                 }
             },
             |mut ws| {
@@ -6541,6 +6553,7 @@ pub(super) fn run_find_raw_sync(
             max_depth,
             false,
             permit.threads(),
+            None,
         );
         wb.build_parallel().run(|| {
             let out_paths = out_paths.clone();
@@ -9765,5 +9778,79 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_follow_respects_root_fence_for_matches_files_and_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh_rg_follow_root_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let root_dir = dir.join("root");
+        let outside = dir.join("outside");
+        fs::create_dir_all(&root_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root_dir.join("inside.txt"), "needle inside\n").unwrap();
+        fs::write(outside.join("outside_secret.txt"), "needle outside\n").unwrap();
+        fs::write(outside.join(".gitignore"), "inside.txt\n").unwrap();
+
+        let link = root_dir.join("escape");
+        #[cfg(windows)]
+        let linked = {
+            if std::os::windows::fs::symlink_dir(&outside, &link).is_ok() {
+                true
+            } else {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                std::process::Command::new("cmd")
+                    .args(["/d", "/c", "mklink", "/J"])
+                    .arg(&link)
+                    .arg(&outside)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+        };
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        assert!(linked, "expected symlink or directory junction creation to succeed");
+
+        let ctx = ExecCtx {
+            root: Some(crate::shell::canonicalize_clean(&root_dir).unwrap()),
+            allowed_read_files: Arc::new(Vec::new()),
+            stats: Arc::new(ExecStats::default()),
+            abort_event: None,
+        };
+
+        for (args, must_have, must_not) in [
+            (vec!["-L", "needle", "."], "inside.txt", "outside"),
+            (vec!["--follow", "--files", "."], "inside.txt", "outside_secret.txt"),
+            (vec!["-L", "--counts", "needle", "."], "needle\t1", "needle\t2"),
+            (vec!["-L", "--counts", "--examples", "1", "needle", "."], "inside.txt", "outside_secret.txt"),
+        ] {
+            let owned: Vec<String> = args.into_iter().map(str::to_string).collect();
+            let (code, out, err) =
+                run_search_sync(true, &owned, &root_dir, false, None, None, &ctx).unwrap();
+            assert_eq!(code, 0, "args={owned:?} stderr={err}");
+            assert!(!out.contains(must_not), "args={owned:?} leaked {must_not}: {out}");
+            assert!(out.contains(must_have), "args={owned:?} missed {must_have}: {out}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grep_dash_l_upper_triggers_unsupported_flag_fallback() {
+        let args = vec!["-L".to_string(), "pat".to_string()];
+        let reason = crate::shell::exec::check_unsupported_flag_for_fallback("grep", &args);
+        assert!(
+            reason.as_deref().is_some_and(|r| r.contains("unsupported flag")),
+            "expected grep -L fallback reason, got {reason:?}"
+        );
     }
 }
