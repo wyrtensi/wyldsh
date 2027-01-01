@@ -11,6 +11,8 @@
 //! - Performs Windows rename-while-running atomic swap (`exe -> exe.old.<pid>`, `tmp -> exe`)
 //!   with automatic rollback on failure, and sweeps leftover `.old.*`/`.tmp.*` files.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -185,7 +187,12 @@ pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     }
 }
 
-async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqwest::Response, String> {
+async fn pinned_get(
+    url_str: &str,
+    accept: &str,
+    send_auth: bool,
+    env: Option<&HashMap<OsString, OsString>>,
+) -> Result<reqwest::Response, String> {
     let token = if send_auth {
         std::env::var("GITHUB_TOKEN")
             .ok()
@@ -205,7 +212,7 @@ async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqw
                 cur_url.as_str()
             ));
         }
-        let (_, client) = web::client_for_strict_url(cur_url.as_str(), None).await?;
+        let (client, proxy_cfg) = web::client_for_strict_url(cur_url.as_str(), env).await?;
         let mut req = client
             .get(cur_url.clone())
             .header(ACCEPT, accept)
@@ -222,7 +229,10 @@ async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqw
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("request to {} failed: {e}", cur_url.as_str()))?;
+            .map_err(|e| {
+                let hint = web::send_hint(&e, &proxy_cfg);
+                format!("request to {} failed: {e}{hint}", cur_url.as_str())
+            })?;
         if resp.status().is_redirection() && resp.status() != StatusCode::NOT_MODIFIED {
             if hops >= MAX_REDIRECTS {
                 return Err("too many redirects while fetching update".to_string());
@@ -419,6 +429,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         RELEASES_LATEST_URL,
         "application/vnd.github+json",
         true,
+        None,
     )
     .await?;
     let rel_bytes = read_bounded_bytes(rel_resp, MAX_METADATA_BYTES).await?;
@@ -473,7 +484,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
             )
         })?;
 
-    let sums_resp = pinned_get(&sums_asset.browser_download_url, "text/plain", false).await?;
+    let sums_resp = pinned_get(&sums_asset.browser_download_url, "text/plain", false, None).await?;
     let sums_bytes = read_bounded_bytes(sums_resp, MAX_METADATA_BYTES).await?;
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
@@ -491,6 +502,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         &bin_asset.browser_download_url,
         "application/octet-stream",
         false,
+        None,
     )
     .await?;
     let (dl_bytes, actual_sha) =
@@ -557,6 +569,22 @@ mod tests {
         assert!(!is_pinned_github_url(
             &Url::parse("https://github.com/other/repo/releases/download/v2.0.0/wyldsh.exe").unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn a_proxy_that_wants_a_login_is_named() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://bob:canary@{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 1024]).await;
+            let _ = sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\n\r\n").await;
+        });
+        let env = HashMap::from([("HTTPS_PROXY".into(), proxy.into())]);
+        let err = pinned_get(RELEASES_LATEST_URL, "*/*", false, Some(&env)).await.unwrap_err();
+        assert!(err.contains("HTTP 407") && err.contains("HTTPS_PROXY"), "{err}");
+        assert!(!err.contains("canary"), "{err}");
 
         let sha_good = "a".repeat(64);
         let sums = format!(

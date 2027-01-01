@@ -45,10 +45,10 @@ use super::fence::{
     DirTargetPolicy, ExecCtx, NullDevicePolicy, PathAccess, ResolvedWriteTarget,
 };
 use super::fs_ops::{
-    arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
-    run_mv_sync, run_rm_sync, run_wc_sync, stdin_is_connected, CatCommand, GuardedCdCommand,
-    GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand, HeadCommand,
-    LsCommand, PipeReadAdapter, TailCommand, WcCommand,
+    arg_strings, is_same_file, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync,
+    run_mkdir_sync, run_mv_sync, run_rm_sync, run_wc_sync, stdin_is_connected, CatCommand,
+    GuardedCdCommand, GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand,
+    HeadCommand, LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, extract_heredocs,
@@ -1223,12 +1223,12 @@ fn d_with_lock(
 fn d_websearch(
     _n: &str,
     args: &[String],
-    _cwd: &Path,
+    cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    let opts = match parse_websearch_args(args) {
+    let opts = match parse_websearch_args(args, cwd, ctx) {
         Ok(Some(o)) => o,
         Ok(None) => return (0, WEBSEARCH_USAGE.to_string(), String::new()),
         Err(msg) => return (2, String::new(), format!("{msg}\n")),
@@ -1306,7 +1306,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         false,
     ),
-    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false, false),
+    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { ctx: c.clone() }))), d_websearch, DirectTier::None, false, false),
     BuiltinSpec::full("http", Some(|c, _, _| Some(Rc::new(HttpCommand { ctx: c.clone() }))), d_http, DirectTier::None, false, false),
     BuiltinSpec::full("tls", Some(|c, _, _| Some(Rc::new(TlsCommand { stats: c.stats.clone() }))), d_tls, DirectTier::None, false, false),
     BuiltinSpec::full("dns", Some(|c, _, _| Some(Rc::new(DnsCommand { stats: c.stats.clone() }))), d_dns, DirectTier::Fast, false, false),
@@ -1471,6 +1471,31 @@ struct OptOutBuiltinCommand {
     builtin: Rc<dyn ShellCommand>,
     ctx: ExecCtx,
     deadline: Option<Instant>,
+}
+
+/// Keep forward-slash paths when falling back from built-in `fd` to the real `fd`
+/// binary on Windows so downstream `xargs`/POSIX stages do not eat backslashes (#306).
+pub(super) fn with_fd_fallback_path_separator(
+    lower: &str,
+    args: &[OsString],
+) -> Option<Vec<OsString>> {
+    if lower != "fd" {
+        return None;
+    }
+    let has_explicit = args
+        .iter()
+        .take_while(|a| a.to_string_lossy() != "--")
+        .any(|a| {
+            let s = a.to_string_lossy();
+            s == "--path-separator" || s.starts_with("--path-separator=")
+        });
+    if has_explicit {
+        return None;
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(OsString::from("--path-separator=/"));
+    out.extend(args.iter().cloned());
+    Some(out)
 }
 
 pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
@@ -4180,7 +4205,8 @@ pub(super) fn test_binary(
     let b = ctx.resolve_path(cwd, rhs, PathAccess::Read)?;
     if op == "-ef" {
         return Ok(match (canonicalize_clean(&a), canonicalize_clean(&b)) {
-            (Ok(a), Ok(b)) => a == b,
+            // Hard links are one file under several paths.
+            (Ok(real_a), Ok(real_b)) => real_a == real_b || is_same_file(&a, &b),
             _ => false,
         });
     }
@@ -5111,6 +5137,10 @@ Usage: websearch <query>... [OPTIONS]
 Options:
   -n, --limit N      Maximum search results (default 8)
   --fetch N          Fetch and digest top N result pages
+  --first K          Return after K successful nonempty pages (requires --fetch)
+  --prefetch N       Warm 1-4 pages after a search (persistent host, no --fetch)
+  --rank             Rank fetched pages and reference repeated paragraphs
+  --npm NAME         Add NAME@version from the current package-lock.json
   --max-chars N      Maximum output characters per page
   --fresh            Bypass search/page cache
   --timeout MS       Request timeout in milliseconds
@@ -5121,25 +5151,34 @@ const WEBSEARCH_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("fresh", None, Some("fresh")),
     FlagSpec::usize_range("limit", Some('n'), Some("limit"), 0, usize::MAX),
     FlagSpec::usize_range("fetch", None, Some("fetch"), 0, usize::MAX),
+    FlagSpec::usize_range("first", None, Some("first"), 1, 12),
+    FlagSpec::usize_range("prefetch", None, Some("prefetch"), 1, 4),
+    FlagSpec::flag("rank", None, Some("rank")),
+    FlagSpec::str("npm", None, Some("npm")),
     FlagSpec::usize_range("max_chars", None, Some("max-chars"), 0, usize::MAX),
     FlagSpec::u64_range("timeout", None, Some("timeout"), 0, u64::MAX),
 ];
 
 struct WebsearchCommand {
-    stats: Arc<ExecStats>,
+    ctx: ExecCtx,
 }
 
 impl ShellCommand for WebsearchCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.stats.used_builtin.store(true, Ordering::Relaxed);
-        let stats = self.stats.clone();
+        let ctx = self.ctx.clone();
+        let stats = ctx.stats.clone();
+        stats.used_builtin.store(true, Ordering::Relaxed);
         async move {
             let args = arg_strings(&context.args);
             let stdout = context.stdout;
             let stderr = context.stderr;
 
             let env = context.state.env_vars().clone();
-            let opts = match parse_websearch_args(&args) {
+            let cwd = context.state.cwd().clone();
+            let parsed = tokio::task::spawn_blocking(move || parse_websearch_args(&args, &cwd, &ctx))
+                .await
+                .unwrap_or_else(|_| Err("websearch: argument worker failed".into()));
+            let opts = match parsed {
                 Ok(Some(o)) => o,
                 Ok(None) => {
                     write_pipes_async(stdout, stderr, WEBSEARCH_USAGE.as_bytes().to_vec(), Vec::new()).await;
@@ -5168,13 +5207,25 @@ impl ShellCommand for WebsearchCommand {
     }
 }
 
-fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, String> {
+fn parse_websearch_args(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<Option<web::SearchOptions>, String> {
     let parsed = PosixArgParser::parse("websearch", WEBSEARCH_FLAGS, args, ParseOptions::default())?;
     if parsed.has("help") {
         return Ok(None);
     }
     let limit = parsed.last_usize("limit").unwrap_or(8);
     let fetch_count = parsed.last_usize("fetch").unwrap_or(0);
+    let first = parsed.last_usize("first");
+    let rank = parsed.has("rank");
+    if rank && fetch_count == 0 {
+        return Err("websearch: --rank requires --fetch N".into());
+    }
+    let prefetch = parsed.last_usize("prefetch").unwrap_or(0);
+    if prefetch > 0 && (fetch_count > 0 || parsed.has("fresh")) {
+        return Err("websearch: --prefetch cannot be combined with --fetch or --fresh".into());
+    }
+    if first.is_some_and(|k| k > fetch_count) {
+        return Err("websearch: --first K requires --fetch N with N >= K".into());
+    }
     let query_parts = parsed.positionals();
     if query_parts.is_empty() {
         return Err(
@@ -5182,11 +5233,19 @@ fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, S
                 .to_string(),
         );
     }
-    let effective_limit = limit.max(fetch_count).max(1);
+    let effective_limit = limit.max(fetch_count).max(prefetch).max(1);
+    let query = query_parts.join(" ");
+    let query = match parsed.last_str("npm") {
+        Some(name) => super::npm_query::query(ctx, cwd, name, &query)?,
+        None => query,
+    };
     Ok(Some(web::SearchOptions {
-        query: query_parts.join(" "),
+        query,
         limit: effective_limit,
         fetch_count,
+        first,
+        prefetch,
+        rank,
         max_chars: parsed.last_usize("max_chars"),
         fresh: parsed.has("fresh"),
         timeout_ms: parsed.last_u64("timeout"),
@@ -5605,6 +5664,7 @@ impl ShellCommand for ExternalWinCommand {
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
+                let is_fallback = resolved_exe.is_some();
                 let resolved = match resolved_exe {
                     Some(p) => Ok(p),
                     None => runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env),
@@ -5622,6 +5682,12 @@ impl ShellCommand for ExternalWinCommand {
                     let _ = stderr.write_line(&msg);
                     return 1;
                 }
+                let args = if is_fallback {
+                    with_fd_fallback_path_separator(&command_name.to_ascii_lowercase(), &args)
+                        .unwrap_or(args)
+                } else {
+                    args
+                };
                 let launch = runner_win::with_interpreter(&command_name, exe, args, &cwd, &env);
                 let (exe, args) = match launch {
                     Ok(launch) => launch,
@@ -6254,7 +6320,10 @@ async fn run_direct_external_fallback(
     stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<(i32, String, String)> {
     let stats = &ctx.stats;
-    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let mut os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    if let Some(patched) = with_fd_fallback_path_separator(lower, &os_args) {
+        os_args = patched;
+    }
     let readonly_ext = is_readonly_external(lower, &os_args);
     let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
     let watch = cancel.is_some() || timeout_ms.is_some();
@@ -7263,7 +7332,7 @@ async fn run_command_core_inner(
         }
         (None, _) => resolve_cwd(cwd)?,
     };
-    if root_owned.is_some() && !resolved_cwd.is_dir() {
+    if !resolved_cwd.is_dir() {
         return Ok(quick_error_output(
             start,
             &format!("cwd is not an existing directory: {}", resolved_cwd.display()),
@@ -8262,13 +8331,15 @@ fn dispatch_subcommand_inner(
     stdin_opt: Option<ShellPipeReader>,
 ) -> DispatchCapture {
     let lower = cmd_name.to_ascii_lowercase();
+    let mut is_fallback = false;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
             if let Some(dispatch) = spec.direct_dispatch {
                 // One PATH probe, only for an invocation the built-in would reject.
                 let probe = check_unsupported_flag_for_fallback(&lower, args)
                     .map(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx));
-                if !matches!(probe, Some(Ok(_))) {
+                is_fallback = matches!(probe, Some(Ok(_)));
+                if !is_fallback {
                     let note = match probe {
                         Some(Err(why)) => fallback_reason_note(&lower, why),
                         _ => String::new(),
@@ -8326,10 +8397,15 @@ fn dispatch_subcommand_inner(
             ..SubcommandOutput::default()
         });
     }
-    let os_args: Vec<OsString> = args
+    let mut os_args: Vec<OsString> = args
         .iter()
         .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
         .collect();
+    if is_fallback {
+        if let Some(patched) = with_fd_fallback_path_separator(&lower, &os_args) {
+            os_args = patched;
+        }
+    }
     let (exe, os_args) = match runner_win::with_interpreter(cmd_name, exe, os_args, cwd, env) {
         Ok(launch) => launch,
         Err(msg) => {
@@ -8555,6 +8631,97 @@ mod tests {
 
     fn strings(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn websearch_new_flags_are_opt_in_and_validate_combinations() {
+        let ctx = plain_ctx(None);
+        let parse = |xs: &[&str]| parse_websearch_args(&strings(xs), Path::new("."), &ctx);
+        let base = parse(&["api"]).unwrap().unwrap();
+        assert_eq!((base.first, base.prefetch, base.rank), (None, 0, false));
+        assert_eq!(base.query, "api");
+        for invalid in [
+            &["api", "--fetch", "1", "--first", "2"][..],
+            &["api", "--first", "1"],
+            &["api", "--rank"],
+            &["api", "--prefetch", "5"],
+            &["api", "--prefetch", "1", "--fresh"],
+            &["api", "--prefetch", "1", "--fetch", "2"],
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+        let opt = parse(&["api", "--fetch", "4", "--first", "2", "--rank"]).unwrap().unwrap();
+        assert!(opt.rank && opt.first == Some(2));
+        assert_eq!(parse(&["api", "--prefetch", "2"]).unwrap().unwrap().prefetch, 2);
+    }
+
+    #[test]
+    fn websearch_npm_uses_explicit_locked_version_and_honors_root() {
+        let dir = wave1_dir("npm_query");
+        let ctx = plain_ctx(Some(dir.clone()));
+        let parse = |cwd: &Path, name: &str| {
+            parse_websearch_args(&strings(&["hook", "--npm", name]), cwd, &ctx)
+        };
+        let lock = dir.join("package-lock.json");
+        std::fs::write(&lock, r#"{"packages":{"node_modules/@demo/pkg":{"version":"2.1.0","resolved":"private"}}}"#).unwrap();
+        assert_eq!(parse(&dir, "@demo/pkg").unwrap().unwrap().query, "@demo/pkg@2.1.0 documentation hook");
+        assert!(parse(&dir, "missing").is_err());
+        assert!(parse(&dir, "../pkg").is_err());
+        assert!(parse(dir.parent().unwrap(), "pkg").unwrap_err().contains("--root"));
+        std::fs::write(&lock, r#"{"dependencies":{"pkg":{"version":"1.0.0-beta.2"}}}"#).unwrap();
+        assert_eq!(parse(&dir, "pkg").unwrap().unwrap().query, "pkg@1.0.0-beta.2 documentation hook");
+        std::fs::remove_file(lock).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn fd_fallback_injects_forward_slash_separator_unless_explicit() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["-t", "f", "-S", "+1b", ".", "."])),
+            Some(os(&["--path-separator=/", "-t", "f", "-S", "+1b", ".", "."]))
+        );
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["--", "--path-separator", "\\", "."])),
+            Some(os(&["--path-separator=/", "--", "--path-separator", "\\", "."]))
+        );
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["--path-separator", "\\", "."])),
+            None
+        );
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["--path-separator=\\", "."])),
+            None
+        );
+        assert_eq!(with_fd_fallback_path_separator("rg", &os(&["-S", "pat"])), None);
+    }
+
+    #[tokio::test]
+    async fn missing_cwd_fails_clearly_for_builtins_and_externals() {
+        let missing = std::env::temp_dir().join(format!(
+            "wyldsh_missing_cwd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let cwd = missing.to_string_lossy().into_owned();
+        for cmd in ["echo ok", "pwd", "cmd.exe /d /c echo hi"] {
+            let out = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: stdout={:?} stderr={:?}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("cwd is not an existing directory"),
+                "{cmd}: {:?}",
+                out.stderr
+            );
+            assert!(
+                !out.stderr.contains("OS error 267"),
+                "{cmd}: {:?}",
+                out.stderr
+            );
+        }
     }
 
     fn wave1_dir(tag: &str) -> PathBuf {
