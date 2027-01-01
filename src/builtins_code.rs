@@ -3050,6 +3050,7 @@ const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+#[allow(dead_code)]
 pub(crate) fn run_slice_sync(
     args: &[String],
     cwd: &Path,

@@ -2995,8 +2995,16 @@ pub(super) fn run_search_sync(
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    // Coordinator wires `ctx.stats.rg_head_lines` here once `src/shell/mod.rs` is merged.
-    run_search_sync_with_head_limit(is_rg, args, cwd, has_stdin, stdin, env, ctx, None)
+    run_search_sync_with_head_limit(
+        is_rg,
+        args,
+        cwd,
+        has_stdin,
+        stdin,
+        env,
+        ctx,
+        ctx.stats.rg_head_lines,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -27,8 +27,10 @@ pub(crate) struct HostDeadline {
 pub(crate) struct Job {
     pub cmd: String,
     pub cwd: Option<String>,
+    pub target: Option<String>,
     pub timeout_ms: Option<u64>,
     pub root: Option<PathBuf>,
+    pub remote_policy: crate::remote::RemotePolicy,
     pub env: HashMap<OsString, OsString>,
     pub allowed_read_files: Vec<PathBuf>,
     /// Released when the command ends, such as files it reads.
@@ -62,20 +64,29 @@ pub(crate) async fn run(
 ) -> anyhow::Result<RunOutput> {
     let start = Instant::now();
     let (_, host_decides) = crate::timeout_before(Some(host.at), job.timeout_ms);
-    let label = (job.cmd.clone(), job.cwd.clone());
+    let label_cmd = match job.target.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(t) if !t.eq_ignore_ascii_case("local") => format!("[{t}] {}", job.cmd),
+        _ => job.cmd.clone(),
+    };
+    let label = (label_cmd, job.cwd.clone());
     let job_root = job.root.clone();
     let twin = host.sessions.still_running(&label);
+    let target_label = crate::remote::TargetSpec::parse(job.target.as_deref())
+        .ok()
+        .and_then(|s| s.metric_verb().map(str::to_string));
     let output = RunningOutput::new();
     let cancel = CancelHandle::with_tap(output.tap());
     let mut unowned = CancelOnDrop(Some(cancel.clone()));
     let own = cancel.clone();
     let mut task = tokio::spawn(async move {
         let _keep = job.keep;
-        shell::run_job(
+        shell::run_job_target(
             &job.cmd,
             job.cwd.as_deref(),
+            job.target.as_deref(),
             job.timeout_ms,
             job.root.as_deref(),
+            job.remote_policy,
             Some(&job.env),
             job.allowed_read_files,
             Some(own),
@@ -120,7 +131,7 @@ pub(crate) async fn run(
             return Ok(out);
         }
         First::Cancelled => false,
-        First::Deadline => match host.sessions.adopt(&output, &cancel, label, job_root) {
+        First::Deadline => match host.sessions.adopt_with_target(&output, &cancel, label, job_root, target_label) {
             Some(adopted) => {
                 unowned.0 = None;
                 host.sessions.follow(output, cancel, task);
@@ -184,8 +195,10 @@ mod tests {
         Job {
             cmd: cmd.to_string(),
             cwd: None,
+            target: None,
             timeout_ms,
             root: None,
+            remote_policy: crate::remote::RemotePolicy::default(),
             env: HashMap::new(),
             allowed_read_files: Vec::new(),
             keep: None,

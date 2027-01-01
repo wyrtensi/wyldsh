@@ -9,7 +9,7 @@ use std::time::Instant;
 use crate::handover::{self, HostDeadline};
 use crate::output;
 
-use super::exec::run_command_with_root_env_and_files_cancel;
+use super::exec::run_command_target_with_root_env_and_files_cancel;
 use super::fence::canonicalize_clean;
 use super::{BatchJob, BatchOutput, CancelHandle, RunOutput};
 
@@ -137,6 +137,8 @@ fn resolve_ready_deps(
     let mut diagnostics: Vec<String> = Vec::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
     let cmd_upper = job.cmd.to_ascii_uppercase();
+    let is_ssh_target = crate::remote::TargetSpec::parse(job.target.as_deref())
+        .is_ok_and(|t| t.is_ssh());
     for dep_id in job.after.iter().chain(job.after_any.iter()) {
         let d_idx = id_map[dep_id];
         if let Some(st) = &done_states[d_idx] {
@@ -150,14 +152,22 @@ fn resolve_ready_deps(
                     OsString::from("1"),
                 );
                 // Windows env names are case-insensitive (`$out_a` -> `OUT_A`).
-                let referenced =
-                    cmd_upper.contains(&format!("OUT_{}", dep_id.to_ascii_uppercase()));
+                let dep_upper = dep_id.to_ascii_uppercase();
+                let referenced = cmd_upper.contains(&format!("OUT_{dep_upper}"));
                 if referenced {
                     if let Some(note) = out_env_diagnostic(dep_id, &st.out) {
                         if !diagnostics.contains(&note) {
                             diagnostics.push(note);
                         }
                     }
+                }
+            }
+            if is_ssh_target && cmd_upper.contains(&format!("FILE_{}", dep_id.to_ascii_uppercase())) {
+                let ssh_note = format!(
+                    "$FILE_{dep_id} is a host-local temp file and is not accessible on remote SSH target; use $OUT_{dep_id}"
+                );
+                if !diagnostics.contains(&ssh_note) {
+                    diagnostics.push(ssh_note);
                 }
             }
             if let Some(ref fp) = st.file_val {
@@ -298,9 +308,11 @@ fn apply_shared_default_deadline(
 }
 
 /// Runs one job, which outlives the batch when the host's deadline comes first.
+#[allow(clippy::too_many_arguments)]
 async fn run_one(
     job: BatchJob,
     root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
     env: HashMap<OsString, OsString>,
     allowed_read_files: Vec<PathBuf>,
     keep: Option<Arc<BatchTempCleaner>>,
@@ -308,11 +320,13 @@ async fn run_one(
     host: Option<&HostDeadline>,
 ) -> anyhow::Result<RunOutput> {
     let Some(host) = host else {
-        return run_command_with_root_env_and_files_cancel(
+        return run_command_target_with_root_env_and_files_cancel(
             &job.cmd,
             job.cwd.as_deref(),
+            job.target.as_deref(),
             job.timeout_ms,
             root,
+            remote_policy,
             Some(&env).filter(|env| !env.is_empty()),
             allowed_read_files,
             cancel,
@@ -322,8 +336,10 @@ async fn run_one(
     let job = handover::Job {
         cmd: job.cmd,
         cwd: job.cwd,
+        target: job.target,
         timeout_ms: job.timeout_ms,
         root: root.map(Path::to_path_buf),
+        remote_policy,
         env,
         allowed_read_files,
         keep: keep.map(|k| k as _),
@@ -334,6 +350,7 @@ async fn run_one(
 /// Runs N commands in parallel or topological DAG order with cooperative cancellation.
 /// At the host's deadline running jobs go on as sessions, no further job starts, and all results
 /// so far are kept.
+#[allow(dead_code)]
 pub async fn run_batch_with_opts_cancel(
     jobs: Vec<BatchJob>,
     max_concurrency: Option<usize>,
@@ -342,17 +359,77 @@ pub async fn run_batch_with_opts_cancel(
     cancel: Option<CancelHandle>,
     host: Option<HostDeadline>,
 ) -> BatchOutput {
-    run_batch_with_opts_cancel_and_deadline(jobs, max_concurrency, root, fail_fast, cancel, host, None)
-        .await
+    run_batch_with_opts_policy_cancel_and_deadline(
+        jobs,
+        max_concurrency,
+        root,
+        crate::remote::RemotePolicy::default(),
+        fail_fast,
+        cancel,
+        host,
+        None,
+    )
+    .await
+}
+
+/// Runs N commands in parallel or topological DAG order with `RemotePolicy` and cancellation.
+#[allow(dead_code)]
+pub async fn run_batch_with_opts_policy_cancel(
+    jobs: Vec<BatchJob>,
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+    host: Option<HostDeadline>,
+) -> BatchOutput {
+    run_batch_with_opts_policy_cancel_and_deadline(
+        jobs,
+        max_concurrency,
+        root,
+        remote_policy,
+        fail_fast,
+        cancel,
+        host,
+        None,
+    )
+    .await
 }
 
 /// Runs N commands in parallel or topological DAG order with cooperative cancellation, optional
 /// host handover deadline, and optional shared `default_deadline` governing all jobs whose
 /// `timeout_ms` is `None`.
+#[allow(dead_code)]
 pub async fn run_batch_with_opts_cancel_and_deadline(
     jobs: Vec<BatchJob>,
     max_concurrency: Option<usize>,
     root: Option<&Path>,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+    host: Option<HostDeadline>,
+    default_deadline: Option<Instant>,
+) -> BatchOutput {
+    run_batch_with_opts_policy_cancel_and_deadline(
+        jobs,
+        max_concurrency,
+        root,
+        crate::remote::RemotePolicy::default(),
+        fail_fast,
+        cancel,
+        host,
+        default_deadline,
+    )
+    .await
+}
+
+/// Runs N commands in parallel or topological DAG order with `RemotePolicy`, cooperative
+/// cancellation, optional host handover deadline, and optional shared `default_deadline`.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_batch_with_opts_policy_cancel_and_deadline(
+    jobs: Vec<BatchJob>,
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
     fail_fast: bool,
     cancel: Option<CancelHandle>,
     host: Option<HostDeadline>,
@@ -393,7 +470,16 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
                 if let Some(timed_out_res) = apply_shared_default_deadline(&mut job, default_deadline) {
                     return Ok(timed_out_res);
                 }
-                run_one(job, root, HashMap::new(), Vec::new(), None, cancel, host)
+                run_one(
+                    job,
+                    root,
+                    remote_policy,
+                    HashMap::new(),
+                    Vec::new(),
+                    None,
+                    cancel,
+                    host,
+                )
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -554,6 +640,7 @@ pub async fn run_batch_with_opts_cancel_and_deadline(
                             run_one(
                                 job,
                                 root,
+                                remote_policy,
                                 dep_env,
                                 dep_allowed_files,
                                 Some(temp_cleaner),
@@ -641,6 +728,7 @@ mod tests {
             id: id.map(str::to_string),
             cmd: cmd.into(),
             cwd: None,
+            target: None,
             timeout_ms: Some(30_000),
             after: after.iter().map(|s| (*s).to_string()).collect(),
             after_any: after_any.iter().map(|s| (*s).to_string()).collect(),

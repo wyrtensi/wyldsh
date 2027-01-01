@@ -17,6 +17,7 @@
 .\wyldsh-windows-x86_64.exe install --with-rules --no-hooks
 .\wyldsh-windows-x86_64.exe install --only antigravity,claude-code --with-rules
 .\wyldsh-windows-x86_64.exe install --root C:\my\repo --with-rules
+.\wyldsh-windows-x86_64.exe install --root C:\my\repo --allow-wsl --allow-ssh --with-rules
 .\wyldsh-windows-x86_64.exe install --no-mcp --with-rules
 
 # Print the MCP entries (and rules with --with-rules) to paste by hand without writing anything;
@@ -43,11 +44,12 @@ Paste into rules/instructions for Antigravity, Cursor, Windsurf, Codex CLI, Clau
 ```markdown
 # Prefer `wyldsh` MCP for Local Commands, Parallel Batches & Web Docs
 
-- Default to `wyldsh` MCP (`run`, `run_batch`, `session`) over raw terminal spawns for searches, file counts, log/JSON inspection, multi-step checks, warm PowerShell cmdlets, and web docs.
+- Default to `wyldsh` MCP (`run`, `run_batch`, `session`) over raw terminal spawns for searches, file counts, log/JSON inspection, multi-step checks, warm PowerShell cmdlets, WSL/SSH remote commands (`target`), and web docs.
+- Use `target` (`wsl`, `wsl:[user@]distro`, `ssh:[user@]host[:port]`) on `run`, `run_batch` (top-level or per-job), or `session` (`start`) to reuse the MCP connection pool instead of calling `wsl.exe`/`ssh.exe` directly.
 - Write normal POSIX/Bash scripts, multi-line if needed (`for`/`if`/`while`/`until`/`case`, functions, `[[ ]]`, heredocs `<<`/`<<'`/`<<-`, herestrings `<<<`, arrays, `diff <(...)`, `set -o pipefail`). PowerShell cmdlets (`Get-*`, `Invoke-*`, `$env:`, or explicit `ps:`) run through the warm PowerShell 5.1 worker pool (~20-30 ms warm). Built-in `ls` omits `total` header lines.
 - Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"], reserve_output_bytes: 1200}]` via `$OUT_prev` / `$FILE_prev`).
-- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-M`, `--type-add`, `-x`, `-N -I`; prints plain lines when piped/redirected — add `-n` to keep numbers), `grep` (`-x`, `--include`/`--exclude`/`--exclude-dir`), `fd -H --no-ignore -t f --changed-within`, `find -size -newermt`, `sort -V`, `outline` (incl. Ruby), `slice a:1-5,20-40 b:20-90` or `slice file#symbol`, `awk` (`getline`/`close`/`print >`/`>>`), `printf`, `mktemp`, `ps`, `jq` (`--jsonc`, `--schema`, `--arg`, `--argjson`, `del`, `@tsv`, `map_values`, `"\(...)"`, `tojson`, `fromjson`, `ltrimstr`, `rtrimstr`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`, and `@1`..`@64` read-only spill handles.
-- Read web pages in 2 steps: `fetch <url>` (returns full body when it fits; otherwise `L...` map with 1-hour cache), then `--query`, `--section` (incl. `text/plain` READMEs), `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
+- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `--examples`, `--scope=function`, `--diversity=file|function`, `--heading`, `--path-separator`, `-L`/`--follow`, `-M`, `--type-add`, `-x`, `-N -I`; prints plain lines when piped/redirected — add `-n` to keep numbers), `grep` (`-x`, `--include`/`--exclude`/`--exclude-dir`), `fd -H --no-ignore -t f --changed-within`, `find -size -newermt`, `sort -V`, `outline` (incl. Ruby), `slice` (`file start-end`, `a:1-5,20-40`, `-n`, `/dev/stdin`, or `file#symbol`), `awk` (`getline`/`close`/`print >`/`>>`), `printf`, `mktemp`, `ps`, `jq` (`--jsonc`, `--schema`, `--arg`, `--argjson`, `del`, `@tsv`, `map_values`, `"\(...)"`, `tojson`, `fromjson`, `ltrimstr`, `rtrimstr`), `yq`, `tomlq`, `jsoncq`, `csv`, `jsonl`, `arc`, `doc2md`, `sqlite`, `http`, `tls`, `dns`, `ports`, `clip`/`paste`, `winlog`, `imginfo`, `mem` (`@mem:<name>`), `memo`, `with-lock`, `sed`, `diff`, `stat`, `du`, `compact`, and `@1`..`@64` read-only spill handles.
+- Read web pages in 2 steps: `fetch <url>` (returns full body when it fits; otherwise `L...` map with 1-hour cache), then `--query`, `--section` (incl. `text/plain` READMEs), `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache). Use `websearch --first|--prefetch|--rank|--npm` when searching.
 - Run servers, watchers, and jobs that may pass 2 minutes via `session(action="start", cmd="...", wait_for="READY"|"port:3000")` (multiline `wait_for` regexes must start within the last 16 KiB before new output), then `read` (`wait_for="@exit"` with `timeout_ms` up to `170000` for finished jobs, `peek`, `tail_lines`, `max_output_bytes`, `match`, `exclude`), `write`, `restart`, `list`, `kill`. If a `run`/`run_batch` call replies with `NOT FINISHED` and a session ID, read that session instead of rerunning.
 - Use POSIX single quotes (`'...'`) for raw literal arguments (`'C:\dir path\'`, `'func\('`) and native `Start-Process` for persistent desktop GUI apps. If `wyldsh` returns `shell parse error` or `unsupported flag`, fall back to the native shell or bypass a specific built-in with `WYLDSH_NO_BUILTIN=<tool>` (ignored under `--root`).
 ```
@@ -209,8 +211,9 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 
 | Env Var | Purpose | Example |
 | --- | --- | --- |
-| `WYLDSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; disables warm PowerShell; not an OS sandbox) | `C:\my\repo` |
+| `WYLDSH_ROOT` | Workspace root fence for built-in FS ops + `cwd` (same as `--root`; disables warm PowerShell and blocks WSL/SSH unless `--allow-wsl`/`--allow-ssh` is passed to `wyldsh mcp`/`install`; not an OS sandbox) | `C:\my\repo` |
 | `WYLDSH_NO_BUILTIN` | Bypass named built-ins (`awk,jq`) or all (`1`/`*`) to external `PATH` binaries | `awk,jq` |
+| `WYLDSH_NO_REMOTE_POOL` | Disable pooled WSL/SSH Bash channels in `wyldsh mcp` (`1`/`true`/`yes`) | `1` |
 | `WYLDSH_MAX_OUTPUT_BYTES` | Override caps (`7500` Antigravity `run` / `7200` Antigravity `run_batch` / `8800` conservative / `16384` large-host, `32768` exact reads; `0` disables) | `12000` |
 | `WYLDSH_ANTIGRAVITY_CALL_LIMIT_MS` | Antigravity host call limit in ms for graceful `run`/`run_batch` session handover (default `180000`, handing over 5 s early at `175 s`; `0` disables) | `180000` |
 | `WYLDSH_DEFAULT_TIMEOUT_MS` | Backward-compatible hard default MCP timeout guard in ms when `timeout_ms` is omitted (`0` also disables Antigravity default handover; explicit value overrides with a hard timeout) | `150000` |
@@ -227,7 +230,7 @@ All `WYLDSH_*` variables automatically fall back to their legacy `FASTSH_*` name
 | `WYLDSH_REDACT_SECRETS` | Enable pre-spill/pre-cache secret redaction (`1`/`true`/`yes`) for tokens, JWTs, API keys, and URI credentials | `1` |
 | `WYLDSH_SAFE_RM` | Enable soft-delete trash mode for built-in `rm` (`1`/`true`/`yes`; bypass with `rm --permanent`) | `1` |
 | `WYLDSH_MEMO_DIR` | Override `memo` command cache directory (default `%LOCALAPPDATA%\wyldsh\cache\memo`) | `C:\temp\memo` |
-| `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `OPENCLAW_*`, `MINIMAX_*`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `CODEBUDDY_CONFIG_DIR`, `QODER_CONFIG_DIR`, `STRATA_HOME` | Override per-client config directories (supports `~`) | `~/.codex` |
+| `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `HERMES_HOME`, `XDG_CONFIG_HOME`, `PI_PROFILE`, `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR`, `OMP_PROFILE`, `OPENCLAW_*`, `MINIMAX_*`, `KIMI_CODE_HOME`, `COPILOT_HOME`, `CODEBUDDY_CONFIG_DIR`, `QODER_CONFIG_DIR`, `STRATA_HOME` | Override per-client config directories (supports `~`) | `~/.codex` |
 | `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` / `KEENABLE_API_KEY` | Enable `websearch` (first configured wins, in that order; Keenable is last) | `your-api-key` |
 | `KEENABLE_KEYLESS` | Explicit opt-in (`1`/`true`) for Keenable's keyless `/v1/search/public` when no key above is set | `1` |
 

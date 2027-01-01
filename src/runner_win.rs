@@ -1821,8 +1821,8 @@ mod msys_args {
         let mut mapped = Cow::Borrowed(args);
         let tool = program.file_stem().unwrap_or_default();
         let is = |name: &str| tool.eq_ignore_ascii_case(name);
-        // The operands of ssh belong to the other computer.
-        if is("ssh") {
+        // The operands of ssh/scp/sftp/wsl belong to a POSIX environment.
+        if ["ssh", "scp", "sftp", "wsl", "wslconfig"].iter().any(|t| is(t)) {
             return mapped;
         }
         let script = is_posix_shell(program)
@@ -4221,6 +4221,14 @@ fn spawn_into_job_with_stdio(
             OsString::from("1"),
         );
         Cow::Owned(cloned)
+    } else if crate::remote::is_wsl_executable(actual_prog)
+        && !env
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("WSL_UTF8"))
+    {
+        let mut cloned = env.clone();
+        cloned.insert(OsString::from("WSL_UTF8"), OsString::from("1"));
+        Cow::Owned(cloned)
     } else {
         unix_tools_first(actual_prog, env).map_or(Cow::Borrowed(env), Cow::Owned)
     };
@@ -4384,7 +4392,7 @@ impl PipeSink {
         Self::tapped(max_bytes, None)
     }
 
-    fn tapped(max_bytes: usize, tap: Option<(OutputTap, Stream)>) -> Self {
+    pub(crate) fn tapped(max_bytes: usize, tap: Option<(OutputTap, Stream)>) -> Self {
         Self::Capped {
             buf: Vec::new(),
             max_bytes,
@@ -4398,7 +4406,7 @@ impl PipeSink {
         Self::Stream(Box::new(f))
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }

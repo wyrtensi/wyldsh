@@ -667,6 +667,7 @@ impl SessionInput {
 
 struct Session {
     pid: u32,
+    target_label: Option<String>,
     job: Option<Arc<OwnedHandle>>,
     active_jobs: Arc<Mutex<Vec<Arc<OwnedHandle>>>>,
     stdin_write: Arc<Mutex<Option<SessionInput>>>,
@@ -677,6 +678,7 @@ struct Session {
     adopted: Option<Adopted>,
     orig_cmd: String,
     orig_cwd: Option<String>,
+    orig_target: Option<String>,
     orig_root: Option<PathBuf>,
 }
 
@@ -774,7 +776,12 @@ impl RunningOutput {
     }
 }
 
-type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
+type SessionSnapshotRow = (
+    String,
+    u32,
+    Option<String>,
+    Arc<(Mutex<SessionOutputState>, Condvar)>,
+);
 
 /// Manages long-running background sessions separately from one-shot `run` / `run_batch`.
 pub struct SessionManager {
@@ -783,6 +790,7 @@ pub struct SessionManager {
     max_sessions: usize,
     wait_for_cache: Mutex<HashMap<String, Arc<RegexMatcher>>>,
     unread_limit: Duration,
+    remote_policy: crate::remote::RemotePolicy,
 }
 
 impl Default for SessionManager {
@@ -1031,12 +1039,17 @@ fn is_loopback_port_listening(port: u16, probe_timeout: Duration) -> bool {
 
 impl SessionManager {
     pub fn new() -> Self {
+        Self::with_remote_policy(crate::remote::RemotePolicy::default())
+    }
+
+    pub fn with_remote_policy(remote_policy: crate::remote::RemotePolicy) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
             wait_for_cache: Mutex::new(HashMap::new()),
             unread_limit: UNREAD_LIMIT,
+            remote_policy,
         }
     }
 
@@ -1055,6 +1068,7 @@ impl SessionManager {
             max_sessions: max_sessions.max(1),
             wait_for_cache: Mutex::new(HashMap::new()),
             unread_limit: UNREAD_LIMIT,
+            remote_policy: crate::remote::RemotePolicy::default(),
         }
     }
 
@@ -1131,6 +1145,7 @@ impl SessionManager {
 
     /// Registers a command that is still running and returns its new session id together with the
     /// initial output drained before publication, or `None` when every session slot is taken.
+    #[allow(dead_code)]
     pub(crate) fn adopt(
         &self,
         output: &RunningOutput,
@@ -1138,12 +1153,24 @@ impl SessionManager {
         label: CommandLabel,
         root: Option<PathBuf>,
     ) -> Option<AdoptedSession> {
+        self.adopt_with_target(output, cancel, label, root, None)
+    }
+
+    pub(crate) fn adopt_with_target(
+        &self,
+        output: &RunningOutput,
+        cancel: &CancelHandle,
+        label: CommandLabel,
+        root: Option<PathBuf>,
+        target_label: Option<String>,
+    ) -> Option<AdoptedSession> {
         self.ensure_capacity_before_spawn().ok()?;
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event().ok()?);
         let orig_cmd = label.0.clone();
         let orig_cwd = label.1.clone();
         let session = Session {
             pid: 0,
+            target_label,
             job: None,
             active_jobs: Arc::default(),
             stdin_write: Arc::default(),
@@ -1157,6 +1184,7 @@ impl SessionManager {
             }),
             orig_cmd,
             orig_cwd,
+            orig_target: None,
             orig_root: root,
         };
         let mut sessions = lock_unpoisoned(&self.sessions);
@@ -1221,11 +1249,12 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             guard
                 .iter()
-                .map(|(id, s)| (id.clone(), s.pid, s.shared.clone()))
+                .map(|(id, s)| (id.clone(), s.pid, s.target_label.clone(), s.shared.clone()))
                 .collect()
         };
-        let mut rows: Vec<(u64, String, u32, String, usize)> = Vec::with_capacity(snap.len());
-        for (id, pid, shared) in snap {
+        let mut rows: Vec<(u64, String, u32, Option<String>, String, usize)> =
+            Vec::with_capacity(snap.len());
+        for (id, pid, target_label, shared) in snap {
             let num = id
                 .strip_prefix('s')
                 .and_then(|n| n.parse::<u64>().ok())
@@ -1240,7 +1269,7 @@ impl SessionManager {
                     None => "running".to_string(),
                 }
             };
-            rows.push((num, id, pid, status, st.buf.len()));
+            rows.push((num, id, pid, target_label, status, st.buf.len()));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let ms = t0.elapsed().as_millis();
@@ -1252,8 +1281,15 @@ impl SessionManager {
             ));
         }
         let mut out = String::new();
-        for (_, id, pid, status, buf_len) in &rows {
-            out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
+        for (_, id, pid, target_label, status, buf_len) in &rows {
+            match target_label {
+                Some(t) => {
+                    out.push_str(&format!("{id} · pid {pid} · {t} · {status} · buffered {buf_len}B\n"));
+                }
+                None => {
+                    out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
+                }
+            }
         }
         let plural = if rows.len() == 1 { "" } else { "s" };
         out.push_str(&format!("[{ms}ms · {} session{plural}]", rows.len()));
@@ -1286,6 +1322,7 @@ impl SessionManager {
             None,
             cmd,
             cwd,
+            None,
             root,
             wait_for,
             timeout_ms,
@@ -1308,7 +1345,7 @@ impl SessionManager {
         self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn start_with_root_opts_cancel_cap(
         &self,
         cmd: &str,
@@ -1319,10 +1356,35 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        self.start_target_with_root_opts_cancel_cap(
+            cmd,
+            cwd,
+            None,
+            root,
+            wait_for,
+            timeout_ms,
+            cancel,
+            max_output_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_target_with_root_opts_cancel_cap(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        target: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
+    ) -> Result<String, String> {
         self.start_with_id_root_opts_cancel_cap(
             None,
             cmd,
             cwd,
+            target,
             root,
             wait_for,
             timeout_ms,
@@ -1359,6 +1421,7 @@ impl SessionManager {
         };
         let orig_cmd = old.orig_cmd.clone();
         let orig_cwd = old.orig_cwd.clone();
+        let orig_target = old.orig_target.clone();
         let orig_root = old.orig_root.clone();
         shutdown_session(old, CloseReason::Killed);
 
@@ -1366,6 +1429,7 @@ impl SessionManager {
             Some(id.to_string()),
             &orig_cmd,
             orig_cwd.as_deref(),
+            orig_target.as_deref(),
             orig_root.as_deref(),
             wait_for,
             timeout_ms,
@@ -1381,6 +1445,7 @@ impl SessionManager {
         reuse_id: Option<String>,
         cmd: &str,
         cwd: Option<&str>,
+        target: Option<&str>,
         root: Option<&Path>,
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
@@ -1392,24 +1457,8 @@ impl SessionManager {
             return Err("session request cancelled".to_string());
         }
         let t0 = Instant::now();
-        let resolved_cwd = match (root, cwd) {
-            (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
-            (Some(r), Some(raw)) if raw.trim().is_empty() => {
-                shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
-            }
-            (Some(r), Some(raw)) => {
-                let p = shell::normalize_windows_path(raw.trim());
-                let candidate = if p.is_absolute() { p } else { r.join(p) };
-                shell::check_path_within_root(r, &candidate)?
-            }
-            (None, _) => shell::resolve_cwd(cwd).map_err(|e| e.to_string())?,
-        };
-        if !resolved_cwd.is_dir() {
-            return Err(format!(
-                "session cwd is not an existing directory: {}",
-                resolved_cwd.display()
-            ));
-        }
+        let target_spec = crate::remote::TargetSpec::parse(target)?;
+        self.remote_policy.check_target(&target_spec, root)?;
 
         // Validate wait_for BEFORE spawning so an invalid regex or port:0 never leaks a child.
         let wait_spec = match wait_for {
@@ -1418,6 +1467,12 @@ impl SessionManager {
         };
 
         if let Some(WaitForSpec::Port(port)) = wait_spec.as_ref() {
+            if target_spec.is_ssh() {
+                return Err(
+                    "wait_for=\"port:<N>\" probes local 127.0.0.1/[::1] and cannot check remote SSH ports; match server readiness output with a regex instead"
+                        .to_string(),
+                );
+            }
             if is_loopback_port_listening(*port, Duration::from_millis(12)) {
                 return Err(format!(
                     "port {port} already has an active listener before session start"
@@ -1425,13 +1480,55 @@ impl SessionManager {
             }
         }
 
-        self.ensure_capacity_before_spawn()?;
-
         let env = env_override.unwrap_or_else(runner_win::cached_process_env);
         let clean_root =
             root.map(|r| shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
-        let launch =
-            resolve_session_command_with_root(cmd, &resolved_cwd, &env, clean_root.as_deref())?;
+        let (resolved_cwd, launch) = if !target_spec.is_local() {
+            let plan = crate::remote::prepare_remote_launch(
+                &target_spec,
+                cmd,
+                cwd,
+                clean_root.as_deref(),
+                self.remote_policy,
+                &env,
+                None,
+                true,
+            )?;
+            self.ensure_capacity_before_spawn()?;
+            (
+                plan.host_cwd,
+                SessionLaunch::Direct(plan.program, plan.args, plan.env),
+            )
+        } else {
+            let resolved_cwd = match (root, cwd) {
+                (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
+                (Some(r), Some(raw)) if raw.trim().is_empty() => {
+                    shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
+                }
+                (Some(r), Some(raw)) => {
+                    let p = shell::normalize_windows_path(raw.trim());
+                    let candidate = if p.is_absolute() { p } else { r.join(p) };
+                    shell::check_path_within_root(r, &candidate)?
+                }
+                (None, _) => shell::resolve_cwd(cwd).map_err(|e| e.to_string())?,
+            };
+            if !resolved_cwd.is_dir() {
+                return Err(format!(
+                    "session cwd is not an existing directory: {}",
+                    resolved_cwd.display()
+                ));
+            }
+            self.ensure_capacity_before_spawn()?;
+            let launch = resolve_session_command_with_root_policy(
+                cmd,
+                &resolved_cwd,
+                &env,
+                clean_root.as_deref(),
+                self.remote_policy,
+            )?;
+            (resolved_cwd, launch)
+        };
+        let target_label = target_spec.metric_verb().map(str::to_string);
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
@@ -1537,6 +1634,7 @@ impl SessionManager {
                 let jobs_pump = active_jobs.clone();
                 let cwd_pump = resolved_cwd.clone();
                 let root_pump = clean_root.clone();
+                let policy_pump = self.remote_policy;
                 let env_pump = env.clone();
                 let pump_thread = thread::spawn(move || {
                     let sh_live = shared_pump.clone();
@@ -1558,6 +1656,7 @@ impl SessionManager {
                         cwd_pump,
                         env_pump,
                         root_pump,
+                        policy_pump,
                         abort_pump,
                         sess_rt,
                     );
@@ -1577,6 +1676,7 @@ impl SessionManager {
             .unwrap_or_else(|| format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed)));
         let session = Session {
             pid,
+            target_label,
             job,
             active_jobs,
             stdin_write: Arc::new(Mutex::new(stdin_opt.map(|handle| SessionInput {
@@ -1592,6 +1692,7 @@ impl SessionManager {
             adopted: None,
             orig_cmd: cmd.to_string(),
             orig_cwd: cwd.map(str::to_string),
+            orig_target: target.map(str::to_string),
             orig_root: root.map(Path::to_path_buf),
         };
 
@@ -3122,24 +3223,93 @@ fn is_blocked_root_session_env_key(key: &str) -> bool {
         || key.eq_ignore_ascii_case("COMSPEC")
 }
 
+/// Which of the simple command's words were written single-quoted, aligned with its parsed
+/// arguments.
+fn session_verbatim_mask(normalized: &str, env_count: usize, arg_count: usize) -> Vec<bool> {
+    let mut starts: Vec<bool> = Vec::new();
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        starts.push(bytes[i] == b'\'');
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' | b'\n' | b'\r' => break,
+                b'\'' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(bytes.len());
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' {
+                            i += 1;
+                        }
+                        i = (i + 1).min(bytes.len());
+                    }
+                    i = (i + 1).min(bytes.len());
+                }
+                b'\\' => i = (i + 2).min(bytes.len()),
+                _ => i += 1,
+            }
+        }
+    }
+    match starts.get(env_count..env_count + arg_count) {
+        Some(mask) => mask.to_vec(),
+        None => vec![false; arg_count],
+    }
+}
+
 #[cfg(test)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
 ) -> Result<SessionLaunch, String> {
-    resolve_session_command_with_root(cmd, cwd, env, None)
+    resolve_session_command_with_root_policy(
+        cmd,
+        cwd,
+        env,
+        None,
+        crate::remote::RemotePolicy::default(),
+    )
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+fn resolve_session_command_with_root(
+    cmd: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
+) -> Result<SessionLaunch, String> {
+    resolve_session_command_with_root_policy(
+        cmd,
+        cwd,
+        env,
+        root,
+        crate::remote::RemotePolicy::default(),
+    )
 }
 
 /// Decides what a session starts. Under `root` the rules are those of `run`: built-ins and
 /// redirections go through the evaluator, which checks every path, a program named by a path
 /// outside is refused, `PATH`/`PATHEXT`/`COMSPEC` overrides are blocked, and so is text that
 /// only cmd.exe could run.
-fn resolve_session_command_with_root(
+fn resolve_session_command_with_root_policy(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
 ) -> Result<SessionLaunch, String> {
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
@@ -3184,6 +3354,11 @@ fn resolve_session_command_with_root(
                                         }
                                         if env_eval_ok {
                                             if let Some(mut parts) = try_session_args(&s.args, &eff_env) {
+                                                let mut verbatim = session_verbatim_mask(
+                                                    &normalized,
+                                                    s.env_vars.len(),
+                                                    parts.len(),
+                                                );
                                                 if parts[0].eq_ignore_ascii_case("env")
                                                     && parts.len() > 1
                                                     && parts[1]
@@ -3220,6 +3395,7 @@ fn resolve_session_command_with_root(
                                                         );
                                                     }
                                                     parts.drain(..idx);
+                                                    verbatim.drain(..idx);
                                                 }
                                                 let has_sep = parts[0].contains('/')
                                                     || parts[0].contains('\\')
@@ -3254,7 +3430,10 @@ fn resolve_session_command_with_root(
                                                 let prog = found?;
                                                 if let Some(refusal) =
                                                     shell::refuse_program_outside_root(
-                                                        &parts[0], &prog, root,
+                                                        &parts[0],
+                                                        &prog,
+                                                        root,
+                                                        remote_policy,
                                                     )
                                                 {
                                                     return Err(refusal);
@@ -3264,10 +3443,29 @@ fn resolve_session_command_with_root(
                                                         shell::check_path_within_root(r, &prog)?;
                                                     }
                                                 }
+                                                let keep_posix =
+                                                    crate::remote::preserves_posix_args(&parts[0], &prog);
+                                                let mut ssh_tracker =
+                                                    crate::remote::OpenSshKind::from_cmd_or_exe(
+                                                        &parts[0], &prog,
+                                                    )
+                                                    .map(crate::remote::OpenSshArgTracker::new);
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
+                                                    .zip(verbatim)
                                                     .skip(1)
-                                                    .map(OsString::from)
+                                                    .map(|(a, verbatim)| {
+                                                        let allow_native = match ssh_tracker.as_mut()
+                                                        {
+                                                            Some(tracker) => tracker.advance(&a),
+                                                            None => !keep_posix,
+                                                        };
+                                                        if verbatim || !allow_native {
+                                                            OsString::from(a)
+                                                        } else {
+                                                            OsString::from(&*shell::to_native_program_arg(&a))
+                                                        }
+                                                    })
                                                     .collect();
                                                 return Ok(SessionLaunch::Direct(prog, args, eff_env));
                                             }
@@ -3444,6 +3642,7 @@ pub async fn run_doctor(json: bool) -> String {
             id: None,
             cmd: "ls . | wc -l".to_string(),
             cwd: probe_cwd.clone(),
+            target: None,
             timeout_ms: None,
             after: Vec::new(),
             after_any: Vec::new(),
@@ -3462,6 +3661,7 @@ pub async fn run_doctor(json: bool) -> String {
             id: None,
             cmd: "rg -c \"wyldsh\" .".to_string(),
             cwd: probe_cwd.clone(),
+            target: None,
             timeout_ms: Some(5000),
             after: Vec::new(),
             after_any: Vec::new(),
@@ -3506,6 +3706,7 @@ pub async fn run_doctor(json: bool) -> String {
     drop(fixture);
 
     let tool_names = ["git", "python", "node", "cargo"];
+    let (wsl_bin, wsl_distro, ssh_bin) = crate::remote::doctor_transport_status();
     let resolved_tools: Vec<(&str, Option<PathBuf>)> = tool_names
         .iter()
         .map(|&tool| (tool, which::which(tool).ok()))
@@ -3559,6 +3760,10 @@ pub async fn run_doctor(json: bool) -> String {
                 "misses": misses,
             },
             "tools": tools,
+            "transports": {
+                "wsl": { "binary": wsl_bin, "default_distro": wsl_distro },
+                "ssh": { "binary": ssh_bin },
+            },
         });
         if !warnings.is_empty() {
             payload["warnings"] = serde_json::json!(warnings);
@@ -3602,6 +3807,20 @@ pub async fn run_doctor(json: bool) -> String {
     if python_windowsapps {
         report.push_str("  warning: python resolves inside WindowsApps (Store App Execution Alias) — child processes can escape Job Object termination on timeout; install python.org Python or disable the alias in Settings -> App execution aliases\n");
     }
+
+    report.push_str("\nRemote transports:\n");
+    let wsl_desc = match (wsl_bin, wsl_distro) {
+        (true, true) => "ready (wsl.exe + default distro registered)",
+        (true, false) => "installed (no default distro registered)",
+        (false, _) => "not found",
+    };
+    let ssh_desc = if ssh_bin {
+        "ready (Windows OpenSSH ssh.exe)"
+    } else {
+        "not found"
+    };
+    report.push_str(&format!("  wsl     -> {wsl_desc}\n"));
+    report.push_str(&format!("  ssh     -> {ssh_desc}\n"));
 
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report

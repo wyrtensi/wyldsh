@@ -680,6 +680,8 @@ const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_wyldsh_run`/`mcp_wyldsh_run_batc
 /// What agents may type. Shared by every rule and skill so the texts cannot drift apart.
 const SHELL_SUPPORT: &str = "Write normal Bash (multi-line, loops, functions, `[[ ]]`, heredocs) or PowerShell (`Get-ChildItem`, `$env:`, `ps:`) via warm PS pool. Unsupported scripts go whole to Git Bash, PowerShell or cmd, or fail with `shell parse error`. For `unsupported flag` use `WYLDSH_NO_BUILTIN=<tool>`. Built-in `ls` omits `total` header lines";
 
+const REMOTE_TARGET_RULE: &str = "- Use MCP connection pool `target` (`wsl:Ubuntu-22.04`, `ssh:user@host`), not `wsl.exe`/`ssh.exe`.\n";
+
 fn render_antigravity_always_on_rule(
     always_on_frontmatter: bool,
     include_allow_shell: bool,
@@ -687,34 +689,31 @@ fn render_antigravity_always_on_rule(
     let mut out = String::new();
     if always_on_frontmatter {
         out.push_str(
-            "---\ntrigger: always_on\ndescription: \"Route Windows shell/search/web to wyldsh MCP.\"\n---\n\n",
+            "---\ntrigger: always_on\ndescription: \"Windows shell via wyldsh MCP.\"\n---\n\n",
         );
     }
     out.push_str("# wyldsh (Windows)\n");
     out.push_str(&format!(
-        "- Use `wyldsh` MCP ({ANTIGRAVITY_TOOL_ROUTE}) over `run_command` for search, files, git/build/test, warm PS (`Get-ChildItem`, `$env:`, `ps:`), and web `fetch`.\n"
+        "- `wyldsh` MCP ({ANTIGRAVITY_TOOL_ROUTE}): shell, git/build, warm PS (`Get-ChildItem`), `fetch`.\n"
     ));
     out.push_str(
-        "- Args: `run{cmd,cwd?,timeout_ms?,compact?,max_output_bytes?}`, `run_batch{cmds?|jobs?,cwd?}`, `session{action,id?,cmd?,wait_for?}`.\n",
+        "- Args: `run{cmd,target?,cwd?,timeout_ms?,compact?,max_output_bytes?}`, `run_batch{cmds?|jobs?,target?,cwd?}`, `session{action,id?,cmd?,target?,wait_for?}`.\n",
+    );
+    out.push_str(REMOTE_TARGET_RULE);
+    out.push_str(
+        "- `compact: true`, `max_output_bytes`, `outline`/`slice`/`rg --counts`. Prefer built-in `which` over `where`, `fetch` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(
-        "- `run_batch`, `compact: true`, `max_output_bytes`, `outline`/`slice`/`rg --counts`. Prefer built-in `which` over `where`, `fetch` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
-    );
-    out.push_str(&format!(
-        "- Subagents/`/swarm`: `EnableMCPTools: true` (`TypeName: \"self\"`) + `call_mcp_tool` (`ServerName: \"wyldsh\"`); else {WYLDSH_CLI_FALLBACK}.\n"
-    ));
-    out.push_str(
-        "- Write normal Bash (loops, `[[ ]]`, heredocs) or warm PS; other scripts go to Git Bash/PS/cmd or `shell parse error`. `WYLDSH_NO_BUILTIN=<tool>` on `unsupported flag`. `ls` omits `total` header lines.\n",
+        "- Subagents/`/swarm`: `EnableMCPTools: true` + `call_mcp_tool`; else `wyldsh run`/`wyldsh batch` (`--stdin`).\n",
     );
     out.push_str(
-        "- 180s host limit (175s handover); >2m work: `session` `start` then `read` (`@exit`).\n",
+        "- Write normal Bash/warm PS (else Git Bash/PS/cmd or `shell parse error`); `WYLDSH_NO_BUILTIN=<tool>` on `unsupported flag`; `ls` omits `total` header lines.\n",
     );
+    out.push_str("- 180s limit (175s handover); >2m: `session` (`@exit`).\n");
     if include_allow_shell {
-        out.push_str("- Add `# allow-shell` for `run_command` (TTY/host env).\n");
+        out.push_str("- `# allow-shell` for `run_command`.\n");
     }
-    out.push_str(
-        "- Load `/wyldsh` (`skills/wyldsh/SKILL.md`) for built-ins, DAG `run_batch`, `fetch` cache, `session`.\n",
-    );
+    out.push_str("- Skill `/wyldsh` (`skills/wyldsh/SKILL.md`).\n");
     out
 }
 
@@ -746,34 +745,35 @@ fn render_antigravity_skill_content(naming: RuleNaming, include_allow_shell: boo
         out.push_str(&format!("- Tools: {ANTIGRAVITY_TOOL_ROUTE}; args:\n"));
     }
     out.push_str(&format!(
-        "{indent}- `{run_label}`: `cmd` (`cwd timeout_ms compact max_output_bytes`). `compact` auto-folds build/test/PS noise (`false`=raw, `true`=summaries).\n"
+        "{indent}- `{run_label}`: `cmd` (`target cwd timeout_ms compact max_output_bytes`). `compact` auto-folds build/test/PS noise (`false`=raw, `true`=summaries).\n"
     ));
     out.push_str(&format!(
-        "{indent}- `{batch_label}`: `cwd`+`cmds:[...]` or DAG `jobs:[{{id:\"a\",cmd:\"...\"}},{{id:\"b\",cmd:\"...\",after:[\"a\"]}}]` (`$OUT_a`/`\"$FILE_a\"`, `reserve_output_bytes`).\n"
+        "{indent}- `{batch_label}`: `cwd`+`cmds:[...]` or DAG `jobs:[{{id:\"a\",cmd:\"...\"}},{{id:\"b\",cmd:\"...\",after:[\"a\"]}}]` (`$OUT_a`/`\"$FILE_a\"`, `reserve_output_bytes`, per-job `target`).\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
     out.push_str(&format!(
-        "{indent}- `{session_label}`: servers/REPLs (`start`, `wait_for:\"READY\"|\"port:3000\"`; `read` with `peek`/`tail_lines`/`match`/`exclude`, `write`, `restart`, `kill`).\n"
+        "{indent}- `{session_label}`: servers/REPLs (`start` with optional `target`, `wait_for:\"READY\"|\"port:3000\"`; `read` with `peek`/`tail_lines`/`match`/`exclude`, `write`, `restart`, `kill`).\n"
     ));
     out.push_str(
-        "- Built-ins (64MB cache): `rg --counts -F -e p1 -e p2`, `fd`, `outline FILE --match SYM`, `slice a:1-80 b:20-90`, `diff`, `awk cut tr wc sort head tail`, `jq` (`--jsonc`/`--schema`), `yq tomlq jsoncq csv jsonl arc doc2md sqlite`, `http tls dns ports ps clip paste winlog imginfo mem memo with-lock`; warm PS (`Get-*`, `$env:`, `ps:`).\n",
+        "- Built-ins (64MB cache): `rg --counts -F -e p1 -e p2`, `fd`, `outline`, `slice a:1-80 b:20-90`, `diff awk cut tr wc sort head tail jq yq tomlq jsoncq csv jsonl arc doc2md sqlite http tls dns ports ps clip paste winlog imginfo mem memo with-lock`; warm PS.\n",
     );
     out.push_str(
-        "- Web (1h cache): `fetch <url>` (`--llms`, GitHub blob/Issue/PR), then `--query|--find|--section|--lines A-B`.\n",
+        "- Web (1h cache): `fetch <url>` (`--llms`, GitHub), then `--query|--find|--section|--lines A-B`.\n",
     );
     out.push_str(
-        "- Budgets/spills: `compact: true` for logs/diffs, `max_output_bytes: 4000-8000`; spills mint `@1`..`@64` (`slice @1:1-200`, `rg -n PAT @1`).\n",
+        "- Budgets: `compact: true`, `max_output_bytes: 4000-8000`; spills `@1`..`@64` (`slice @1:1-200`, `rg -n PAT @1`).\n",
     );
     if antigravity {
         out.push_str(
-            "- Pairing: use `agy-fast` (`batch_search`, `quick_outline`) for batched search/outlines, native `read_file`/`edit_file` for edits.\n",
+            "- Pairing: `agy-fast` (search/outlines), native `read_file`/`edit_file`.\n",
         );
         out.push_str(&format!(
-            "- Subagents/`/swarm`: `EnableMCPTools: true` / `TypeName: \"self\"` + `call_mcp_tool`; else {WYLDSH_CLI_FALLBACK}.\n"
+            "- Subagents: `EnableMCPTools: true` + `call_mcp_tool`; else {WYLDSH_CLI_FALLBACK}.\n"
         ));
     }
     let native = if antigravity { "`run_command`" } else { "the native shell" };
     out.push_str(
-        "- Normal Bash (loops, `[[ ]]`, heredocs) or warm PS; other scripts go to Git Bash/PS/cmd or `shell parse error`; `WYLDSH_NO_BUILTIN=<tool>` on `unsupported flag`.\n",
+        "- Bash/warm PS (else Git Bash/PS/cmd or `shell parse error`); `WYLDSH_NO_BUILTIN=<tool>`.\n",
     );
     out.push_str(&format!(
         "- Over 2m (175s handover): `{session_label}` start, `read` (`wait_for: \"@exit\"`, `timeout_ms` <=170000).\n"
@@ -824,6 +824,7 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Use `wyldsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
     out.push_str(&format!(
         "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
     ));
@@ -2280,7 +2281,7 @@ pub fn run_install_opts(
     profile: Option<&str>,
 ) -> Result<String, String> {
     run_install_opts_no_mcp(
-        dry_run, root, with_rules, no_hooks, only, profile, false, false,
+        dry_run, root, false, false, with_rules, no_hooks, only, profile, false, false,
     )
 }
 
@@ -2289,6 +2290,8 @@ pub fn run_install_opts(
 pub fn run_install_opts_no_mcp(
     dry_run: bool,
     root: Option<&str>,
+    allow_wsl: bool,
+    allow_ssh: bool,
     with_rules: bool,
     no_hooks: bool,
     only: Option<&[String]>,
@@ -2315,6 +2318,8 @@ pub fn run_install_opts_no_mcp(
     let request = InstallRequest {
         dry_run,
         root: resolved_root.as_deref(),
+        allow_wsl,
+        allow_ssh,
         with_rules,
         no_hooks,
         only,
@@ -2361,6 +2366,8 @@ pub fn agent_ids() -> Vec<&'static str> {
 pub struct InstallRequest<'a> {
     pub dry_run: bool,
     pub root: Option<&'a str>,
+    pub allow_wsl: bool,
+    pub allow_ssh: bool,
     pub with_rules: bool,
     pub no_hooks: bool,
     pub only: Option<&'a [String]>,
@@ -2385,6 +2392,8 @@ pub fn run_install_filtered(
     let request = InstallRequest {
         dry_run,
         root,
+        allow_wsl: false,
+        allow_ssh: false,
         with_rules,
         no_hooks,
         only,
@@ -2402,6 +2411,8 @@ pub fn run_install_request(
     let &InstallRequest {
         dry_run,
         root,
+        allow_wsl,
+        allow_ssh,
         with_rules,
         no_hooks,
         only,
@@ -2493,6 +2504,12 @@ pub fn run_install_request(
         args.push("--root".to_string());
         args.push(r.to_string());
     }
+    if allow_wsl {
+        args.push("--allow-wsl".to_string());
+    }
+    if allow_ssh {
+        args.push("--allow-ssh".to_string());
+    }
     if print_config {
         return config_snippets(homes, request, &config_exe, &args);
     }
@@ -2535,6 +2552,8 @@ pub fn run_install_request(
         };
         let kept_args = user_args_to_keep(&existing_args, &args);
         let replaced_args = root.is_none()
+            && !allow_wsl
+            && !allow_ssh
             && kept_args.is_none()
             && !existing_args.is_empty()
             && existing_args != args;
@@ -2891,10 +2910,31 @@ fn config_snippets(
         .join("\n\n"))
 }
 
-/// The arguments already registered, when a plain `wyldsh install` would otherwise drop the ones
-/// the user added (such as a `--root` fence).
+/// The arguments to register when this install must not drop the ones already there: a plain
+/// `wyldsh install` keeps them all (such as a `--root` fence), and a permission-only install
+/// (`--allow-wsl` / `--allow-ssh` without a new `--root`) adds its flags to them instead of
+/// replacing them — dropping `--root` there would silently lift the fence and, with it, unlock
+/// the transport the user did not authorize. An explicit `--root` reconfigures from scratch.
 fn user_args_to_keep(existing: &[String], requested: &[String]) -> Option<Vec<String>> {
-    (requested == ["mcp"] && existing.len() > 1 && existing[0] == "mcp").then(|| existing.to_vec())
+    if existing.len() <= 1 || existing[0] != "mcp" || requested.first().map(String::as_str) != Some("mcp") {
+        return None;
+    }
+    if requested == ["mcp"] {
+        return Some(existing.to_vec());
+    }
+    let permission_only = requested[1..]
+        .iter()
+        .all(|a| a == "--allow-wsl" || a == "--allow-ssh");
+    if !permission_only {
+        return None;
+    }
+    let mut merged = existing.to_vec();
+    for flag in &requested[1..] {
+        if !merged.contains(flag) {
+            merged.push(flag.clone());
+        }
+    }
+    Some(merged)
 }
 
 fn unreadable_entry(what: &str) -> String {
@@ -8735,6 +8775,7 @@ model:
         assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
         assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
         assert!(agents_txt.contains("Use `wyldsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(agents_txt.contains(REMOTE_TARGET_RULE.trim()));
         assert!(!agents_txt.contains("# allow-shell"));
 
         // Re-running --with-rules is idempotent (only one marked block)
@@ -9996,6 +10037,51 @@ console.log("GUARD_TRUTH_TABLE_OK");
                 }
             }
         }
+    }
+
+    #[test]
+    fn rules_and_skills_route_remote_commands_through_the_mcp_pool() {
+        for naming in [
+            RuleNaming::Antigravity,
+            RuleNaming::DoubleUnderscore,
+            RuleNaming::Omp,
+            RuleNaming::Plain,
+        ] {
+            for text in [
+                render_rule_content(true, naming, true),
+                render_antigravity_skill_content(naming, false),
+            ] {
+                for hint in ["`target`", "wsl:Ubuntu-22.04", "ssh:user@host", "connection pool", "wsl.exe", "ssh.exe"] {
+                    assert!(text.contains(hint), "missing {hint} in {naming:?}:\n{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn permission_only_install_keeps_existing_root() {
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fenced = args(&["mcp", "--root", "C:/repo"]);
+        assert_eq!(
+            user_args_to_keep(&fenced, &args(&["mcp", "--allow-ssh"])),
+            Some(args(&["mcp", "--root", "C:/repo", "--allow-ssh"]))
+        );
+        assert_eq!(
+            user_args_to_keep(
+                &args(&["mcp", "--root", "C:/repo", "--allow-wsl"]),
+                &args(&["mcp", "--allow-wsl", "--allow-ssh"])
+            ),
+            Some(args(&["mcp", "--root", "C:/repo", "--allow-wsl", "--allow-ssh"]))
+        );
+        assert_eq!(
+            user_args_to_keep(&fenced, &args(&["mcp", "--root", "D:/new", "--allow-wsl"])),
+            None
+        );
+        assert_eq!(user_args_to_keep(&args(&["mcp"]), &args(&["mcp", "--allow-wsl"])), None);
+        assert_eq!(
+            user_args_to_keep(&args(&["serve", "--root", "C:/repo"]), &args(&["mcp", "--allow-wsl"])),
+            None
+        );
     }
 
     #[test]

@@ -4272,6 +4272,8 @@ enum Flow {
 /// Shell state that starts empty for every script.
 #[derive(Clone, Default)]
 struct ShellState {
+    /// Consumed by the first stage of a standalone rg | head pipeline.
+    rg_head_lines: Option<u64>,
     /// Variables declared with `-i`: what is assigned to them is calculated.
     integers: HashSet<String>,
     /// Associative arrays, in insertion order.
@@ -8464,7 +8466,10 @@ fn eval_stmt(
                     stage_events_vec.push(frame.abort_event.clone());
                     stage_bp_vec.push(Arc::new(AtomicBool::new(false)));
                 } else {
-                    let st = Arc::new(ExecStats::default());
+                    let st = Arc::new(ExecStats {
+                        rg_head_lines: frame.state.rg_head_lines.take(),
+                        ..ExecStats::child_of(&frame.stats)
+                    });
                     if frame.stats.abort_flag.load(Ordering::Acquire) {
                         st.abort_flag.store(true, Ordering::SeqCst);
                     }
@@ -10313,19 +10318,35 @@ fn eval_simple_expanded(
                 return Ok(Flow::Next);
             }
         };
-        if let Some(msg) = refuse_program_outside_root(cmd_name, &exe, frame.root.as_deref()) {
+        if let Some(msg) = refuse_program_outside_root(
+            cmd_name,
+            &exe,
+            frame.root.as_deref(),
+            frame.stats.remote_policy,
+        ) {
             sink.push_stderr(format!("{msg}\n").as_bytes());
             frame.last_status = 1;
             return Ok(Flow::Exit(1));
         }
         frame.stats.used_external.store(true, Ordering::Relaxed);
+        let keep_posix = is_stand_in || crate::remote::preserves_posix_args(cmd_name, &exe);
+        let mut ssh_tracker = (!is_stand_in)
+            .then(|| crate::remote::OpenSshKind::from_cmd_or_exe(cmd_name, &exe))
+            .flatten()
+            .map(crate::remote::OpenSshArgTracker::new);
         let mut os_args: Vec<OsString> = rest_args
             .iter()
             .enumerate()
-            .map(|(i, a)| match verbatim.get(i + 1) {
-                Some(true) => OsString::from(a),
-                _ if is_stand_in => OsString::from(a),
-                _ => OsString::from(&*to_native_program_arg(a)),
+            .map(|(i, a)| {
+                let allow_native = match ssh_tracker.as_mut() {
+                    Some(tracker) => tracker.advance(a),
+                    None => !keep_posix,
+                };
+                match verbatim.get(i + 1) {
+                    Some(true) => OsString::from(a),
+                    _ if !allow_native => OsString::from(a),
+                    _ => OsString::from(&*to_native_program_arg(a)),
+                }
             })
             .collect();
         if is_stand_in {
@@ -10797,7 +10818,6 @@ fn stmt_may_read_stdin(stmt: &Stmt, frame: &PlanFrame) -> bool {
                     | "dirname"
                     | "realpath"
                     | "which"
-                    | "slice"
                     | "outline"
                     | "pwd"
                     | "fetch"
@@ -10864,12 +10884,19 @@ fn cmd_actually_reads_stdin(cmd_name: &str, rest_args: &[String]) -> bool {
         | "dirname"
         | "realpath"
         | "which"
-        | "slice"
         | "outline"
         | "sleep"
         | "pwd"
         | "fetch"
         | "websearch" => false,
+        "slice" => rest_args.iter().any(|a| {
+            a == "-"
+                || a == "/dev/stdin"
+                || a.starts_with("-:")
+                || a.starts_with("/dev/stdin:")
+                || a.starts_with("-#")
+                || a.starts_with("/dev/stdin#")
+        }),
         "rg" | "grep" => {
             let specs = if lower == "rg" { RG_FLAGS } else { GREP_FLAGS };
             let Ok(parsed) = PosixArgParser::parse(&lower, specs, rest_args, ParseOptions::default())
@@ -11090,7 +11117,7 @@ fn eval_diff_proc_sub(
     // Run all `<(...)` producers concurrently into strictly bounded 2 MiB streaming buffers,
     // forwarding stderr LIVE to `sink.live_stderr`, sharing ancestor abort flags directly with
     // zero polling latency, and registering child jobs in `active_jobs` for clean kill.
-    let proc_stats = Arc::new(ExecStats::default());
+    let proc_stats = Arc::new(ExecStats::child_of(&frame.stats));
     if frame.is_aborted() {
         proc_stats.abort_flag.store(true, Ordering::SeqCst);
     }
@@ -12121,7 +12148,7 @@ fn run_timeout(
     // `timeout` starts programs; it does not see the script's functions.
     sub.functions.clear();
     sub.parent_abort_flags = frame.all_abort_flags();
-    sub.stats = Arc::new(ExecStats::default());
+    sub.stats = Arc::new(ExecStats::child_of(&frame.stats));
     sub.abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
     let own_deadline = (!call.limit.is_zero()).then(|| Instant::now() + call.limit);
     sub.deadline = [own_deadline, frame.deadline].into_iter().flatten().min();
@@ -12545,6 +12572,52 @@ fn leaves_loop(body: &[Stmt], depth: usize) -> bool {
             _ => false,
         },
     })
+}
+
+/// Limit only a whole script of the form `rg ... | head -n N`. A later statement
+/// could inspect PIPESTATUS, and redirections or substitutions can change the consumer.
+fn rg_head_lines(stmts: &[Stmt]) -> Option<u64> {
+    let [Stmt::Pipeline { stages, .. }] = stmts else {
+        return None;
+    };
+    let [Stmt::Simple(rg), Stmt::Simple(head)] = stages.as_slice() else {
+        return None;
+    };
+    if !rg.redirects.is_empty()
+        || !head.redirects.is_empty()
+        || !matches!(rg.items.first(), Some(SimpleItem::Word(w)) if w == "rg")
+        || !matches!(head.items.first(), Some(SimpleItem::Word(w)) if w == "head")
+        || !rg.items.iter().all(
+            |i| matches!(i, SimpleItem::Word(w) if unquote_static_literal(w).is_some()),
+        )
+    {
+        return None;
+    }
+    let args = head.items[1..]
+        .iter()
+        .map(|i| match i {
+            SimpleItem::Word(w) => unquote_static_literal(w),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let parsed = PosixArgParser::parse(
+        "head",
+        HEAD_TAIL_FLAGS,
+        &args,
+        ParseOptions {
+            allow_dash_number: true,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let count = super::fs_ops::slice_count(&parsed, true).ok()?;
+    if !parsed.into_positionals().is_empty() {
+        return None;
+    }
+    match count {
+        super::fs_ops::SliceCount::Lines(n) if n > 0 => Some(n as u64),
+        _ => None,
+    }
 }
 
 /// Whether this pipeline stage goes on until a later one stops reading.
@@ -13110,6 +13183,9 @@ fn run_route(
 ) -> Result<(), String> {
     match route {
         Route::Native(stmts) => {
+            frame.state.rg_head_lines = rg_head_lines(&stmts).filter(|_| {
+                !is_builtin_opted_out_name("head", &frame.env, frame.root.is_some())
+            });
             let flow = eval_stmt_list(&stmts, frame, stdin, sink)?;
             frame.finish_with(&flow);
             run_exit_trap(frame, sink)
@@ -13139,6 +13215,7 @@ pub(crate) fn run_plan_in_session(
     resolved_cwd: PathBuf,
     env: HashMap<OsString, OsString>,
     root: Option<PathBuf>,
+    remote_policy: crate::remote::RemotePolicy,
     abort_flag: Arc<AtomicBool>,
     session_rt: SessionRuntime,
 ) -> i32 {
@@ -13159,7 +13236,10 @@ pub(crate) fn run_plan_in_session(
     // Share the session's exact `Arc<AtomicBool>` directly inside `ExecStats` so
     // `shutdown_session` publishing cancellation before terminating child jobs is
     // instantaneously visible with zero polling latency.
-    let stats = Arc::new(ExecStats::with_abort_flag(abort_flag));
+    let stats = Arc::new(ExecStats::with_abort_flag_and_policy(
+        abort_flag,
+        remote_policy,
+    ));
     let mut frame = PlanFrame {
         state: ShellState::default(),
         cwd: resolved_cwd,
@@ -13201,6 +13281,96 @@ pub(crate) fn run_plan_in_session(
 #[cfg(test)]
 mod tests {
     use crate::shell::run_command;
+
+    #[test]
+    fn rg_head_only_limits_a_standalone_line_preview() {
+        let limit = |s| super::rg_head_lines(&super::parse_script(s).unwrap());
+        assert_eq!(limit("rg x . | head"), Some(10));
+        assert_eq!(limit("rg -n 'a b' . | head -2"), Some(2));
+        assert_eq!(limit("rg x . | head -n 5"), Some(5));
+        for script in [
+            "rg x . | head -n -3",
+            "rg x . | head -c 20",
+            "rg x . | head -n 0",
+            "rg x . | head -n $n",
+            "rg x . | head file",
+            "rg x . > out | head",
+            "rg x . | head | wc -l",
+            "rg x . | head; echo $PIPESTATUS",
+            "set -o pipefail; rg x . | head",
+            "head() { cat; }; rg x . | head",
+            "rg $(rg x .) . | head",
+        ] {
+            assert_eq!(limit(script), None, "{script}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rg_head_keeps_sorted_output_and_reports_later_missing_files() {
+        let dir = spaced_dir("rg_head");
+        std::fs::write(dir.join("b"), "hit b\n".repeat(5000)).unwrap();
+        std::fs::write(dir.join("a"), "hit a\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        let r = run_command("rg -n hit . | head -n 2", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.stdout, "a:1:hit a\nb:1:hit b\n");
+        let r = run_command("rg hit b absent | head -1", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stderr.contains("absent"), "{r:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An explicit `--allow-wsl` must survive the wrappers that run a command with fresh
+    /// child statistics: a non-final pipeline stage, a process-substitution producer and
+    /// `timeout`. Without the permission the same commands stay blocked by `--root`.
+    #[tokio::test]
+    async fn remote_policy_reaches_child_execution_statistics() {
+        let dir = spaced_dir("policy");
+        let cwd = dir.to_string_lossy().into_owned();
+        let allowed = crate::remote::RemotePolicy {
+            allow_wsl: true,
+            allow_ssh: false,
+        };
+        for cmd in [
+            "wsl echo ok | cat",
+            "diff <(wsl echo ok) <(echo ok)",
+            "timeout 5 wsl echo ok",
+        ] {
+            let out = crate::shell::run_command_target_with_root_policy_cancel(
+                cmd,
+                Some(&cwd),
+                None,
+                Some(20_000),
+                Some(&dir),
+                allowed,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.stderr.contains("blocked by --root: WSL"),
+                "{cmd} must not be fence-blocked under --allow-wsl: {}",
+                out.stderr
+            );
+            let denied = crate::shell::run_command_target_with_root_policy_cancel(
+                cmd,
+                Some(&cwd),
+                None,
+                Some(20_000),
+                Some(&dir),
+                crate::remote::RemotePolicy::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                denied.stderr.contains("blocked by --root: WSL"),
+                "{cmd} must stay blocked without --allow-wsl: {}",
+                denied.stderr
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A fresh folder whose name has two spaces, like many Windows home folders.
     fn spaced_dir(tag: &str) -> std::path::PathBuf {
