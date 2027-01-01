@@ -179,6 +179,9 @@ enum Commands {
         /// Output machine-readable JSON snapshot
         #[arg(long)]
         json: bool,
+        /// Show possible redundant agent reads and batching opportunities
+        #[arg(long)]
+        waste: bool,
     },
     /// Launch local zero-dependency web dashboard on 127.0.0.1
     Ui {
@@ -217,13 +220,20 @@ enum StdinBatchItem {
     },
 }
 
+fn parse_stdin_batch_items(raw: &str) -> Result<Vec<StdinBatchItem>, serde_json::Error> {
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
     /// Bash command/multi-line script or PowerShell (`Get-*`, `ps:`); /f/... and F:\... work
+    #[serde(alias = "command", alias = "CommandLine")]
     cmd: String,
     /// Working dir (/f/..., F:/..., F:\...)
+    #[serde(alias = "workdir", alias = "working_dir", alias = "working_directory")]
     cwd: Option<String>,
     /// Command timeout (ms); on Antigravity >175s hands over to a session (use session for >2 min)
+    #[serde(alias = "timeout")]
     timeout_ms: Option<u64>,
     /// Fold logs/PS noise (auto: build-log/PS; true=summaries; false=raw)
     compact: Option<bool>,
@@ -231,15 +241,18 @@ struct RunArgs {
     max_output_bytes: Option<usize>,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
     /// Job ID for DAG refs (`$OUT_<id>`, `$FILE_<id>`)
     id: Option<String>,
     /// Bash command/multi-line script or PowerShell
+    #[serde(alias = "command", alias = "CommandLine")]
     cmd: String,
     /// Job working dir (default: batch `cwd`)
+    #[serde(alias = "workdir", alias = "working_dir", alias = "working_directory")]
     cwd: Option<String>,
     /// Job timeout in ms (default: batch `timeout_ms`)
+    #[serde(alias = "timeout")]
     timeout_ms: Option<u64>,
     /// Start after these job IDs exit 0
     after: Option<Vec<String>>,
@@ -249,15 +262,28 @@ struct BatchJobArg {
     reserve_output_bytes: Option<usize>,
 }
 
+/// Accepts either a command string or a `BatchJobArg` object inside `cmds` at runtime while
+/// keeping the advertised JSON schema strictly `Vec<String>` (zero `anyOf`/`oneOf`).
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum CmdOrJob {
+    Cmd(String),
+    Job(BatchJobArg),
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
     /// Shorthand commands sharing `cwd` (or use `jobs`)
-    cmds: Option<Vec<String>>,
+    #[serde(default, alias = "commands", alias = "items")]
+    #[schemars(with = "Option<Vec<String>>")]
+    cmds: Option<Vec<CmdOrJob>>,
     /// DAG jobs instead of cmds
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working dir for jobs
+    #[serde(alias = "workdir", alias = "working_dir", alias = "working_directory")]
     cwd: Option<String>,
     /// Default per-job timeout (ms)
+    #[serde(alias = "timeout")]
     timeout_ms: Option<u64>,
     /// Max parallel jobs (default CPU, cap 32)
     max_concurrency: Option<usize>,
@@ -283,10 +309,13 @@ struct SessionArgs {
     #[schemars(schema_with = "session_action_schema")]
     action: String,
     /// Session ID from start or handover (req: read/write/kill/restart)
+    #[serde(alias = "session_id")]
     id: Option<String>,
     /// Command to run (req: start)
+    #[serde(alias = "command", alias = "CommandLine")]
     cmd: Option<String>,
     /// Working dir for start
+    #[serde(alias = "workdir", alias = "working_dir", alias = "working_directory")]
     cwd: Option<String>,
     /// Stdin text (req: write)
     input: Option<String>,
@@ -295,6 +324,7 @@ struct SessionArgs {
     /// Start/read/write/restart: regex, TCP port:<N> or @exit (process and helpers done)
     wait_for: Option<String>,
     /// wait_for timeout (ms, default 10000, max 170000)
+    #[serde(alias = "timeout")]
     timeout_ms: Option<u64>,
     /// Non-destructive read from 64 KB history ring (read; default false)
     peek: Option<bool>,
@@ -435,6 +465,7 @@ struct WyldshMcp {
     client_name: Arc<OnceLock<String>>,
     budget_client_name: Arc<OnceLock<String>>,
     host_limit: Option<Duration>,
+    generic_host_limit: Option<Duration>,
     seq_tracker: Arc<seq_tracker::SequentialReadTracker>,
 }
 
@@ -473,6 +504,11 @@ impl WyldshMcp {
             budget_client_name: Arc::new(OnceLock::new()),
             host_limit: parse_host_limit(
                 env_var_compat(HOST_LIMIT_ENV, HOST_LIMIT_ENV_LEGACY)
+                    .ok()
+                    .as_deref(),
+            ),
+            generic_host_limit: parse_generic_host_limit(
+                env_var_compat(GENERIC_HOST_LIMIT_ENV, GENERIC_HOST_LIMIT_ENV_LEGACY)
                     .ok()
                     .as_deref(),
             ),
@@ -547,11 +583,15 @@ impl WyldshMcp {
         .await;
     }
 
-    /// When a call that arrived at `t0` must be answered. Only a client that names itself
-    /// Antigravity, both on the connection and on the request, has a known limit.
+    /// When a call that arrived at `t0` must be answered. Uses `WYLDSH_HOST_CALL_LIMIT_MS`
+    /// (`FASTSH_HOST_CALL_LIMIT_MS` fallback) for any client when set; otherwise only a client
+    /// that names itself Antigravity on both connection and request has a known limit.
     /// `WYLDSH_DEFAULT_TIMEOUT_MS=0` disables the default host guard/handover, and an explicit
     /// positive `WYLDSH_DEFAULT_TIMEOUT_MS` overrides it with a hard default command timeout.
     fn host_cutoff(&self, request_client: &str, t0: Instant) -> Option<Instant> {
+        if let Some(limit) = self.generic_host_limit {
+            return t0.checked_add(limit.saturating_sub(HOST_LIMIT_RESERVE));
+        }
         if !matches!(self.env_default_timeout_ms, DefaultTimeoutEnv::Unset) {
             return None;
         }
@@ -667,6 +707,9 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
 /// `ANTIGRAVITY_CALL_LIMIT`. `0` means no limit. Read once when the MCP server starts.
 const HOST_LIMIT_ENV: &str = "WYLDSH_ANTIGRAVITY_CALL_LIMIT_MS";
 const HOST_LIMIT_ENV_LEGACY: &str = "FASTSH_ANTIGRAVITY_CALL_LIMIT_MS";
+/// A client-neutral call deadline in ms for any MCP client (e.g. Codex, custom router hubs).
+const GENERIC_HOST_LIMIT_ENV: &str = "WYLDSH_HOST_CALL_LIMIT_MS";
+const GENERIC_HOST_LIMIT_ENV_LEGACY: &str = "FASTSH_HOST_CALL_LIMIT_MS";
 /// Measured in December 2026: every call ends after exactly 3 minutes, with or without progress
 /// notifications.
 const ANTIGRAVITY_CALL_LIMIT: Duration = Duration::from_secs(180);
@@ -682,6 +725,16 @@ fn parse_host_limit(raw: Option<&str>) -> Option<Duration> {
             Duration::from_millis(ms.min(shell::MAX_TIMEOUT_MS))
         });
     (limit > HOST_LIMIT_RESERVE).then_some(limit)
+}
+
+fn parse_generic_host_limit(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim();
+    let ms: u64 = raw.parse().ok()?;
+    if ms == 0 {
+        return None;
+    }
+    let dur = Duration::from_millis(ms.min(shell::MAX_TIMEOUT_MS));
+    (dur > HOST_LIMIT_RESERVE).then_some(dur)
 }
 
 /// The timeout that makes a command end by `cutoff`, and whether the cutoff decides it rather
@@ -879,7 +932,7 @@ fn start_progress_heartbeat(
 #[tool_router]
 impl WyldshMcp {
     #[tool(
-        description = "Run Bash scripts, PowerShell cmdlets (`ps:`), Windows programs or built-ins (rg, fd, outline, slice, awk, jq, sed, diff, xargs, fetch, websearch, compact)."
+        description = "Run Bash scripts, PowerShell cmdlets (`ps:`), Windows programs or built-ins (rg, fd, outline, slice (path:start-end or path#symbol), awk, jq, sed, diff, xargs, fetch, websearch, compact)."
     )]
     async fn run(
         &self,
@@ -1037,33 +1090,25 @@ impl WyldshMcp {
         Parameters(args): Parameters<RunBatchArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let mut jobs: Vec<BatchJob> = Vec::new();
-        if let Some(cmds) = args.cmds {
-            for c in cmds {
-                jobs.push(BatchJob {
-                    id: None,
-                    cmd: c,
-                    cwd: args.cwd.clone(),
-                    timeout_ms: args.timeout_ms,
-                    after: Vec::new(),
-                    after_any: Vec::new(),
-                    reserve_output_bytes: None,
-                });
-            }
-        }
-        if let Some(obj_jobs) = args.jobs {
-            for j in obj_jobs {
-                jobs.push(BatchJob {
-                    id: j.id,
-                    cmd: j.cmd,
-                    cwd: j.cwd.or_else(|| args.cwd.clone()),
-                    timeout_ms: j.timeout_ms.or(args.timeout_ms),
-                    after: j.after.unwrap_or_default(),
-                    after_any: j.after_any.unwrap_or_default(),
-                    reserve_output_bytes: j.reserve_output_bytes,
-                });
-            }
-        }
+        let shorthand = args.cmds.into_iter().flatten().map(|entry| match entry {
+            CmdOrJob::Cmd(cmd) => BatchJobArg {
+                cmd,
+                ..Default::default()
+            },
+            CmdOrJob::Job(job) => job,
+        });
+        let jobs: Vec<BatchJob> = shorthand
+            .chain(args.jobs.into_iter().flatten())
+            .map(|j| BatchJob {
+                id: j.id,
+                cmd: j.cmd,
+                cwd: j.cwd.or_else(|| args.cwd.clone()),
+                timeout_ms: j.timeout_ms.or(args.timeout_ms),
+                after: j.after.unwrap_or_default(),
+                after_any: j.after_any.unwrap_or_default(),
+                reserve_output_bytes: j.reserve_output_bytes,
+            })
+            .collect();
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let budget_client = self.budget_client_for(&ctx);
@@ -1148,6 +1193,7 @@ impl WyldshMcp {
         let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
+        let _progress = start_progress_heartbeat(&ctx);
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = output::cap_strict_envelope(
@@ -1428,10 +1474,42 @@ fn check_opt_str_array(obj: &rmcp::model::JsonObject, field: &str, prefix: &str)
     None
 }
 
+fn check_alias_conflict(
+    obj: &rmcp::model::JsonObject,
+    canonical: &str,
+    aliases: &[&str],
+    prefix: &str,
+) -> Option<String> {
+    let present: Vec<&str> = std::iter::once(canonical)
+        .chain(aliases.iter().copied())
+        .filter(|k| obj.contains_key(*k))
+        .collect();
+    if present.len() > 1 {
+        Some(format!(
+            "{prefix}: duplicate parameter `{}` and `{}` (use only `{canonical}`)",
+            present[0], present[1]
+        ))
+    } else {
+        None
+    }
+}
+
+const CMD_ALIASES: &[&str] = &["command", "CommandLine"];
+const CMDS_ALIASES: &[&str] = &["commands", "items"];
+const CWD_ALIASES: &[&str] = &["workdir", "working_dir", "working_directory"];
+const TIMEOUT_ALIASES: &[&str] = &["timeout"];
+const SESSION_ID_ALIASES: &[&str] = &["session_id"];
+
 fn check_required_cmd(obj: &rmcp::model::JsonObject, prefix: &str) -> Option<String> {
-    match obj.get("cmd") {
-        None | Some(serde_json::Value::Null) => {
-            if let Some(syn) = ["command", "script", "shell"]
+    if let Some(err) = check_alias_conflict(obj, "cmd", CMD_ALIASES, prefix) {
+        return Some(err);
+    }
+    let key = std::iter::once("cmd")
+        .chain(CMD_ALIASES.iter().copied())
+        .find(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    match key.and_then(|k| obj.get(k).map(|v| (k, v))) {
+        None => {
+            if let Some(syn) = ["script", "shell"]
                 .into_iter()
                 .find(|k| obj.contains_key(*k))
             {
@@ -1442,12 +1520,50 @@ fn check_required_cmd(obj: &rmcp::model::JsonObject, prefix: &str) -> Option<Str
                 Some(format!("{prefix}: missing required parameter `cmd` (string)"))
             }
         }
-        Some(val) if val.is_string() => None,
-        Some(val) => Some(format!(
-            "{prefix}: parameter `cmd` must be a string (got {})",
+        Some((_, val)) if val.is_string() => None,
+        Some((k, val)) => Some(format!(
+            "{prefix}: parameter `{k}` must be a string (got {})",
             describe_json_value(val)
         )),
     }
+}
+
+fn check_job_object_args(job_obj: &rmcp::model::JsonObject, label: &str) -> Option<String> {
+    if let Some(err) = check_required_cmd(job_obj, label) {
+        return Some(err);
+    }
+    if let Some(err) = check_alias_conflict(job_obj, "cwd", CWD_ALIASES, label) {
+        return Some(err);
+    }
+    if let Some(err) = check_alias_conflict(job_obj, "timeout_ms", TIMEOUT_ALIASES, label) {
+        return Some(err);
+    }
+    if let Some(err) = check_typo_synonyms(job_obj, label, COMMON_TYPO_SYNONYMS) {
+        return Some(err);
+    }
+    if let Some(err) = check_opt_str(job_obj, "id", label) {
+        return Some(err);
+    }
+    for field in std::iter::once("cwd").chain(CWD_ALIASES.iter().copied()) {
+        if let Some(err) = check_opt_str(job_obj, field, label) {
+            return Some(err);
+        }
+    }
+    for field in std::iter::once("timeout_ms").chain(TIMEOUT_ALIASES.iter().copied()) {
+        if let Some(err) = check_opt_u64(job_obj, field, label) {
+            return Some(err);
+        }
+    }
+    if let Some(err) = check_opt_str_array(job_obj, "after", label) {
+        return Some(err);
+    }
+    if let Some(err) = check_opt_str_array(job_obj, "after_any", label) {
+        return Some(err);
+    }
+    if let Some(err) = check_opt_usize(job_obj, "reserve_output_bytes", label) {
+        return Some(err);
+    }
+    None
 }
 
 fn check_typo_synonyms(
@@ -1468,16 +1584,10 @@ fn check_typo_synonyms(
 }
 
 const COMMON_TYPO_SYNONYMS: &[(&str, &str, &str)] = &[
-    ("timeout", "timeout_ms", " in milliseconds"),
-    ("workdir", "cwd", ""),
     ("dir", "cwd", ""),
-    ("working_dir", "cwd", ""),
-    ("working_directory", "cwd", ""),
 ];
 
 const SESSION_TYPO_SYNONYMS: &[(&str, &str, &str)] = &[
-    ("session_id", "id", ""),
-    ("command", "cmd", ""),
     ("script", "cmd", ""),
     ("wait", "wait_ms", " in milliseconds"),
 ];
@@ -1494,11 +1604,10 @@ fn session_action_hint(action: &str) -> Option<String> {
     }
 }
 
-fn check_opt_str_array_with_object_hint(
+fn check_cmd_or_job_array(
     obj: &rmcp::model::JsonObject,
     field: &str,
     prefix: &str,
-    object_hint: Option<&str>,
 ) -> Option<String> {
     let val = obj.get(field)?;
     if val.is_null() {
@@ -1506,33 +1615,45 @@ fn check_opt_str_array_with_object_hint(
     }
     let Some(arr) = val.as_array() else {
         return Some(format!(
-            "{prefix}: parameter `{field}` must be an array of strings (got {})",
+            "{prefix}: parameter `{field}` must be an array of command strings or job objects (got {})",
             describe_json_value(val)
         ));
     };
     for (idx, item) in arr.iter().enumerate() {
-        if !item.is_string() {
-            if item.is_object() {
-                if let Some(hint) = object_hint {
-                    return Some(format!(
-                        "{prefix}: `{field}[{idx}]` must be a string (got object; {hint})"
-                    ));
-                }
-            }
-            return Some(format!(
-                "{prefix}: `{field}[{idx}]` must be a string (got {})",
-                describe_json_value(item)
-            ));
+        if item.is_string() {
+            continue;
         }
+        if let Some(job_obj) = item.as_object() {
+            let label = match job_obj
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => format!(
+                    "{prefix}: {field}[{idx}] (id \"{}\")",
+                    format_job_id_for_label(id)
+                ),
+                None => format!("{prefix}: {field}[{idx}]"),
+            };
+            if let Some(err) = check_job_object_args(job_obj, &label) {
+                return Some(err);
+            }
+            continue;
+        }
+        return Some(format!(
+            "{prefix}: `{field}[{idx}]` must be a string or job object (got {})",
+            describe_json_value(item)
+        ));
     }
     None
 }
 
 /// Validates MCP tool arguments before `rmcp`'s generic serde deserialization (#273).
 ///
-/// Returning actionable messages here names the tool, parameter path, common synonyms
-/// (`command`/`script`/`shell` instead of `cmd`, `commands` instead of `cmds`/`jobs`,
-/// `timeout` instead of `timeout_ms`, `workdir`/`dir` instead of `cwd`), and 0-based
+/// Returning actionable messages here names the tool, parameter path, conflict between a
+/// canonical parameter and an accepted alias (`command`/`CommandLine`, `commands`/`items`,
+/// `session_id`, `workdir`/`working_dir`/`working_directory`, `timeout`), remaining typo
+/// synonyms (`script`/`shell`, `dir`, `tasks`/`steps`/`batch`, `wait`, `name`), and 0-based
 /// `jobs[i]` index/id without adding `anyOf`/`oneOf` keywords to `tools/list` schemas
 /// (which strict validators reject per #209).
 /// Explicit `null` values on optional fields remain accepted as omitted.
@@ -1547,14 +1668,24 @@ fn validate_tool_call_args(
             if let Some(err) = check_required_cmd(obj, "run") {
                 return Some(err);
             }
+            if let Some(err) = check_alias_conflict(obj, "cwd", CWD_ALIASES, "run") {
+                return Some(err);
+            }
+            if let Some(err) = check_alias_conflict(obj, "timeout_ms", TIMEOUT_ALIASES, "run") {
+                return Some(err);
+            }
             if let Some(err) = check_typo_synonyms(obj, "run", COMMON_TYPO_SYNONYMS) {
                 return Some(err);
             }
-            if let Some(err) = check_opt_str(obj, "cwd", "run") {
-                return Some(err);
+            for field in std::iter::once("cwd").chain(CWD_ALIASES.iter().copied()) {
+                if let Some(err) = check_opt_str(obj, field, "run") {
+                    return Some(err);
+                }
             }
-            if let Some(err) = check_opt_u64(obj, "timeout_ms", "run") {
-                return Some(err);
+            for field in std::iter::once("timeout_ms").chain(TIMEOUT_ALIASES.iter().copied()) {
+                if let Some(err) = check_opt_u64(obj, field, "run") {
+                    return Some(err);
+                }
             }
             if let Some(err) = check_opt_bool(obj, "compact", "run") {
                 return Some(err);
@@ -1565,10 +1696,22 @@ fn validate_tool_call_args(
             None
         }
         "run_batch" => {
-            let has_cmds = obj.get("cmds").is_some_and(|v| !v.is_null());
+            if let Some(err) = check_alias_conflict(obj, "cmds", CMDS_ALIASES, "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_alias_conflict(obj, "cwd", CWD_ALIASES, "run_batch") {
+                return Some(err);
+            }
+            if let Some(err) = check_alias_conflict(obj, "timeout_ms", TIMEOUT_ALIASES, "run_batch")
+            {
+                return Some(err);
+            }
+            let has_cmds = std::iter::once("cmds")
+                .chain(CMDS_ALIASES.iter().copied())
+                .any(|k| obj.get(k).is_some_and(|v| !v.is_null()));
             let has_jobs = obj.get("jobs").is_some_and(|v| !v.is_null());
             if !has_cmds && !has_jobs {
-                if let Some(syn) = ["commands", "tasks", "steps", "batch"]
+                if let Some(syn) = ["tasks", "steps", "batch"]
                     .into_iter()
                     .find(|k| obj.get(*k).is_some_and(|v| !v.is_null()))
                 {
@@ -1580,13 +1723,10 @@ fn validate_tool_call_args(
             if let Some(err) = check_typo_synonyms(obj, "run_batch", COMMON_TYPO_SYNONYMS) {
                 return Some(err);
             }
-            if let Some(err) = check_opt_str_array_with_object_hint(
-                obj,
-                "cmds",
-                "run_batch",
-                Some("use `jobs` for job objects, or `cmds` for plain command strings"),
-            ) {
-                return Some(err);
+            for field in std::iter::once("cmds").chain(CMDS_ALIASES.iter().copied()) {
+                if let Some(err) = check_cmd_or_job_array(obj, field, "run_batch") {
+                    return Some(err);
+                }
             }
             if let Some(jobs_val) = obj.get("jobs") {
                 if !jobs_val.is_null() {
@@ -1614,40 +1754,21 @@ fn validate_tool_call_args(
                             ),
                             None => format!("run_batch: jobs[{idx}]"),
                         };
-                        if let Some(err) = check_required_cmd(job_obj, &label) {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_typo_synonyms(job_obj, &label, COMMON_TYPO_SYNONYMS)
-                        {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_opt_str(job_obj, "id", &label) {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_opt_str(job_obj, "cwd", &label) {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_opt_u64(job_obj, "timeout_ms", &label) {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_opt_str_array(job_obj, "after", &label) {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_opt_str_array(job_obj, "after_any", &label) {
-                            return Some(err);
-                        }
-                        if let Some(err) = check_opt_usize(job_obj, "reserve_output_bytes", &label)
-                        {
+                        if let Some(err) = check_job_object_args(job_obj, &label) {
                             return Some(err);
                         }
                     }
                 }
             }
-            if let Some(err) = check_opt_str(obj, "cwd", "run_batch") {
-                return Some(err);
+            for field in std::iter::once("cwd").chain(CWD_ALIASES.iter().copied()) {
+                if let Some(err) = check_opt_str(obj, field, "run_batch") {
+                    return Some(err);
+                }
             }
-            if let Some(err) = check_opt_u64(obj, "timeout_ms", "run_batch") {
-                return Some(err);
+            for field in std::iter::once("timeout_ms").chain(TIMEOUT_ALIASES.iter().copied()) {
+                if let Some(err) = check_opt_u64(obj, field, "run_batch") {
+                    return Some(err);
+                }
             }
             if let Some(err) = check_opt_usize(obj, "max_concurrency", "run_batch") {
                 return Some(err);
@@ -1684,6 +1805,18 @@ fn validate_tool_call_args(
             if let Some(err) = session_action_hint(action_str) {
                 return Some(err);
             }
+            if let Some(err) = check_alias_conflict(obj, "id", SESSION_ID_ALIASES, "session") {
+                return Some(err);
+            }
+            if let Some(err) = check_alias_conflict(obj, "cmd", CMD_ALIASES, "session") {
+                return Some(err);
+            }
+            if let Some(err) = check_alias_conflict(obj, "cwd", CWD_ALIASES, "session") {
+                return Some(err);
+            }
+            if let Some(err) = check_alias_conflict(obj, "timeout_ms", TIMEOUT_ALIASES, "session") {
+                return Some(err);
+            }
             if let Some(err) = check_typo_synonyms(obj, "session", COMMON_TYPO_SYNONYMS) {
                 return Some(err);
             }
@@ -1691,24 +1824,35 @@ fn validate_tool_call_args(
                 return Some(err);
             }
             if obj.get("name").is_some_and(|v| !v.is_null()) {
+                let has_id = std::iter::once("id")
+                    .chain(SESSION_ID_ALIASES.iter().copied())
+                    .any(|k| obj.get(k).is_some_and(|v| !v.is_null()));
                 if action_str == "start" {
                     return Some(
                         "session: unknown parameter `name` (session IDs like `s1` are auto-assigned by `start`; omit `name` and use the returned `id`)"
                             .to_string(),
                     );
-                } else if obj.get("id").is_none_or(serde_json::Value::is_null) {
+                } else if !has_id {
                     return Some(
                         "session: unknown parameter `name` (use `id`, e.g. from `start` or `list`)"
                             .to_string(),
                     );
                 }
             }
-            for field in ["id", "cmd", "cwd", "input", "wait_for", "match", "exclude"] {
+            for field in ["id", "cmd", "cwd", "input", "wait_for", "match", "exclude"]
+                .into_iter()
+                .chain(SESSION_ID_ALIASES.iter().copied())
+                .chain(CMD_ALIASES.iter().copied())
+                .chain(CWD_ALIASES.iter().copied())
+            {
                 if let Some(err) = check_opt_str(obj, field, "session") {
                     return Some(err);
                 }
             }
-            for field in ["wait_ms", "timeout_ms"] {
+            for field in ["wait_ms", "timeout_ms"]
+                .into_iter()
+                .chain(TIMEOUT_ALIASES.iter().copied())
+            {
                 if let Some(err) = check_opt_u64(obj, field, "session") {
                     return Some(err);
                 }
@@ -1731,7 +1875,7 @@ fn validate_tool_call_args(
 impl ServerHandler for WyldshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Windows POSIX/Bash scripts: for/if/while/until/case, functions, heredocs, arrays, diff <(...), pipefail; PowerShell cmdlets & ps: via warm pool; ls omits total. Parallel: run_batch (cwd+cmds or jobs DAG). Over 2 min: session start, read wait_for=@exit timeout_ms<=170000. Built-ins: rg --counts, fd --max-results N, outline, slice file#symbol, fetch, @N spills.",
+            "Windows POSIX/Bash: for/if/while/until/case, functions, heredocs, arrays, diff <(...), pipefail; PowerShell & ps: warm pool; ls omits total. Parallel: run_batch (cwd+cmds or jobs DAG). Over 2m: session start, read wait_for=@exit timeout_ms<=170000. Built-ins: rg --counts [--examples N] [--scope function] [--diversity file|function], fd, outline, slice file#symbol, fetch, @N spills.",
         )
     }
 
@@ -2150,7 +2294,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             if stdin {
                 let mut raw = String::new();
                 std::io::stdin().read_to_string(&mut raw)?;
-                let items: Vec<StdinBatchItem> = serde_json::from_str(&raw)?;
+                let items = parse_stdin_batch_items(&raw)?;
                 for item in items {
                     match item {
                         StdinBatchItem::Cmd(c) => jobs.push(BatchJob {
@@ -2241,7 +2385,32 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Commands::Doctor { json } => {
-            println!("{}", session::run_doctor(json).await);
+            let report = session::run_doctor(json).await;
+            let extra_warnings = install::doctor_warnings();
+            if extra_warnings.is_empty() {
+                println!("{report}");
+            } else if json {
+                let mut val: serde_json::Value =
+                    serde_json::from_str(&report).unwrap_or_else(|_| serde_json::json!({}));
+                let arr = val
+                    .as_object_mut()
+                    .and_then(|obj| {
+                        obj.entry("warnings")
+                            .or_insert_with(|| serde_json::json!([]))
+                            .as_array_mut()
+                    });
+                if let Some(arr) = arr {
+                    for w in extra_warnings {
+                        arr.push(serde_json::Value::String(w));
+                    }
+                }
+                println!("{}", serde_json::to_string_pretty(&val).unwrap_or(report));
+            } else {
+                println!("{report}");
+                for w in extra_warnings {
+                    println!("Warning: {w}");
+                }
+            }
         }
         Commands::Install {
             dry_run,
@@ -2295,10 +2464,25 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             to,
             top,
             json,
+            waste,
         } => {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
+            if waste {
+                let report = metrics::waste::from_ledger(
+                    &path,
+                    metrics::TimeWindow::parse(&window),
+                    date_range,
+                    metrics::now_unix_ms(),
+                );
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{report}");
+                }
+                return Ok(());
+            }
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
             let snap = metrics::aggregate_ledger_windowed(
@@ -4387,6 +4571,29 @@ mod tests {
         assert_eq!(other.host_cutoff("antigravity", t0), None);
         let _ = other.budget_client_name.set("codex".to_string());
         assert_eq!(other.host_cutoff("antigravity", t0), None);
+
+        for raw in [None, Some(""), Some("-1"), Some("0"), Some("5000"), Some("abc")] {
+            assert_eq!(parse_generic_host_limit(raw), None, "{raw:?}");
+        }
+        assert_eq!(
+            parse_generic_host_limit(Some("300000")),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            parse_generic_host_limit(Some(" 60000 ")),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            parse_generic_host_limit(Some(&u64::MAX.to_string())),
+            Some(Duration::from_millis(shell::MAX_TIMEOUT_MS))
+        );
+        let mut generic = WyldshMcp::new(None).with_default_timeout_env(DefaultTimeoutEnv::Unset);
+        let _ = generic.budget_client_name.set("codex".to_string());
+        generic.generic_host_limit = Some(Duration::from_secs(120));
+        assert_eq!(
+            generic.host_cutoff("codex", t0),
+            Some(t0 + Duration::from_secs(115))
+        );
     }
 
     /// Runs `calls` at the same time on one MCP connection whose calls are cut off `cutoff_ms`
@@ -4607,6 +4814,33 @@ mod tests {
         let job = &batch.input_schema["properties"]["jobs"]["items"];
         assert_eq!(job["required"], serde_json::json!(["cmd"]));
         assert_eq!(job["properties"]["after"]["items"]["type"], "string");
+        assert_eq!(batch.input_schema["properties"]["cmds"]["items"]["type"], "string");
+        for tool in &tools {
+            let props = tool.input_schema["properties"].as_object().unwrap();
+            for alias in [
+                "command",
+                "CommandLine",
+                "commands",
+                "items",
+                "session_id",
+                "workdir",
+                "working_dir",
+                "working_directory",
+                "timeout",
+            ] {
+                assert!(
+                    !props.contains_key(alias),
+                    "tool {} unexpectedly exposed alias {alias}",
+                    tool.name
+                );
+            }
+        }
+        let run_tool = tools.iter().find(|t| t.name == "run").unwrap();
+        let run_desc = run_tool.description.as_deref().unwrap_or("");
+        assert!(
+            run_desc.contains("slice (path:start-end"),
+            "run tool description must document slice syntax: {run_desc}"
+        );
         let size = serde_json::to_string(&tools).unwrap().len();
         assert!(size <= 4_500, "tools/list grew to {size} bytes");
     }
@@ -4642,14 +4876,32 @@ mod tests {
             validate_tool_call_args(tool, map.as_ref())
         };
 
-        // run: missing cmd, synonym key, wrong type
+        // run: missing cmd, accepted aliases, typo key, duplicate conflict, wrong type
         assert_eq!(
             check("run", json!({})).as_deref(),
             Some("run: missing required parameter `cmd` (string)")
         );
+        assert!(check("run", json!({"command": "echo hi"})).is_none());
+        assert!(check("run", json!({"CommandLine": "echo hi"})).is_none());
+        assert!(check("run", json!({"cmd": "echo hi", "workdir": "."})).is_none());
+        assert!(check("run", json!({"cmd": "echo hi", "working_dir": "."})).is_none());
+        assert!(check("run", json!({"cmd": "echo hi", "working_directory": "."})).is_none());
+        assert!(check("run", json!({"cmd": "echo hi", "timeout": 5000})).is_none());
         assert_eq!(
-            check("run", json!({"command": "echo hi"})).as_deref(),
-            Some("run: missing required parameter `cmd` (string; got `command` instead)")
+            check("run", json!({"script": "echo hi"})).as_deref(),
+            Some("run: missing required parameter `cmd` (string; got `script` instead)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": "echo a", "command": "echo b"})).as_deref(),
+            Some("run: duplicate parameter `cmd` and `command` (use only `cmd`)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": "echo a", "cwd": ".", "workdir": ".."})).as_deref(),
+            Some("run: duplicate parameter `cwd` and `workdir` (use only `cwd`)")
+        );
+        assert_eq!(
+            check("run", json!({"cmd": "echo a", "timeout_ms": 100, "timeout": 200})).as_deref(),
+            Some("run: duplicate parameter `timeout_ms` and `timeout` (use only `timeout_ms`)")
         );
         assert_eq!(
             check("run", json!({"cmd": 123})).as_deref(),
@@ -4659,13 +4911,17 @@ mod tests {
             check("run", json!({"cmd": "echo hi", "timeout_ms": -5})).as_deref(),
             Some("run: parameter `timeout_ms` must be a non-negative integer (got integer `-5`)")
         );
+        assert_eq!(
+            check("run", json!({"cmd": "echo hi", "timeout": -5})).as_deref(),
+            Some("run: parameter `timeout` must be a non-negative integer (got integer `-5`)")
+        );
         assert!(check(
             "run",
             json!({"cmd": "echo hi", "cwd": null, "timeout_ms": null, "compact": null, "max_output_bytes": null})
         )
         .is_none());
 
-        // run_batch: missing cmd on job[2] with id "c", missing cmd without id, bad cmds element
+        // run_batch: missing cmd on job[2] with id "c", accepted aliases, mixed cmds, bad element
         assert_eq!(
             check(
                 "run_batch",
@@ -4674,34 +4930,27 @@ mod tests {
             .as_deref(),
             Some("run_batch: jobs[2] (id \"c\"): missing required parameter `cmd` (string)")
         );
+        assert!(check("run_batch", json!({"jobs": [{"command": "echo ok"}]})).is_none());
+        assert!(check("run_batch", json!({"cmds": [{"cmd": "echo ok"}]})).is_none());
+        assert!(check("run_batch", json!({"commands": [{"cmd": "echo ok"}]})).is_none());
+        assert!(check("run_batch", json!({"items": ["echo ok"]})).is_none());
         assert_eq!(
-            check("run_batch", json!({"jobs": [{"command": "echo ok"}]})).as_deref(),
-            Some("run_batch: jobs[0]: missing required parameter `cmd` (string; got `command` instead)")
+            check("run_batch", json!({"cmds": ["a"], "commands": ["b"]})).as_deref(),
+            Some("run_batch: duplicate parameter `cmds` and `commands` (use only `cmds`)")
         );
         assert_eq!(
             check("run_batch", json!({"cmds": ["echo ok", 42]})).as_deref(),
-            Some("run_batch: `cmds[1]` must be a string (got integer `42`)")
+            Some("run_batch: `cmds[1]` must be a string or job object (got integer `42`)")
         );
         assert_eq!(
-            check("run_batch", json!({"cmds": [{"cmd": "echo ok"}]})).as_deref(),
-            Some("run_batch: `cmds[0]` must be a string (got object; use `jobs` for job objects, or `cmds` for plain command strings)")
+            check("run_batch", json!({"cmds": [{}]})).as_deref(),
+            Some("run_batch: cmds[0]: missing required parameter `cmd` (string)")
         );
         assert_eq!(
-            check("run_batch", json!({"commands": [{"cmd": "echo ok"}]})).as_deref(),
-            Some("run_batch: missing required parameter `cmds` or `jobs` (got `commands` instead — use `jobs` for objects or `cmds` for strings)")
+            check("run_batch", json!({"tasks": ["echo ok"]})).as_deref(),
+            Some("run_batch: missing required parameter `cmds` or `jobs` (got `tasks` instead — use `jobs` for objects or `cmds` for strings)")
         );
-        assert_eq!(
-            check("run", json!({"cmd": "echo ok", "timeout": 5000})).as_deref(),
-            Some("run: unknown parameter `timeout` (use `timeout_ms` in milliseconds)")
-        );
-        assert_eq!(
-            check("run", json!({"cmd": "echo ok", "workdir": "."})).as_deref(),
-            Some("run: unknown parameter `workdir` (use `cwd`)")
-        );
-        assert_eq!(
-            check("run_batch", json!({"jobs": [{"cmd": "echo ok", "timeout": 5000}]})).as_deref(),
-            Some("run_batch: jobs[0]: unknown parameter `timeout` (use `timeout_ms` in milliseconds)")
-        );
+        assert!(check("run_batch", json!({"jobs": [{"cmd": "echo ok", "timeout": 5000}]})).is_none());
         assert_eq!(
             check("session", json!({"action": "start", "cmd": "echo ok", "dir": "."})).as_deref(),
             Some("session: unknown parameter `dir` (use `cwd`)")
@@ -4726,13 +4975,11 @@ mod tests {
             check("session", json!({"action": "start", "name": "verify", "cmd": "echo ok"})).as_deref(),
             Some("session: unknown parameter `name` (session IDs like `s1` are auto-assigned by `start`; omit `name` and use the returned `id`)")
         );
+        assert!(check("session", json!({"action": "read", "session_id": "s1"})).is_none());
+        assert!(check("session", json!({"action": "start", "command": "echo ok"})).is_none());
         assert_eq!(
-            check("session", json!({"action": "read", "session_id": "s1"})).as_deref(),
-            Some("session: unknown parameter `session_id` (use `id`)")
-        );
-        assert_eq!(
-            check("session", json!({"action": "start", "command": "echo ok"})).as_deref(),
-            Some("session: unknown parameter `command` (use `cmd`)")
+            check("session", json!({"action": "read", "id": "s1", "session_id": "s2"})).as_deref(),
+            Some("session: duplicate parameter `id` and `session_id` (use only `id`)")
         );
         assert_eq!(
             check("session", json!({"action": "read", "id": "s1", "wait": 500})).as_deref(),
@@ -4788,7 +5035,7 @@ mod tests {
         let messages = [
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"antigravity","version":"1"}}}"#,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"command":"echo hi"}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"script":"echo hi"}}}"#,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":[]}}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"session","arguments":{}}}"#,
         ];
@@ -4797,7 +5044,7 @@ mod tests {
         assert_eq!(run_resp["result"]["isError"], true);
         assert_eq!(
             run_resp["result"]["content"][0]["text"].as_str(),
-            Some("run: missing required parameter `cmd` (string; got `command` instead)")
+            Some("run: missing required parameter `cmd` (string; got `script` instead)")
         );
         let batch_resp = responses.iter().find(|r| r["id"] == 3).unwrap();
         assert_eq!(batch_resp["result"]["isError"], true);
@@ -4954,6 +5201,223 @@ mod tests {
         drop(w);
         drop(reader);
         let _ = server_task.await;
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+    }
+
+    #[test]
+    fn batch_stdin_strips_leading_utf8_bom() {
+        let bom_obj = parse_stdin_batch_items(
+            "\u{feff}[{\"cmd\":\"git status -sb\",\"cwd\":\"D:\\\\repo\"}]\r\n",
+        )
+        .unwrap();
+        assert_eq!(bom_obj.len(), 1);
+        match &bom_obj[0] {
+            StdinBatchItem::Obj {
+                cmd,
+                cwd,
+                timeout_ms,
+            } => {
+                assert_eq!(cmd, "git status -sb");
+                assert_eq!(cwd.as_deref(), Some(r"D:\repo"));
+                assert_eq!(*timeout_ms, None);
+            }
+            StdinBatchItem::Cmd(c) => panic!("expected Obj, got Cmd({c})"),
+        }
+
+        let bom_cmd = parse_stdin_batch_items("\u{feff}[\"echo ok\"]").unwrap();
+        assert_eq!(bom_cmd.len(), 1);
+        match &bom_cmd[0] {
+            StdinBatchItem::Cmd(c) => assert_eq!(c, "echo ok"),
+            StdinBatchItem::Obj { cmd, .. } => panic!("expected Cmd, got Obj({cmd})"),
+        }
+
+        let plain = parse_stdin_batch_items(r#"["echo plain"]"#).unwrap();
+        assert_eq!(plain.len(), 1);
+        match &plain[0] {
+            StdinBatchItem::Cmd(c) => assert_eq!(c, "echo plain"),
+            StdinBatchItem::Obj { cmd, .. } => panic!("expected Cmd, got Obj({cmd})"),
+        }
+    }
+
+    #[test]
+    fn mcp_parameter_aliases_reject_duplicates_and_invalid_entries() {
+        use serde_json::json;
+
+        let r1: RunArgs = serde_json::from_value(json!({"command": "echo hi"})).unwrap();
+        assert_eq!(r1.cmd, "echo hi");
+        let r2: RunArgs = serde_json::from_value(json!({"CommandLine": "git status"})).unwrap();
+        assert_eq!(r2.cmd, "git status");
+        let r3: RunArgs = serde_json::from_value(json!({
+            "cmd": "echo ok",
+            "workdir": "/tmp",
+            "timeout": 4200
+        }))
+        .unwrap();
+        assert_eq!(r3.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(r3.timeout_ms, Some(4200));
+        let r4: RunArgs =
+            serde_json::from_value(json!({"cmd": "echo ok", "working_dir": "/a"})).unwrap();
+        assert_eq!(r4.cwd.as_deref(), Some("/a"));
+        let r5: RunArgs =
+            serde_json::from_value(json!({"cmd": "echo ok", "working_directory": "/b"})).unwrap();
+        assert_eq!(r5.cwd.as_deref(), Some("/b"));
+        assert!(serde_json::from_value::<RunArgs>(json!({"cmd": "a", "command": "b"})).is_err());
+        assert!(
+            serde_json::from_value::<RunArgs>(json!({"cmd": "a", "cwd": "/a", "workdir": "/b"}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<RunArgs>(
+            json!({"cmd": "a", "timeout_ms": 1, "timeout": 2})
+        )
+        .is_err());
+
+        let b1: RunBatchArgs =
+            serde_json::from_value(json!({"commands": ["echo a", "echo b"]})).unwrap();
+        assert_eq!(b1.cmds.as_ref().map(Vec::len), Some(2));
+        let b2: RunBatchArgs = serde_json::from_value(json!({"items": ["echo c"]})).unwrap();
+        assert_eq!(b2.cmds.as_ref().map(Vec::len), Some(1));
+        let b3: RunBatchArgs = serde_json::from_value(json!({
+            "cmds": [
+                "echo plain",
+                {"cmd": "echo obj", "cwd": "/tmp"},
+                {"command": "echo aliased", "working_dir": "/w", "timeout": 5000}
+            ]
+        }))
+        .unwrap();
+        let entries = b3.cmds.unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(matches!(&entries[0], CmdOrJob::Cmd(s) if s == "echo plain"));
+        assert!(matches!(
+            &entries[1],
+            CmdOrJob::Job(j) if j.cmd == "echo obj" && j.cwd.as_deref() == Some("/tmp")
+        ));
+        assert!(matches!(
+            &entries[2],
+            CmdOrJob::Job(j)
+                if j.cmd == "echo aliased"
+                    && j.cwd.as_deref() == Some("/w")
+                    && j.timeout_ms == Some(5000)
+        ));
+        assert!(
+            serde_json::from_value::<RunBatchArgs>(json!({"cmds": ["a"], "commands": ["b"]}))
+                .is_err()
+        );
+
+        let s1: SessionArgs =
+            serde_json::from_value(json!({"action": "start", "command": "echo s", "workdir": "/tmp", "timeout": 9000})).unwrap();
+        assert_eq!(s1.cmd.as_deref(), Some("echo s"));
+        assert_eq!(s1.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(s1.timeout_ms, Some(9000));
+        let s2: SessionArgs =
+            serde_json::from_value(json!({"action": "read", "session_id": "s1"})).unwrap();
+        assert_eq!(s2.id.as_deref(), Some("s1"));
+        assert!(serde_json::from_value::<SessionArgs>(
+            json!({"action": "read", "id": "s1", "session_id": "s2"})
+        )
+        .is_err());
+
+        for invalid in [json!([42]), json!([{}]), json!([{"cmd": "a", "command": "b"}])] {
+            assert!(serde_json::from_value::<RunBatchArgs>(json!({"cmds": invalid})).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_wire_tools_call_accepts_parameter_aliases() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "wyldsh-alias-wire-{}-{}.jsonl",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mcp = WyldshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer.clone();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"command":"echo run_alias_ok","timeout":5000}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"CommandLine":"echo cl_alias_ok"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"commands":["echo batch_a","echo batch_b"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run_batch","arguments":{"items":["echo items_ok"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo str_ok",{"id":"first","cmd":"echo obj_ok"},{"command":"echo obj_alias_ok","after":["first"]}],"jobs":[{"CommandLine":"echo job_ok"}]}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session","arguments":{"action":"start","command":"echo sess_alias_ok"}}}"#,
+        ];
+        for m in msgs {
+            w.write_all(m.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut resps = Vec::new();
+        for _ in 0..7 {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            resps.push(serde_json::from_str::<serde_json::Value>(&line).unwrap());
+        }
+
+        for (id, expected) in [
+            (2, "run_alias_ok"),
+            (3, "cl_alias_ok"),
+            (4, "batch_b"),
+            (5, "items_ok"),
+            (6, "str_ok"),
+            (6, "obj_ok"),
+            (6, "obj_alias_ok"),
+            (6, "job_ok"),
+        ] {
+            let resp = resps.iter().find(|v| v["id"] == id).unwrap();
+            assert_ne!(resp["result"]["isError"], true, "call {id} failed: {resp}");
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(expected), "call {id} missing {expected}: {text}");
+        }
+
+        let start_resp = resps.iter().find(|v| v["id"] == 7).unwrap();
+        assert_ne!(
+            start_resp["result"]["isError"], true,
+            "session start failed: {start_resp}"
+        );
+        let start_text = start_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let sess_id = start_text
+            .split_whitespace()
+            .skip_while(|w| *w != "session")
+            .nth(1)
+            .expect("missing session id in start output");
+        let kill_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "tools/call",
+            "params": {"name": "session", "arguments": {"action": "kill", "session_id": sess_id}}
+        });
+        w.write_all(kill_req.to_string().as_bytes()).await.unwrap();
+        w.write_all(b"\n").await.unwrap();
+        w.flush().await.unwrap();
+
+        let mut kill_line = String::new();
+        reader.read_line(&mut kill_line).await.unwrap();
+        let kill_resp: serde_json::Value = serde_json::from_str(&kill_line).unwrap();
+        assert_ne!(
+            kill_resp["result"]["isError"], true,
+            "session kill failed: {kill_resp}"
+        );
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
         writer.shutdown();
         let _ = std::fs::remove_file(&metrics_file);
         let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
