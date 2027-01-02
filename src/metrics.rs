@@ -1932,7 +1932,9 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "kubectl"
             | "mklink"
             | "netstat"
+            | "pgrep"
             | "ping"
+            | "pkill"
             | "podman"
             | "powershell"
             | "pwsh"
@@ -3055,7 +3057,7 @@ fn single_command_verb(cmd: &str) -> Option<String> {
 
 /// Classifies whether a command result is an actual execution failure.
 ///
-/// For unambiguous single POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`),
+/// For unambiguous single POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`, `pgrep`, `pkill`),
 /// exit code `1` with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
 pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.timed_out {
@@ -3068,12 +3070,29 @@ pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
         && out.stderr.trim().is_empty()
         && matches!(
             single_command_verb(cmd).as_deref(),
-            Some("rg" | "grep" | "diff" | "test" | "[")
+            Some("rg" | "grep" | "diff" | "test" | "[" | "pgrep" | "pkill")
         )
     {
         return false;
     }
     true
+}
+
+pub(crate) const SSH_EXIT_NEG1_TIP: &str =
+    "tip: OpenSSH exit -1 means remote command died by signal (e.g. pkill -f matching its own shell) or closed without exit-status";
+
+/// Returns a diagnostic tip when an `ssh` command exits with `-1` and empty stderr
+/// (Win32-OpenSSH returns `0xFFFFFFFF` when the remote command dies by signal or closes
+/// without `exit-status`).
+pub(crate) fn ssh_exit_neg1_tip(cmd: &str, out: &RunOutput) -> Option<&'static str> {
+    if out.timed_out || out.exit_code != -1 || !out.stderr.trim().is_empty() {
+        return None;
+    }
+    let uses_ssh = split_unquoted_commands(cmd)
+        .into_iter()
+        .filter_map(|seg| segment_primary_verb(&seg))
+        .any(|verb| verb == "ssh");
+    uses_ssh.then_some(SSH_EXIT_NEG1_TIP)
 }
 
 pub fn build_run_event(
@@ -6097,12 +6116,23 @@ mod tests {
             "diff a.txt b.txt",
             "test -f nonexistent",
             "[ -d nonexistent ]",
+            "pgrep foo",
+            "pkill -f foo",
         ] {
             let ev = build_run_event("cli", "run", cmd, Some("F:\\r\\alpha"), &exit1_clean, &fmt);
             assert_eq!(ev.failed, 0, "expected exit-1 non-error for `{cmd}`");
         }
 
-        // Real errors (stderr on exit 1, exit >= 2, or other commands like cargo/echo) STILL count.
+        // Real errors (stderr on exit 1, exit >= 2, compound list, or other commands like cargo/echo) STILL count.
+        assert_eq!(
+            build_run_event("cli", "run", "pgrep foo", Some("F:\\r\\alpha"), &exit1_stderr, &fmt).failed,
+            1
+        );
+        assert_eq!(
+            build_run_event("cli", "run", "pgrep foo", Some("F:\\r\\alpha"), &exit2, &fmt).failed,
+            1
+        );
+        assert!(is_command_failure("pgrep foo && bar", &exit1_clean));
         assert_eq!(
             build_run_event("cli", "run", "rg x ../outside", Some("F:\\r\\alpha"), &exit1_stderr, &fmt).failed,
             1
@@ -6554,6 +6584,44 @@ mod tests {
         assert!(!is_command_failure("rg needle src\n# trailing comment", &no_match));
         assert!(!is_command_failure("[[ -f missing ]]", &no_match));
         assert!(is_command_failure("timeout 30 cargo test", &no_match));
+    }
+
+    #[test]
+    fn ssh_exit_neg1_tip_matches_only_silent_non_timeout_ssh_exit_neg1() {
+        let silent_neg1 = mk_run_out("", false, -1, 0, 0);
+        assert_eq!(
+            ssh_exit_neg1_tip("ssh user@host 'pkill -f app'", &silent_neg1),
+            Some(SSH_EXIT_NEG1_TIP)
+        );
+        assert_eq!(
+            ssh_exit_neg1_tip(
+                r#"C:\Windows\System32\OpenSSH\ssh.exe host 'echo hi'"#,
+                &silent_neg1
+            ),
+            Some(SSH_EXIT_NEG1_TIP)
+        );
+        assert_eq!(
+            ssh_exit_neg1_tip(
+                "echo 1 && echo 2 && echo 3 && echo 4 && ssh host 'pkill -f x'",
+                &silent_neg1
+            ),
+            Some(SSH_EXIT_NEG1_TIP)
+        );
+
+        // Negative cases: exit 255, non-empty stderr, timed out, or non-ssh command.
+        let exit_255 = mk_run_out("", false, 255, 0, 0);
+        assert_eq!(ssh_exit_neg1_tip("ssh host 'exit 255'", &exit_255), None);
+
+        let mut with_stderr = mk_run_out("", false, -1, 0, 0);
+        with_stderr.stderr = "Connection closed by remote host".to_string();
+        assert_eq!(ssh_exit_neg1_tip("ssh host 'cmd'", &with_stderr), None);
+
+        let mut timed_out = mk_run_out("", false, -1, 0, 0);
+        timed_out.timed_out = true;
+        assert_eq!(ssh_exit_neg1_tip("ssh host 'sleep 99'", &timed_out), None);
+
+        assert_eq!(ssh_exit_neg1_tip("cargo test", &silent_neg1), None);
+        assert_eq!(ssh_exit_neg1_tip("echo ssh", &silent_neg1), None);
     }
 
     #[test]

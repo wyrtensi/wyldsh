@@ -161,12 +161,31 @@ pub(crate) struct ExecMeta {
     pub raw_stdout_bytes: Option<Vec<u8>>,
 }
 
+pub(crate) const SCCACHE_REAPED_TIP: &str =
+    "tip: sccache server stopped by job cleanup; run sccache --start-server outside wyldsh with SCCACHE_IDLE_TIMEOUT=0";
+
+/// Appends `tip` to `existing` using `" · "` without duplicating it if already present.
+pub(crate) fn append_hint_note(existing: &mut Option<String>, tip: &str) {
+    if tip.is_empty() {
+        return;
+    }
+    match existing {
+        Some(prev) if prev.contains(tip) => {}
+        Some(prev) if !prev.is_empty() => {
+            prev.push_str(" · ");
+            prev.push_str(tip);
+        }
+        slot => *slot = Some(tip.to_string()),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ExecStats {
     pub(crate) display_pipe: parking_lot::Mutex<Option<std::io::PipeWriter>>,
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,
+    pub reaped_sccache: AtomicBool,
     pub timed_out: AtomicBool,
     pub abort_flag: Arc<AtomicBool>,
     pub(crate) arith_failed: AtomicBool,
@@ -266,6 +285,10 @@ impl RunOutput {
     }
 
     pub fn timing_footer(&self) -> String {
+        self.timing_footer_with_tip(None)
+    }
+
+    pub fn timing_footer_with_tip(&self, tip: Option<&str>) -> String {
         let time_str = if self.used_external && self.elapsed_us < 1000 {
             format!("{:.3}ms", self.elapsed_us as f64 / 1000.0)
         } else if self.web_tag.is_some() && self.elapsed_us < 1000 {
@@ -285,9 +308,13 @@ impl RunOutput {
         } else if self.reaped_helpers > 1 {
             parts.push(format!("closed {} background helpers", self.reaped_helpers));
         }
-        if let Some(ref h) = self.hint {
+        let mut hint = self.hint.clone();
+        if let Some(tip) = tip {
+            append_hint_note(&mut hint, tip);
+        }
+        if let Some(h) = hint {
             if !h.is_empty() {
-                parts.push(h.clone());
+                parts.push(h);
             }
         }
         if self.timed_out {
@@ -6014,5 +6041,59 @@ mod tests {
             "must not fall back with --schema"
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn append_hint_note_joins_and_deduplicates_tips() {
+        let mut hint = None;
+        append_hint_note(&mut hint, SCCACHE_REAPED_TIP);
+        assert_eq!(hint.as_deref(), Some(SCCACHE_REAPED_TIP));
+
+        // Calling again with the same tip must not duplicate it.
+        append_hint_note(&mut hint, SCCACHE_REAPED_TIP);
+        assert_eq!(hint.as_deref(), Some(SCCACHE_REAPED_TIP));
+
+        // Joining with an existing hint separates with " · ".
+        let mut existing = Some("ran the real cargo: opt-out".to_string());
+        append_hint_note(&mut existing, SCCACHE_REAPED_TIP);
+        assert_eq!(
+            existing.as_deref(),
+            Some("ran the real cargo: opt-out · tip: sccache server stopped by job cleanup; run sccache --start-server outside wyldsh with SCCACHE_IDLE_TIMEOUT=0")
+        );
+
+        // Empty tip is a no-op.
+        let mut empty_target = Some("prior".to_string());
+        append_hint_note(&mut empty_target, "");
+        assert_eq!(empty_target.as_deref(), Some("prior"));
+    }
+
+    #[test]
+    fn timing_footer_with_tip_preserves_format_and_deduplicates() {
+        let mut out = RunOutput {
+            stdout: String::new(),
+            raw_stdout_bytes: None,
+            stderr: String::new(),
+            exit_code: -1,
+            elapsed_ms: 42,
+            elapsed_us: 42_000,
+            used_builtin: false,
+            used_external: true,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: None,
+            hint: Some("ran the real ssh: policy".to_string()),
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        };
+        let tip = crate::metrics::SSH_EXIT_NEG1_TIP;
+        let f = out.timing_footer_with_tip(Some(tip));
+        assert_eq!(
+            f,
+            format!("[42ms · external · ran the real ssh: policy · {tip} · exit -1]")
+        );
+        out.hint = Some(format!("ran the real ssh: policy · {tip}"));
+        assert_eq!(out.timing_footer_with_tip(Some(tip)), f);
     }
 }

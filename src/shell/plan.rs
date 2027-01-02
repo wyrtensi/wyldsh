@@ -10638,6 +10638,9 @@ fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
     }
     let reaped = child.reaped_helpers.load(Ordering::Relaxed);
     parent.reaped_helpers.fetch_add(reaped, Ordering::Relaxed);
+    if child.reaped_sccache.load(Ordering::Relaxed) {
+        parent.reaped_sccache.store(true, Ordering::Relaxed);
+    }
     for (total, part) in [
         (&parent.lossy_replacements, &child.lossy_replacements),
         (&parent.web_raw_bytes, &child.web_raw_bytes),
@@ -11456,6 +11459,9 @@ fn run_streaming_external(
             .stats
             .reaped_helpers
             .fetch_add(res.reaped_helpers, Ordering::Relaxed);
+    }
+    if res.reaped_sccache {
+        frame.stats.reaped_sccache.store(true, Ordering::Relaxed);
     }
     if res.timed_out && frame.deadline.is_some_and(|dl| Instant::now() >= dl) {
         frame.stats.timed_out.store(true, Ordering::Relaxed);
@@ -13155,7 +13161,7 @@ pub(crate) fn run_compound_plan_sync(
         &mut stderr,
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, mut hint, source_ref) = {
         let meta = stats.meta.lock();
         let hidden = meta.hidden_failure.clone().filter(|_| exit_code == 0);
         let notes: Vec<String> = meta.hint.iter().cloned().chain(hidden).collect();
@@ -13165,6 +13171,9 @@ pub(crate) fn run_compound_plan_sync(
             meta.source_ref.clone(),
         )
     };
+    if stats.reaped_sccache.load(Ordering::Relaxed) {
+        super::append_hint_note(&mut hint, super::SCCACHE_REAPED_TIP);
+    }
     Ok(RunOutput {
         stdout,
         raw_stdout_bytes,
