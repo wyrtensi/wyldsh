@@ -883,6 +883,12 @@ pub fn prepare_remote_launch(
 }
 
 pub fn ssh_diagnostic_hint(exit_code: i32, stderr: &str) -> Option<&'static str> {
+    if exit_code == -1 {
+        return stderr
+            .trim()
+            .is_empty()
+            .then_some(crate::metrics::SSH_EXIT_NEG1_TIP);
+    }
     if exit_code != 255 {
         return None;
     }
@@ -1681,5 +1687,19 @@ mod tests {
         assert!(is_wsl_tool("wslg", wslg));
         assert!(is_wsl_tool("wslg.exe", Path::new("wslg.exe")));
         assert!(is_wsl_executable(wslg));
+    }
+
+    #[test]
+    fn ssh_diagnostic_hint_reports_silent_exit_neg1() {
+        assert_eq!(
+            ssh_diagnostic_hint(-1, ""),
+            Some(crate::metrics::SSH_EXIT_NEG1_TIP)
+        );
+        assert_eq!(
+            ssh_diagnostic_hint(-1, "  \r\n"),
+            Some(crate::metrics::SSH_EXIT_NEG1_TIP)
+        );
+        assert_eq!(ssh_diagnostic_hint(-1, "Connection closed"), None);
+        assert_eq!(ssh_diagnostic_hint(255, ""), None);
     }
 }

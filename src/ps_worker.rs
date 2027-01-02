@@ -917,7 +917,7 @@ impl PsWorker {
         extra_env: Option<&HashMap<OsString, OsString>>,
         timeout_ms: Option<u64>,
         cancel: Option<&crate::shell::CancelHandle>,
-    ) -> Result<(i32, String, String, bool, usize), String> {
+    ) -> Result<(i32, String, String, bool, runner_win::ReapedHelperSummary), String> {
         let nonce = format!(
             "{}_{}",
             std::process::id(),
@@ -1113,7 +1113,7 @@ impl PsWorker {
         } else {
             runner_win::count_surviving_helpers(&self.job, self.pid)
         };
-        if reaped_helpers > 0 {
+        if reaped_helpers.count > 0 {
             self.kill();
         }
 
@@ -1259,9 +1259,9 @@ pub async fn run_powershell_with_cancel(
     let cwd_owned = cwd.to_path_buf();
     let extra_owned = extra_env.cloned();
 
-    let (exit_code, stdout, stderr, timed_out, reaped_helpers, was_warm) =
+    let (exit_code, stdout, stderr, timed_out, reaped, was_warm) =
         tokio::task::spawn_blocking(
-            move || -> Result<(i32, String, String, bool, usize, bool), String> {
+            move || -> Result<(i32, String, String, bool, runner_win::ReapedHelperSummary, bool), String> {
                 let p = pool();
                 let (mut worker, was_warm) = p.acquire()?;
                 let res = worker.run(
@@ -1273,7 +1273,7 @@ pub async fn run_powershell_with_cancel(
                 );
                 match res {
                     Ok((code, out, err, to, reaped)) => {
-                        if worker.alive && !to && reaped == 0 {
+                        if worker.alive && !to && reaped.count == 0 {
                             p.release(worker);
                         }
                         Ok((code, out, err, to, reaped, was_warm))
@@ -1289,7 +1289,7 @@ pub async fn run_powershell_with_cancel(
                             timeout_ms,
                             cancel.as_ref(),
                         )?;
-                        if fresh.alive && !to && reaped == 0 {
+                        if fresh.alive && !to && reaped.count == 0 {
                             p.release(fresh);
                         }
                         Ok((code, out, err, to, reaped, false))
@@ -1303,6 +1303,7 @@ pub async fn run_powershell_with_cancel(
         .map_err(anyhow::Error::msg)?;
 
     let elapsed = start.elapsed();
+    let hint = build_ps_hint(was_warm, reaped.sccache);
     Ok(RunOutput {
         stdout,
         raw_stdout_bytes: None,
@@ -1312,15 +1313,23 @@ pub async fn run_powershell_with_cancel(
         elapsed_us: elapsed.as_micros(),
         used_builtin: false,
         used_external: true,
-        reaped_helpers,
+        reaped_helpers: reaped.count,
         timed_out,
         web_tag: None,
-        hint: Some(if was_warm { "ps-warm" } else { "ps-cold" }.to_string()),
+        hint: Some(hint),
         source_ref: None,
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,
     })
+}
+
+fn build_ps_hint(was_warm: bool, reaped_sccache: bool) -> String {
+    let mut hint = Some(if was_warm { "ps-warm" } else { "ps-cold" }.to_string());
+    if reaped_sccache {
+        crate::shell::append_hint_note(&mut hint, crate::shell::SCCACHE_REAPED_TIP);
+    }
+    hint.unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1867,5 +1876,19 @@ mod tests {
         .unwrap();
         assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
         assert_eq!(out.stdout.trim(), "ok-max");
+    }
+
+    #[test]
+    fn ps_hint_appends_sccache_tip_without_replacing_warm_or_cold_label() {
+        assert_eq!(build_ps_hint(true, false), "ps-warm");
+        assert_eq!(build_ps_hint(false, false), "ps-cold");
+        assert_eq!(
+            build_ps_hint(true, true),
+            format!("ps-warm · {}", crate::shell::SCCACHE_REAPED_TIP)
+        );
+        assert_eq!(
+            build_ps_hint(false, true),
+            format!("ps-cold · {}", crate::shell::SCCACHE_REAPED_TIP)
+        );
     }
 }
