@@ -230,6 +230,7 @@ pub struct ExternalResult {
     pub truncated_stderr_bytes: u64,
     pub exit_code: i32,
     pub reaped_helpers: usize,
+    pub reaped_sccache: bool,
     pub timed_out: bool,
 }
 
@@ -4498,6 +4499,7 @@ impl ChildHooks<'_> {
 pub(crate) struct ChildOutcome {
     pub(crate) exit_code: i32,
     pub(crate) reaped_helpers: usize,
+    pub(crate) reaped_sccache: bool,
     pub(crate) timed_out: bool,
 }
 
@@ -4858,6 +4860,7 @@ impl ManagedChild {
             return ChildOutcome {
                 exit_code: 124,
                 reaped_helpers: 0,
+                reaped_sccache: false,
                 timed_out: true,
             };
         }
@@ -4876,6 +4879,7 @@ impl ManagedChild {
         let mut job_zero = false;
         let mut helper_pids: HashSet<u32> = HashSet::new();
         let mut reaped_helpers = 0usize;
+        let mut reaped_sccache = false;
         let mut reaped_done = false;
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
@@ -4902,7 +4906,9 @@ impl ManagedChild {
                     #[cfg(not(test))]
                     let pause = Duration::ZERO;
                     if now >= *helper_end_at.get_or_insert(now + pause) {
-                        reaped_helpers = count_non_console_helpers(&helper_pids);
+                        let summary = inspect_non_console_helpers(&helper_pids);
+                        reaped_helpers = summary.count;
+                        reaped_sccache |= summary.sccache;
                         reaped_done = true;
                         helper_end_at = None;
                         unsafe {
@@ -4927,7 +4933,9 @@ impl ManagedChild {
                     let should_reap = pipes_done
                         || reap_deadline.is_some_and(|rdl| Instant::now() >= rdl);
                     if should_reap {
-                        reaped_helpers = count_non_console_helpers(&helper_pids);
+                        let summary = inspect_non_console_helpers(&helper_pids);
+                        reaped_helpers = summary.count;
+                        reaped_sccache |= summary.sccache;
                         reaped_done = true;
                         reap_deadline = None;
                         unsafe {
@@ -5061,7 +5069,9 @@ impl ManagedChild {
 
         if timed_out {
             if !reaped_done {
-                reaped_helpers = count_non_console_helpers(&helper_pids);
+                let summary = inspect_non_console_helpers(&helper_pids);
+                reaped_helpers = summary.count;
+                reaped_sccache |= summary.sccache;
             }
             unsafe {
                 TerminateJobObject(self.job.raw(), 124);
@@ -5135,6 +5145,7 @@ impl ManagedChild {
         ChildOutcome {
             exit_code,
             reaped_helpers,
+            reaped_sccache,
             timed_out,
         }
     }
@@ -5286,20 +5297,50 @@ fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
     }
 }
 
-fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ReapedHelperSummary {
+    count: usize,
+    sccache: bool,
+}
+
+enum HelperPidClass {
+    IgnoredOrExited,
+    Live { is_sccache: bool },
+}
+
+fn image_basename_lower(full: &OsStr) -> String {
+    Path::new(full)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_console_host_basename(base_lower: &str) -> bool {
+    matches!(base_lower, "conhost.exe" | "openconsole.exe")
+}
+
+fn is_sccache_basename(base_lower: &str) -> bool {
+    base_lower == "sccache.exe"
+}
+
+fn classify_helper_pid(pid: u32) -> HelperPidClass {
     let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h_raw.is_null() {
         // When a short-lived helper (e.g. conhost.exe) finishes tearing down before its
         // JOB_OBJECT_MSG_EXIT_PROCESS packet is popped from the IOCP, OpenProcess fails with
         // ERROR_INVALID_PARAMETER because the PID no longer exists.
-        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
+            return HelperPidClass::IgnoredOrExited;
+        }
+        return HelperPidClass::Live { is_sccache: false };
     }
     let proc_h = OwnedHandle(h_raw);
     let mut exit_code: u32 = 0;
     if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
         || exit_code != STILL_ACTIVE as u32
     {
-        return true; // Already exited; don't count as a surviving helper.
+        return HelperPidClass::IgnoredOrExited; // Already exited; don't count as a surviving helper.
     }
     let mut img_buf = [0u16; 1024];
     let mut img_len = img_buf.len() as u32;
@@ -5307,27 +5348,39 @@ fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
         != 0
     {
         let full = OsString::from_wide(&img_buf[..img_len as usize]);
-        let base = Path::new(&full)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(|n| n.to_ascii_lowercase())
-            .unwrap_or_default();
-        if base == "conhost.exe" || base == "openconsole.exe" {
-            return true;
+        let base = image_basename_lower(&full);
+        if is_console_host_basename(&base) {
+            return HelperPidClass::IgnoredOrExited;
         }
+        return HelperPidClass::Live {
+            is_sccache: is_sccache_basename(&base),
+        };
     } else if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
         || exit_code != STILL_ACTIVE as u32
     {
-        return true; // Exited between the first check and image-name query.
+        return HelperPidClass::IgnoredOrExited; // Exited between the first check and image-name query.
     }
-    false
+    HelperPidClass::Live { is_sccache: false }
 }
 
+fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
+    matches!(classify_helper_pid(pid), HelperPidClass::IgnoredOrExited)
+}
+
+fn inspect_non_console_helpers(helper_pids: &HashSet<u32>) -> ReapedHelperSummary {
+    let mut summary = ReapedHelperSummary::default();
+    for &pid in helper_pids {
+        if let HelperPidClass::Live { is_sccache } = classify_helper_pid(pid) {
+            summary.count += 1;
+            summary.sccache |= is_sccache;
+        }
+    }
+    summary
+}
+
+#[cfg(test)]
 fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
-    helper_pids
-        .iter()
-        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid))
-        .count()
+    inspect_non_console_helpers(helper_pids).count
 }
 
 /// Reads bytes from a Win32 pipe handle up to `MAX_PIPE_CAPTURE_BYTES`, draining any excess until EOF.
@@ -5933,6 +5986,7 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
             truncated_stderr_bytes: 0,
             exit_code: 124,
             reaped_helpers: 0,
+            reaped_sccache: false,
             timed_out: true,
         });
     }
@@ -5984,6 +6038,7 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
         truncated_stderr_bytes: stderr_sink.dropped_bytes(),
         exit_code: outcome.exit_code,
         reaped_helpers: outcome.reaped_helpers,
+        reaped_sccache: outcome.reaped_sccache,
         timed_out: outcome.timed_out,
     })
 }
@@ -6289,7 +6344,33 @@ mod tests {
 
         // Current test binary is a live non-console process -> must be counted.
         set.insert(std::process::id());
+        let summary = inspect_non_console_helpers(&set);
+        assert_eq!(summary.count, 1);
+        assert!(!summary.sccache);
         assert_eq!(count_non_console_helpers(&set), 1);
+    }
+
+    #[test]
+    fn helper_image_basename_detection_recognizes_sccache_case_insensitively() {
+        let lower = image_basename_lower(OsStr::new(r"C:\Users\dev\.cargo\bin\sccache.exe"));
+        assert!(is_sccache_basename(&lower));
+        assert!(!is_console_host_basename(&lower));
+
+        let upper = image_basename_lower(OsStr::new(r"D:\Tools\SCCACHE.EXE"));
+        assert!(is_sccache_basename(&upper));
+
+        let conhost = image_basename_lower(OsStr::new(r"C:\Windows\System32\ConHost.exe"));
+        assert!(is_console_host_basename(&conhost));
+        assert!(!is_sccache_basename(&conhost));
+
+        let openconsole = image_basename_lower(OsStr::new(r"C:\Program Files\OpenConsole.exe"));
+        assert!(is_console_host_basename(&openconsole));
+        assert!(!is_sccache_basename(&openconsole));
+
+        let unrelated = image_basename_lower(OsStr::new(r"C:\Tools\sccache.exe.bak"));
+        assert!(!is_sccache_basename(&unrelated));
+        let other = image_basename_lower(OsStr::new(r"C:\Tools\cargo.exe"));
+        assert!(!is_sccache_basename(&other));
     }
 
     #[test]

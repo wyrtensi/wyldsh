@@ -5728,6 +5728,9 @@ impl ShellCommand for ExternalWinCommand {
                                 .reaped_helpers
                                 .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
                         }
+                        if ext.reaped_sccache {
+                            stats_for_ext.reaped_sccache.store(true, Ordering::Relaxed);
+                        }
                         if ext.timed_out {
                             stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                         }
@@ -6083,7 +6086,7 @@ fn direct_run_output(
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
     let elapsed = start.elapsed();
-    let (raw_stdout_bytes, web_tag, hint, source_ref) = {
+    let (raw_stdout_bytes, web_tag, mut hint, source_ref) = {
         let mut meta = stats.meta.lock();
         (
             meta.raw_stdout_bytes.take(),
@@ -6092,6 +6095,9 @@ fn direct_run_output(
             meta.source_ref.clone(),
         )
     };
+    if stats.reaped_sccache.load(Ordering::Relaxed) {
+        super::append_hint_note(&mut hint, super::SCCACHE_REAPED_TIP);
+    }
     RunOutput {
         stdout,
         raw_stdout_bytes,
@@ -6271,6 +6277,9 @@ async fn try_direct_external(
                     stats_for_ext
                         .reaped_helpers
                         .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+                }
+                if ext.reaped_sccache {
+                    stats_for_ext.reaped_sccache.store(true, Ordering::Relaxed);
                 }
                 if ext.timed_out {
                     stats_for_ext.timed_out.store(true, Ordering::Relaxed);
@@ -6464,6 +6473,7 @@ async fn run_direct_external_fallback(
                         stderr: Vec::new(),
                         exit_code: 124,
                         reaped_helpers: 0,
+                        reaped_sccache: false,
                         timed_out: is_timeout,
                         truncated_stdout_bytes: 0,
                         truncated_stderr_bytes: 0,
@@ -6482,6 +6492,9 @@ async fn run_direct_external_fallback(
                 stats
                     .reaped_helpers
                     .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+            }
+            if ext.reaped_sccache {
+                stats.reaped_sccache.store(true, Ordering::Relaxed);
             }
             if ext.timed_out {
                 stats.timed_out.store(true, Ordering::Relaxed);
@@ -8137,10 +8150,13 @@ async fn run_command_core_inner(
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, mut hint, source_ref) = {
         let meta = stats.meta.lock();
         (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
     };
+    if stats.reaped_sccache.load(Ordering::Relaxed) {
+        super::append_hint_note(&mut hint, super::SCCACHE_REAPED_TIP);
+    }
     Ok(RunOutput {
         stdout,
         raw_stdout_bytes,

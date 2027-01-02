@@ -3542,7 +3542,8 @@ pub fn format_capped_run_measured_for_cmd_opt(
 ) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
     let streams = StreamBody::from_run_for_codec_ex(out, compact, cmd, &codec);
-    let timing_footer = out.timing_footer();
+    let ssh_tip = cmd.and_then(|c| crate::metrics::ssh_exit_neg1_tip(c, out));
+    let timing_footer = out.timing_footer_with_tip(ssh_tip);
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
     let raw_bytes = body_len + sep_len + timing_footer.len();
@@ -5076,7 +5077,8 @@ pub fn format_budgeted_batch_measured_opt(
                 exit_failed_flags.push(failed);
                 let job_cmd = jobs.get(idx).map(|j| j.cmd.as_str());
                 streams_list.push(StreamBody::from_run_for_codec_ex(run, compact, job_cmd, codec));
-                footers.push(run.timing_footer());
+                let ssh_tip = job_cmd.and_then(|c| crate::metrics::ssh_exit_neg1_tip(c, run));
+                footers.push(run.timing_footer_with_tip(ssh_tip));
                 src_refs.push(run.source_ref.as_ref());
             }
             Err(err) => {
@@ -8299,5 +8301,48 @@ error[E0425]: cannot find value `x`
         let result = format_budgeted_batch(&batch, &jobs, 8800, true);
         assert_eq!(result.matches("TS2322").count(), 1);
         assert!(result.contains("1 failed"));
+    }
+
+    #[test]
+    fn ssh_exit_neg1_tip_renders_in_run_and_batch_footers() {
+        let mut run = mk_run("");
+        run.used_builtin = false;
+        run.used_external = true;
+        run.exit_code = -1;
+        run.stderr = String::new();
+        let single = format_capped_run_for_cmd(&run, "ssh host 'pkill -f app'", 8800, false);
+        assert!(
+            single.contains(crate::metrics::SSH_EXIT_NEG1_TIP),
+            "single run missing tip: {single}"
+        );
+        assert!(single.ends_with(" · exit -1]"), "single footer format: {single}");
+        assert_eq!(
+            single.matches(crate::metrics::SSH_EXIT_NEG1_TIP).count(),
+            1
+        );
+
+        let jobs = [BatchJob {
+            id: None,
+            cmd: "ssh host 'pkill -f app'".into(),
+            cwd: None,
+            target: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(run)],
+            total_elapsed_ms: 10,
+        };
+        let batched = format_budgeted_batch(&batch, &jobs, 8800, false);
+        assert!(
+            batched.contains(crate::metrics::SSH_EXIT_NEG1_TIP),
+            "batch job missing tip: {batched}"
+        );
+        assert_eq!(
+            batched.matches(crate::metrics::SSH_EXIT_NEG1_TIP).count(),
+            1
+        );
     }
 }

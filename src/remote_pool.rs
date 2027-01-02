@@ -358,6 +358,7 @@ impl Worker {
             exit_code: code,
             timed_out: !reusable && request.expired(),
             reaped_helpers: 0,
+            reaped_sccache: false,
         };
         Ok((result, reusable))
     }
