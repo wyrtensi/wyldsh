@@ -3487,10 +3487,15 @@ fn resolve_session_command_with_root_policy(
         }
     }
 
-    // The script evaluator has no background jobs, so a standalone `&` keeps cmd.exe semantics.
-    // Fail closed (#133): cmd.exe cannot apply POSIX env prefixes and would report
-    // `'KEY' is not recognized`.
+    // Route compound or multiline scripts with `&` through the script evaluator/router
+    // (which dispatches POSIX bash scripts to Git Bash, multiline cmd scripts to cmd.exe,
+    // and enforces `--root` by refusing external shells) before cmd.exe fallback guards.
     if shell::plan::has_background_job(cmd) {
+        if shell::plan::background_script_is_posix_compound(cmd) || cmd.contains(['\n', '\r']) {
+            return Ok(SessionLaunch::Plan(cmd.to_string()));
+        }
+        // Fail closed (#133): cmd.exe cannot apply POSIX env prefixes and would report
+        // `'KEY' is not recognized`.
         if starts_with_env_assignment(&normalized) || starts_with_env_assignment(cmd) {
             return Err(ENV_ASSIGN_CMD_FALLBACK_ERR.to_string());
         }
@@ -3504,7 +3509,7 @@ fn resolve_session_command_with_root_policy(
     let typed_cmd = ["cmd /c ", "cmd.exe /c ", "cmd /d ", "cmd.exe /d "]
         .iter()
         .any(|start| trimmed_low.starts_with(start));
-    if typed_cmd && root.is_none() {
+    if typed_cmd && root.is_none() && !cmd.contains(['\n', '\r']) {
         return Ok(SessionLaunch::CmdRaw(shell::cmd_without_comments(cmd)?));
     }
     Ok(SessionLaunch::Plan(cmd.to_string()))
@@ -3575,6 +3580,199 @@ impl Drop for DoctorTempFixture {
 fn is_windowsapps_alias(path: &Path) -> bool {
     let norm = path.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
     norm.contains("\\windowsapps\\")
+}
+
+const SCCACHE_NOT_RUNNING_WARNING: &str = "sccache: configured as rustc-wrapper, server not running (each cargo run inside wyldsh will spawn and reap a fresh server; start sccache --start-server outside wyldsh with SCCACHE_IDLE_TIMEOUT=0)";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SccacheStatus {
+    configured: bool,
+    config_source: Option<&'static str>,
+    running: Option<bool>,
+    idle_timeout_zero: bool,
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        match quote {
+            Some('"') => {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) => {}
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' => return &line[..idx],
+                _ => {}
+            },
+        }
+    }
+    line
+}
+
+/// Parses Cargo config TOML text for `[build] rustc-wrapper` (also accepting top-level
+/// `rustc-wrapper` before any `[table]` header). Returns `Some(true)` if configured to `sccache`,
+/// `Some(false)` if explicitly set to something else (including `""`), or `None` if absent.
+fn parse_cargo_config_sccache_wrapper(content: &str) -> Option<bool> {
+    let mut in_build_or_root = true;
+    let mut result = None;
+    for raw_line in content.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            if let Some(table) = rest.strip_suffix(']') {
+                in_build_or_root = table.trim().eq_ignore_ascii_case("build");
+                continue;
+            }
+        }
+        if !in_build_or_root {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("rustc-wrapper") {
+                let raw_val = val.trim();
+                let unquoted = if raw_val.len() >= 2
+                    && ((raw_val.starts_with('"') && raw_val.ends_with('"'))
+                        || (raw_val.starts_with('\'') && raw_val.ends_with('\'')))
+                {
+                    &raw_val[1..raw_val.len() - 1]
+                } else {
+                    raw_val
+                };
+                result = Some(unquoted.to_ascii_lowercase().contains("sccache"));
+            }
+        }
+    }
+    result
+}
+
+fn detect_sccache_config_in_dirs(
+    rustc_wrapper_env: Option<&str>,
+    cargo_home: Option<&Path>,
+) -> Option<&'static str> {
+    if let Some(val) = rustc_wrapper_env {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .to_ascii_lowercase()
+                .contains("sccache")
+                .then_some("RUSTC_WRAPPER");
+        }
+    }
+    if let Some(home) = cargo_home {
+        for (file_name, source) in [
+            ("config.toml", "cargo config.toml"),
+            ("config", "cargo config"),
+        ] {
+            if let Ok(text) = std::fs::read_to_string(home.join(file_name)) {
+                if let Some(uses_sccache) = parse_cargo_config_sccache_wrapper(&text) {
+                    return uses_sccache.then_some(source);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn is_process_running_exact(exe_name: &str) -> Option<bool> {
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if !snapshot.is_valid() {
+        return None;
+    }
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut found = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while found != 0 {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+        if name.eq_ignore_ascii_case(exe_name) {
+            return Some(true);
+        }
+        found = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    Some(false)
+}
+
+fn probe_sccache_status() -> SccacheStatus {
+    let rustc_wrapper_env = std::env::var("RUSTC_WRAPPER").ok();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        });
+    let config_source =
+        detect_sccache_config_in_dirs(rustc_wrapper_env.as_deref(), cargo_home.as_deref());
+    let idle_timeout_zero = std::env::var("SCCACHE_IDLE_TIMEOUT")
+        .ok()
+        .is_some_and(|v| v.trim() == "0");
+    if let Some(source) = config_source {
+        SccacheStatus {
+            configured: true,
+            config_source: Some(source),
+            running: is_process_running_exact("sccache.exe"),
+            idle_timeout_zero,
+        }
+    } else {
+        SccacheStatus {
+            configured: false,
+            config_source: None,
+            running: None,
+            idle_timeout_zero,
+        }
+    }
+}
+
+fn sccache_warning(status: &SccacheStatus) -> Option<&'static str> {
+    (status.configured && status.running == Some(false)).then_some(SCCACHE_NOT_RUNNING_WARNING)
+}
+
+fn sccache_status_json(status: &SccacheStatus) -> serde_json::Value {
+    serde_json::json!({
+        "configured": status.configured,
+        "config_source": status.config_source,
+        "running": status.running,
+        "idle_timeout_zero": status.idle_timeout_zero,
+    })
+}
+
+fn format_sccache_doctor_line(status: &SccacheStatus) -> String {
+    if !status.configured {
+        "  sccache -> not configured\n".to_string()
+    } else if status.running == Some(true) {
+        "  sccache -> running (external server)\n".to_string()
+    } else if status.running == Some(false) {
+        format!("  {SCCACHE_NOT_RUNNING_WARNING}\n")
+    } else {
+        "  sccache -> configured as rustc-wrapper (process probe unavailable)\n".to_string()
+    }
 }
 
 /// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check. `json` reports the
@@ -3716,6 +3914,7 @@ pub async fn run_doctor(json: bool) -> String {
         .find(|(name, _)| *name == "python")
         .and_then(|(_, path)| path.as_deref())
         .is_some_and(is_windowsapps_alias);
+    let sccache_status = probe_sccache_status();
     let total_ms = total_start.elapsed().as_millis();
 
     if json {
@@ -3732,6 +3931,9 @@ pub async fn run_doctor(json: bool) -> String {
         let mut warnings: Vec<&'static str> = Vec::new();
         if python_windowsapps {
             warnings.push("python resolves to a Windows Store App Execution Alias (WindowsApps), which can escape Job Object timeout termination; install python.org Python or disable the alias in Settings -> App execution aliases");
+        }
+        if let Some(warning) = sccache_warning(&sccache_status) {
+            warnings.push(warning);
         }
         let mut payload = serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -3760,6 +3962,7 @@ pub async fn run_doctor(json: bool) -> String {
                 "misses": misses,
             },
             "tools": tools,
+            "sccache": sccache_status_json(&sccache_status),
             "transports": {
                 "wsl": { "binary": wsl_bin, "default_distro": wsl_distro },
                 "ssh": { "binary": ssh_bin },
@@ -3807,6 +4010,7 @@ pub async fn run_doctor(json: bool) -> String {
     if python_windowsapps {
         report.push_str("  warning: python resolves inside WindowsApps (Store App Execution Alias) — child processes can escape Job Object termination on timeout; install python.org Python or disable the alias in Settings -> App execution aliases\n");
     }
+    report.push_str(&format_sccache_doctor_line(&sccache_status));
 
     report.push_str("\nRemote transports:\n");
     let wsl_desc = match (wsl_bin, wsl_distro) {
@@ -6036,5 +6240,240 @@ mod tests {
         assert!(!is_windowsapps_alias(Path::new(
             r"C:\Python312\python.exe"
         )));
+    }
+
+    #[test]
+    fn multiline_and_compound_background_scripts_route_to_plan_and_run_in_session() {
+        let dir = std::env::temp_dir();
+        let env = runner_win::cached_process_env();
+
+        // (a) Multiline bash script with set -euo pipefail, VAR=..., # comment, heredoc, &, $!, wait
+        let bash_script = concat!(
+            "set -euo pipefail\n",
+            "VAR=\"hello_bg\"\n",
+            "# comment with unbalanced quote don't break comment stripping\n",
+            "MSG=$(cat << 'EOF'\n",
+            "heredoc_line\n",
+            "EOF\n",
+            ")\n",
+            "(\n",
+            "  echo \"$VAR:$MSG\"\n",
+            ") &\n",
+            "P=$!\n",
+            "wait $P\n",
+            "echo BG_WAIT_DONE\n"
+        );
+        assert!(
+            matches!(
+                resolve_session_command(bash_script, &dir, &env),
+                Ok(SessionLaunch::Plan(_))
+            ),
+            "multiline compound bash script with & must route to Plan"
+        );
+
+        let mgr = SessionManager::new();
+        let mut combined = mgr
+            .start_with_root_opts(bash_script, None, None, Some("@exit"), Some(10_000))
+            .expect("multiline bash background session must start");
+        let id = combined.split_whitespace().nth(1).unwrap().to_string();
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !combined.contains("exited ") && Instant::now() < dl {
+            let chunk = mgr.read_opts(&id, Some(500), None, None).unwrap();
+            combined.push('\n');
+            combined.push_str(&chunk);
+        }
+        assert!(
+            combined.contains("hello_bg:heredoc_line"),
+            "missing background output: {combined:?}"
+        );
+        assert!(
+            combined.contains("BG_WAIT_DONE"),
+            "missing post-wait output: {combined:?}"
+        );
+        assert!(combined.contains("exited 0"), "expected exit 0: {combined:?}");
+
+        // (b) Multiline script starting with VAR="x" and containing & must NOT fail with
+        // ENV_ASSIGN_CMD_FALLBACK_ERR or raw cmd newline rejection.
+        let env_start_multiline = "VAR=\"x\"\necho \"$VAR\" &\nwait\n";
+        let resolved = resolve_session_command(env_start_multiline, &dir, &env);
+        match resolved {
+            Ok(SessionLaunch::Plan(_)) => {}
+            Ok(SessionLaunch::CmdRaw(raw)) => {
+                panic!("expected Plan for multiline env-start script with &, got CmdRaw({raw:?})")
+            }
+            Ok(SessionLaunch::Direct(prog, _, _)) => {
+                panic!(
+                    "expected Plan for multiline env-start script with &, got Direct({})",
+                    prog.display()
+                )
+            }
+            Err(err) => panic!("expected Plan for multiline env-start script with &, got Err({err:?})"),
+        }
+
+        // Typed `cmd /c ...` spanning multiple lines routes to Plan rather than CmdRaw.
+        assert!(
+            matches!(
+                resolve_session_command("cmd /c echo a\necho b", &dir, &env),
+                Ok(SessionLaunch::Plan(_))
+            ),
+            "multiline cmd /c script must route to Plan"
+        );
+
+        // (c) Under --root, multiline bash script with & is still refused before execution.
+        let root_base =
+            std::env::temp_dir().join(format!("wyldsh_session_bg_root_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_base);
+        std::fs::create_dir_all(&root_base).unwrap();
+        let marker = root_base.join("should_not_exist.txt");
+        let fenced_script = format!(
+            "set -euo pipefail\ntouch '{}' &\nwait\necho SHOULD_NOT_RUN\n",
+            marker.display().to_string().replace('\\', "/")
+        );
+        let fenced_out = session_says(&fenced_script, &root_base, true);
+        assert!(
+            !marker.exists(),
+            "fenced multiline background script must not execute: {fenced_out}"
+        );
+        assert!(
+            fenced_out.contains("under --root") || fenced_out.contains("blocked by --root"),
+            "expected --root refusal, got: {fenced_out}"
+        );
+        let _ = std::fs::remove_dir_all(&root_base);
+
+        // Single-line POSIX compound `&` scripts also route to Plan, while single-line cmd.exe
+        // `&` commands keep CmdRaw (interactive stdin, comment stripping, and --root guards).
+        assert!(matches!(
+            resolve_session_command("echo bg & wait", &dir, &env),
+            Ok(SessionLaunch::Plan(_))
+        ));
+        assert!(matches!(
+            resolve_session_command("echo A & echo B", &dir, &env),
+            Ok(SessionLaunch::CmdRaw(_))
+        ));
+        match resolve_session_command("FOO=1 cmd & echo B", &dir, &env) {
+            Err(err) => assert_eq!(err, ENV_ASSIGN_CMD_FALLBACK_ERR),
+            Ok(_) => panic!("expected ENV_ASSIGN_CMD_FALLBACK_ERR for single-line FOO=1 cmd & echo B"),
+        }
+        match resolve_session_command_with_root("echo A & echo B", &dir, &env, Some(&dir)) {
+            Err(single_root_err) => assert!(
+                single_root_err.contains("blocked by --root"),
+                "unexpected root error: {single_root_err}"
+            ),
+            Ok(_) => panic!("expected --root refusal for single-line echo A & echo B"),
+        }
+    }
+
+    #[test]
+    fn sccache_config_parsing_and_doctor_rendering() {
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper("[build]\nrustc-wrapper = \"sccache\"\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper(
+                "[build]\nrustc-wrapper = 'C:\\tools\\SCCACHE.exe' # comment\n"
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper("rustc-wrapper = \"sccache\"\n"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper("[build]\n# rustc-wrapper = \"sccache\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper("[env]\nrustc-wrapper = \"sccache\"\n"),
+            None
+        );
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper("[build]\nrustc-wrapper = \"\"\n"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper("[build]\nrustc-wrapper = \"clippy-driver\"\n"),
+            Some(false)
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "wyldsh_sccache_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // `RUSTC_WRAPPER` env override takes precedence over cargo config.
+        assert_eq!(
+            detect_sccache_config_in_dirs(Some("C:\\bin\\sccache.exe"), None),
+            Some("RUSTC_WRAPPER")
+        );
+        assert_eq!(
+            detect_sccache_config_in_dirs(Some("other-wrapper"), Some(&dir)),
+            None
+        );
+        // Legacy `config` detected when `config.toml` is absent.
+        std::fs::write(dir.join("config"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
+        assert_eq!(
+            detect_sccache_config_in_dirs(None, Some(&dir)),
+            Some("cargo config")
+        );
+        // Higher-precedence `config.toml` overrides legacy `config`.
+        std::fs::write(dir.join("config.toml"), "[build]\nrustc-wrapper = \"\"\n").unwrap();
+        assert_eq!(detect_sccache_config_in_dirs(None, Some(&dir)), None);
+        std::fs::write(
+            dir.join("config.toml"),
+            "[build]\nrustc-wrapper = \"sccache\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_sccache_config_in_dirs(None, Some(&dir)),
+            Some("cargo config.toml")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let not_running = SccacheStatus {
+            configured: true,
+            config_source: Some("cargo config.toml"),
+            running: Some(false),
+            idle_timeout_zero: false,
+        };
+        assert_eq!(sccache_warning(&not_running), Some(SCCACHE_NOT_RUNNING_WARNING));
+        let text_down = format_sccache_doctor_line(&not_running);
+        assert!(text_down.contains("server not running"), "{text_down}");
+        assert!(text_down.contains("SCCACHE_IDLE_TIMEOUT=0"), "{text_down}");
+        let json_down = sccache_status_json(&not_running);
+        assert_eq!(json_down["configured"], true);
+        assert_eq!(json_down["config_source"], "cargo config.toml");
+        assert_eq!(json_down["running"], false);
+        assert_eq!(json_down["idle_timeout_zero"], false);
+        assert!(!json_down.to_string().contains('\\'));
+
+        let running = SccacheStatus {
+            configured: true,
+            config_source: Some("RUSTC_WRAPPER"),
+            running: Some(true),
+            idle_timeout_zero: true,
+        };
+        assert_eq!(sccache_warning(&running), None);
+        let text_up = format_sccache_doctor_line(&running);
+        assert!(text_up.contains("running (external server)"), "{text_up}");
+        let json_up = sccache_status_json(&running);
+        assert_eq!(json_up["running"], true);
+        assert_eq!(json_up["idle_timeout_zero"], true);
+
+        let unconfigured = SccacheStatus {
+            configured: false,
+            config_source: None,
+            running: None,
+            idle_timeout_zero: false,
+        };
+        assert_eq!(sccache_warning(&unconfigured), None);
+        assert!(format_sccache_doctor_line(&unconfigured).contains("not configured"));
+
+        // Verify the Win32 ToolHelp snapshot helper detects a guaranteed-absent name cleanly.
+        assert_eq!(
+            is_process_running_exact("__wyldsh_no_such_process_12345__.exe"),
+            Some(false)
+        );
     }
 }

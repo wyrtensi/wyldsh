@@ -82,24 +82,35 @@ pub(crate) fn has_background_job(cmd: &str) -> bool {
     scan_plan_dispatch(&lower_dollar_quotes(cmd), 0).1
 }
 
-/// Whether a script with background jobs also uses syntax that only a full shell has.
-pub(crate) fn background_script_is_compound(cmd: &str) -> bool {
+/// Parses a script with background jobs when every statement is plain (no POSIX-only syntax
+/// such as `wait`, `trap`, `timeout`, loops, conditionals, or heredocs).
+fn parse_background_plain_stmts(cmd: &str) -> Option<Vec<Stmt>> {
     let tokens = rewrite_backticks(cmd).and_then(|src| tokenize_script(&src));
-    let Ok(mut tokens) = tokens else {
-        return true;
-    };
+    let mut tokens = tokens.ok()?;
     for tok in &mut tokens {
         if matches!(tok, Token::Amp) {
             *tok = Token::Semi;
         }
     }
     let mut parser = Parser::new(tokens);
-    let Ok(stmts) = parser.parse_list_until(&[], false, false) else {
+    let stmts = parser.parse_list_until(&[], false, false).ok()?;
+    if parser.peek().is_some() || !stmts.iter().all(is_plain_stmt) {
+        return None;
+    }
+    Some(stmts)
+}
+
+/// Whether a script with background jobs uses POSIX syntax that only a full shell has,
+/// excluding plain single-line `cmd.exe` commands routed by `route_win::classify`.
+pub(crate) fn background_script_is_posix_compound(cmd: &str) -> bool {
+    parse_background_plain_stmts(cmd).is_none()
+}
+
+/// Whether a script with background jobs also uses syntax that only a full shell has.
+pub(crate) fn background_script_is_compound(cmd: &str) -> bool {
+    let Some(stmts) = parse_background_plain_stmts(cmd) else {
         return true;
     };
-    if parser.peek().is_some() || !stmts.iter().all(is_plain_stmt) {
-        return true;
-    }
     // In cmd.exe `&` only separates commands. `decide_route` gives such a script to cmd.
     let env = runner_win::cached_process_env();
     let mut check = Preflight::new(&env, Path::new("."));
