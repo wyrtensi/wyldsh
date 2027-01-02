@@ -5298,9 +5298,9 @@ fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct ReapedHelperSummary {
-    count: usize,
-    sccache: bool,
+pub(crate) struct ReapedHelperSummary {
+    pub(crate) count: usize,
+    pub(crate) sccache: bool,
 }
 
 enum HelperPidClass {
@@ -5639,8 +5639,9 @@ pub(crate) fn is_adb_fork_server_cmdline(cmdline: &str) -> bool {
 }
 
 /// Counts surviving user helper processes inside the Job Object whose PID != `primary_pid`
-/// (excluding exited processes and Windows console hosts like `conhost.exe`).
-pub(crate) fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> usize {
+/// (excluding exited processes and Windows console hosts like `conhost.exe`), and flags whether
+/// any surviving helper image is `sccache.exe`.
+pub(crate) fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> ReapedHelperSummary {
     count_surviving_helpers_inner(job, primary_pid, false)
 }
 
@@ -5648,7 +5649,10 @@ pub(crate) fn count_surviving_helpers(job: &OwnedHandle, primary_pid: u32) -> us
 /// allows verified detached `adb.exe fork-server server` daemons (which close inherited stdio
 /// pipes immediately) to stay alive inside the worker's Job Object instead of thrashing the
 /// warm PowerShell pool and restarting the ADB daemon on every call.
-pub(crate) fn count_surviving_helpers_for_ps_pool(job: &OwnedHandle, primary_pid: u32) -> usize {
+pub(crate) fn count_surviving_helpers_for_ps_pool(
+    job: &OwnedHandle,
+    primary_pid: u32,
+) -> ReapedHelperSummary {
     count_surviving_helpers_inner(job, primary_pid, true)
 }
 
@@ -5656,7 +5660,7 @@ fn count_surviving_helpers_inner(
     job: &OwnedHandle,
     primary_pid: u32,
     allow_detached_daemons: bool,
-) -> usize {
+) -> ReapedHelperSummary {
     let mut cap = 64usize;
     let mut buf: Vec<usize>;
     loop {
@@ -5682,12 +5686,12 @@ fn count_surviving_helpers_inner(
             cap *= 2;
             continue;
         }
-        return 0;
+        return ReapedHelperSummary::default();
     }
 
     let total_bytes = buf.len() * std::mem::size_of::<usize>();
     if total_bytes < std::mem::size_of::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() {
-        return 0;
+        return ReapedHelperSummary::default();
     }
     let header_ptr = buf.as_ptr() as *const JOBOBJECT_BASIC_PROCESS_ID_LIST;
     let count = unsafe {
@@ -5698,7 +5702,7 @@ fn count_surviving_helpers_inner(
     let max_entries = buf_end.saturating_sub(list_base) / std::mem::size_of::<usize>();
     let safe_count = count.min(max_entries);
     let pids_ptr = list_base as *const usize;
-    let mut helpers = 0usize;
+    let mut summary = ReapedHelperSummary::default();
     for idx in 0..safe_count {
         let pid = unsafe { std::ptr::read_unaligned(pids_ptr.add(idx)) };
         if pid == 0 || pid == primary_pid as usize {
@@ -5714,18 +5718,14 @@ fn count_surviving_helpers_inner(
         if got_code == 0 || exit_code != STILL_ACTIVE as u32 {
             continue;
         }
-        let mut img_buf = [0u16; 260];
+        let mut img_buf = [0u16; 1024];
         let mut img_len = img_buf.len() as u32;
         if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
             != 0
         {
             let full = OsString::from_wide(&img_buf[..img_len as usize]);
-            let base = Path::new(&full)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(|n| n.to_ascii_lowercase())
-                .unwrap_or_default();
-            if base == "conhost.exe" || base == "openconsole.exe" {
+            let base = image_basename_lower(&full);
+            if is_console_host_basename(&base) {
                 continue;
             }
             if allow_detached_daemons
@@ -5736,10 +5736,11 @@ fn count_surviving_helpers_inner(
             {
                 continue;
             }
+            summary.sccache |= is_sccache_basename(&base);
         }
-        helpers += 1;
+        summary.count += 1;
     }
-    helpers
+    summary
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2314,6 +2314,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             if is_local_target {
                 metrics::attach_replaceable_hint(&mut out, &cmd);
             }
+            if let Some(tip) = metrics::ssh_exit_neg1_tip(&cmd, &out) {
+                shell::append_hint_note(&mut out.hint, tip);
+            }
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_compat("WYLDSH_QUIET", "FASTSH_QUIET");

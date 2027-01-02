@@ -1339,6 +1339,9 @@ pub(crate) async fn run(script: &str, dialect: &Dialect, call: RouteCall<'_>) ->
             let mut done = output(start, out.text, stderr, ext.exit_code);
             done.raw_stdout_bytes = raw;
             done.reaped_helpers = ext.reaped_helpers;
+            if ext.reaped_sccache {
+                super::append_hint_note(&mut done.hint, super::SCCACHE_REAPED_TIP);
+            }
             done.timed_out = ext.timed_out;
             done
         })
@@ -1384,7 +1387,11 @@ pub(crate) async fn run(script: &str, dialect: &Dialect, call: RouteCall<'_>) ->
             out
         }
     };
-    result.hint = Some(label.to_string());
+    let mut hint = Some(label.to_string());
+    if let Some(ref extra) = result.hint {
+        super::append_hint_note(&mut hint, extra);
+    }
+    result.hint = hint;
     result
 }
 
