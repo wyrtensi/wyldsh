@@ -3622,6 +3622,19 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
+fn is_sccache_wrapper_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let base = trimmed
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed)
+        .to_ascii_lowercase();
+    base == "sccache" || base == "sccache.exe"
+}
+
 /// Parses Cargo config TOML text for `[build] rustc-wrapper` (also accepting top-level
 /// `rustc-wrapper` before any `[table]` header). Returns `Some(true)` if configured to `sccache`,
 /// `Some(false)` if explicitly set to something else (including `""`), or `None` if absent.
@@ -3653,7 +3666,7 @@ fn parse_cargo_config_sccache_wrapper(content: &str) -> Option<bool> {
                 } else {
                     raw_val
                 };
-                result = Some(unquoted.to_ascii_lowercase().contains("sccache"));
+                result = Some(is_sccache_wrapper_value(unquoted));
             }
         }
     }
@@ -3662,16 +3675,15 @@ fn parse_cargo_config_sccache_wrapper(content: &str) -> Option<bool> {
 
 fn detect_sccache_config_in_dirs(
     rustc_wrapper_env: Option<&str>,
+    cargo_build_rustc_wrapper_env: Option<&str>,
     cargo_home: Option<&Path>,
 ) -> Option<&'static str> {
+    // Cargo treats an explicitly set env var (including empty `""`) as overriding lower layers.
     if let Some(val) = rustc_wrapper_env {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return trimmed
-                .to_ascii_lowercase()
-                .contains("sccache")
-                .then_some("RUSTC_WRAPPER");
-        }
+        return is_sccache_wrapper_value(val).then_some("RUSTC_WRAPPER");
+    }
+    if let Some(val) = cargo_build_rustc_wrapper_env {
+        return is_sccache_wrapper_value(val).then_some("CARGO_BUILD_RUSTC_WRAPPER");
     }
     if let Some(home) = cargo_home {
         for (file_name, source) in [
@@ -3686,6 +3698,22 @@ fn detect_sccache_config_in_dirs(
         }
     }
     None
+}
+
+fn resolve_cargo_home(
+    cargo_home_env: Option<OsString>,
+    userprofile_env: Option<OsString>,
+    home_env: Option<OsString>,
+) -> Option<PathBuf> {
+    cargo_home_env
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            userprofile_env
+                .filter(|v| !v.is_empty())
+                .or_else(|| home_env.filter(|v| !v.is_empty()))
+                .map(|home| PathBuf::from(home).join(".cargo"))
+        })
 }
 
 fn is_process_running_exact(exe_name: &str) -> Option<bool> {
@@ -3719,17 +3747,17 @@ fn is_process_running_exact(exe_name: &str) -> Option<bool> {
 
 fn probe_sccache_status() -> SccacheStatus {
     let rustc_wrapper_env = std::env::var("RUSTC_WRAPPER").ok();
-    let cargo_home = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("USERPROFILE")
-                .or_else(|| std::env::var_os("HOME"))
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".cargo"))
-        });
-    let config_source =
-        detect_sccache_config_in_dirs(rustc_wrapper_env.as_deref(), cargo_home.as_deref());
+    let cargo_build_rustc_wrapper_env = std::env::var("CARGO_BUILD_RUSTC_WRAPPER").ok();
+    let cargo_home = resolve_cargo_home(
+        std::env::var_os("CARGO_HOME"),
+        std::env::var_os("USERPROFILE"),
+        std::env::var_os("HOME"),
+    );
+    let config_source = detect_sccache_config_in_dirs(
+        rustc_wrapper_env.as_deref(),
+        cargo_build_rustc_wrapper_env.as_deref(),
+        cargo_home.as_deref(),
+    );
     let idle_timeout_zero = std::env::var("SCCACHE_IDLE_TIMEOUT")
         .ok()
         .is_some_and(|v| v.trim() == "0");
@@ -6395,6 +6423,18 @@ mod tests {
             parse_cargo_config_sccache_wrapper("[build]\nrustc-wrapper = \"clippy-driver\"\n"),
             Some(false)
         );
+        // Arbitrary parent directory names containing "sccache" must not match.
+        assert_eq!(
+            parse_cargo_config_sccache_wrapper(
+                "[build]\nrustc-wrapper = 'C:\\sccache-tools\\wrapper.exe'\n"
+            ),
+            Some(false)
+        );
+        assert!(is_sccache_wrapper_value("sccache"));
+        assert!(is_sccache_wrapper_value("C:\\tools\\SCCACHE.exe"));
+        assert!(is_sccache_wrapper_value("/usr/local/bin/sccache"));
+        assert!(!is_sccache_wrapper_value("C:\\sccache-tools\\wrapper.exe"));
+        assert!(!is_sccache_wrapper_value("sccache-wrapper.exe"));
 
         let dir = std::env::temp_dir().join(format!(
             "wyldsh_sccache_cfg_test_{}",
@@ -6402,34 +6442,72 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // `RUSTC_WRAPPER` env override takes precedence over cargo config.
+        std::fs::write(
+            dir.join("config.toml"),
+            "[build]\nrustc-wrapper = \"sccache\"\n",
+        )
+        .unwrap();
+        // `RUSTC_WRAPPER` env override (including empty `""`) takes precedence over lower layers.
         assert_eq!(
-            detect_sccache_config_in_dirs(Some("C:\\bin\\sccache.exe"), None),
+            detect_sccache_config_in_dirs(Some("C:\\bin\\sccache.exe"), None, None),
             Some("RUSTC_WRAPPER")
         );
         assert_eq!(
-            detect_sccache_config_in_dirs(Some("other-wrapper"), Some(&dir)),
+            detect_sccache_config_in_dirs(Some(""), Some("sccache"), Some(&dir)),
+            None
+        );
+        assert_eq!(
+            detect_sccache_config_in_dirs(Some("other-wrapper"), Some("sccache"), Some(&dir)),
+            None
+        );
+        // `CARGO_BUILD_RUSTC_WRAPPER` applies when `RUSTC_WRAPPER` is unset (and `""` disables).
+        assert_eq!(
+            detect_sccache_config_in_dirs(None, Some("sccache.exe"), None),
+            Some("CARGO_BUILD_RUSTC_WRAPPER")
+        );
+        assert_eq!(
+            detect_sccache_config_in_dirs(None, Some(""), Some(&dir)),
+            None
+        );
+        assert_eq!(
+            detect_sccache_config_in_dirs(None, Some("C:\\sccache-tools\\wrapper.exe"), Some(&dir)),
             None
         );
         // Legacy `config` detected when `config.toml` is absent.
+        std::fs::remove_file(dir.join("config.toml")).unwrap();
         std::fs::write(dir.join("config"), "[build]\nrustc-wrapper = \"sccache\"\n").unwrap();
         assert_eq!(
-            detect_sccache_config_in_dirs(None, Some(&dir)),
+            detect_sccache_config_in_dirs(None, None, Some(&dir)),
             Some("cargo config")
         );
         // Higher-precedence `config.toml` overrides legacy `config`.
         std::fs::write(dir.join("config.toml"), "[build]\nrustc-wrapper = \"\"\n").unwrap();
-        assert_eq!(detect_sccache_config_in_dirs(None, Some(&dir)), None);
+        assert_eq!(detect_sccache_config_in_dirs(None, None, Some(&dir)), None);
         std::fs::write(
             dir.join("config.toml"),
             "[build]\nrustc-wrapper = \"sccache\"\n",
         )
         .unwrap();
         assert_eq!(
-            detect_sccache_config_in_dirs(None, Some(&dir)),
+            detect_sccache_config_in_dirs(None, None, Some(&dir)),
             Some("cargo config.toml")
         );
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Empty USERPROFILE must fall through to HOME.
+        assert_eq!(
+            resolve_cargo_home(None, Some("".into()), Some("C:\\Users\\alt".into())),
+            Some(PathBuf::from("C:\\Users\\alt").join(".cargo"))
+        );
+        assert_eq!(
+            resolve_cargo_home(
+                Some("D:\\cargo-home".into()),
+                Some("C:\\Users\\main".into()),
+                Some("C:\\Users\\alt".into())
+            ),
+            Some(PathBuf::from("D:\\cargo-home"))
+        );
+        assert_eq!(resolve_cargo_home(Some("".into()), Some("".into()), Some("".into())), None);
 
         let not_running = SccacheStatus {
             configured: true,
